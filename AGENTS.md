@@ -35,7 +35,7 @@ This guide helps AI agents use Beads Village MCP correctly for task management a
 
 **CRITICAL**: Always call `init()` BEFORE any other Beads tool!
 
-> **Backend support**: Works with both `bd` (Go/Beads) and `br` (Rust/Beads Rust) CLI backends. The backend is auto-detected, or set `BEADS_BACKEND=bd|br` to override.
+> **Backend support**: Works with both `bd` (Go/Beads) and `br` (Rust/Beads Rust) CLI backends. Auto-detected: **br is preferred** when both are installed. Override with `BEADS_BACKEND=bd|br`.
 
 ---
 
@@ -460,6 +460,27 @@ status(include_agents=true)
 | `bv_plan` | Parallel execution tracks | Issue tracks |
 | `bv_priority` | Priority recommendations | Ranked issues |
 | `bv_diff` | Compare git revisions | Issue changes |
+
+### br-Only Tools (requires beads_rust backend)
+| Tool | When to Use | Key Args | Returns |
+|------|-------------|----------|---------|
+| `search` | Full-text issue search | `query`, `status`, `label`, `limit` | `[{id, t, p, s}...]` |
+| `stale` | Find stale issues | `days` (default 30), `status` | `[{id, t, p, s}...]` |
+| `changelog` | Generate changelog | `since`, `since_tag` | Changelog text |
+| `graph` | Dependency graph | `issue`, `all`, `compact` | Graph visualization |
+| `defer` | Defer issues for later | `ids[]`, `until` (date) | `{ok}` |
+| `undefer` | Make deferred issues ready | `ids[]` | `{ok}` |
+
+> These tools are only available when `br` (beads_rust) is the active backend. If `bd` is active, they return an error with install hint.
+
+### Hive Bridge Tools (optional, when `.hive/` exists)
+| Tool | When to Use | Key Args | Returns |
+|------|-------------|----------|---------|
+| `hive_lock` | Reserve files for Hive task | `paths[]`, `task`, `ttl` | `{granted, conflicts}` |
+| `hive_unlock` | Release Hive file reservations | - | `{released}` |
+| `hive_status_bridge` | Combined Hive + Beads status | `include_agents`, `include_bv` | `{features, locks, ws}` |
+
+> Bridge tools are only registered when `.hive/` directory exists. Without Agent Hive, the standard 21 core tools + 6 br-only tools are available.
 
 ---
 

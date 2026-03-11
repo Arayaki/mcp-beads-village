@@ -1,6 +1,6 @@
 # Beads Village MCP - Quick Reference
 
-> Works with `bd` (Go) or `br` (Rust) backends. Auto-detected, or set `BEADS_BACKEND=bd|br`.
+> Works with `bd` (Go) or `br` (Rust) backends. Auto-detected: **br is preferred** when both are installed. Override with `BEADS_BACKEND=bd|br`.
 
 ## Workflow
 
@@ -76,6 +76,25 @@ village_tui()                                  # Launch from MCP
 | `bv_plan` | Parallel execution tracks (requires bv) |
 | `bv_priority` | Priority recommendations (requires bv) |
 | `bv_diff` | Compare git revisions (requires bv) |
+
+## br-Only Tools (requires beads_rust)
+
+| Tool | Use |
+|------|-----|
+| `search` | Full-text issue search (query, status, label, limit) |
+| `stale` | Find stale issues (days, status) |
+| `changelog` | Generate changelog (since, since_tag) |
+| `graph` | Dependency graph (issue, all, compact) |
+| `defer` | Defer issues (ids[], until) |
+| `undefer` | Make deferred issues ready (ids[]) |
+
+## Hive Bridge Tools (optional, when `.hive/` exists)
+
+| Tool | Use |
+|------|-----|
+| `hive_lock` | Reserve files for Hive task (paths[], task, ttl) |
+| `hive_unlock` | Release Hive file reservations |
+| `hive_status_bridge` | Combined Hive + Beads status |
 
 ## Response Fields
 
