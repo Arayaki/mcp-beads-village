@@ -2,11 +2,17 @@ import json
 import os
 import uuid
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 
 from .. import state as _state
 from ..state import AGENT, S, global_mail_dir, mail_dir
 from ..helpers import j
+from ..messaging import (
+    MessageEnvelope,
+    cleanup_messages,
+    create_envelope,
+    envelope_to_dict,
+)
 
 
 async def send_msg(
@@ -16,28 +22,23 @@ async def send_msg(
     thread_id: str = "",
     importance: str = "normal",
     global_broadcast: bool = False,
+    cc: Optional[List[str]] = None,
+    ack_required: bool = False,
 ) -> dict:
-    """Send message to other agents.
+    env = create_envelope(
+        subject=subj,
+        sender=AGENT,
+        to=to,
+        body=body,
+        thread_id=thread_id or S.issue or "",
+        importance=importance,
+        cc=cc,
+        ack_required=ack_required,
+        issue=S.issue or "",
+        workspace=_state.WS,
+    )
 
-    Args:
-        subj: Message subject
-        body: Message body
-        to: Recipient ('all' for broadcast, or specific agent ID)
-        thread_id: Thread ID for grouping messages
-        importance: 'low', 'normal', or 'high'
-        global_broadcast: If True, send to global mail hub (visible to ALL agents across ALL workspaces)
-    """
-    msg = {
-        "f": AGENT,
-        "t": to,
-        "s": subj,
-        "b": body,
-        "ts": datetime.now().isoformat(),
-        "thread": thread_id or S.issue or "",
-        "imp": importance,
-        "issue": S.issue,
-        "ws": _state.WS,
-    }
+    msg = envelope_to_dict(env)
     ts = datetime.now().timestamp()
     unique = uuid.uuid4().hex[:6]
 
@@ -51,15 +52,11 @@ async def send_msg(
 
 
 async def recv_msgs(
-    n: int = 5, unread_only: bool = False, include_global: bool = True
+    n: int = 5,
+    unread_only: bool = False,
+    include_global: bool = True,
+    thread: str = "",
 ) -> List[dict]:
-    """Receive messages from other agents.
-
-    Args:
-        n: Maximum messages to return
-        unread_only: Only return unread messages
-        include_global: Also check global mail hub for cross-workspace messages
-    """
     msgs = []
 
     dirs_to_check = [mail_dir()]
@@ -88,6 +85,9 @@ async def recv_msgs(
                         m = json.load(file)
 
                     if m.get("t") not in ["all", AGENT]:
+                        continue
+
+                    if thread and m.get("thread", "") != thread:
                         continue
 
                     if unread_only:
@@ -120,7 +120,6 @@ async def recv_msgs(
 
 
 async def tool_msg(args: dict) -> str:
-    """Send message to other agents."""
     subj = args.get("subj", "")
     if not subj:
         return j({"error": "subj required"})
@@ -130,19 +129,23 @@ async def tool_msg(args: dict) -> str:
     thread_id = args.get("thread", S.issue or "")
     importance = args.get("importance", "normal")
     global_broadcast = args.get("global", False)
+    cc = args.get("cc", [])
+    ack_required = args.get("ack_required", False)
 
-    result = await send_msg(subj, body, to, thread_id, importance, global_broadcast)
+    await send_msg(
+        subj, body, to, thread_id, importance, global_broadcast, cc, ack_required
+    )
 
     return j({"ok": 1, "global": global_broadcast})
 
 
 async def tool_inbox(args: dict) -> str:
-    """Get messages from other agents."""
     n = args.get("n", 5)
     unread = args.get("unread", False)
     include_global = args.get("global", True)
+    thread = args.get("thread", "")
 
-    msgs = await recv_msgs(n, unread, include_global)
+    msgs = await recv_msgs(n, unread, include_global, thread)
 
     items = [
         {
