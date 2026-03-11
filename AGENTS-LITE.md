@@ -1,5 +1,7 @@
 # Beads Village MCP - Quick Reference
 
+> Works with `bd` (Go) or `br` (Rust) backends. Auto-detected, or set `BEADS_BACKEND=bd|br`.
+
 ## Workflow
 
 ### Leader Agent
@@ -49,8 +51,8 @@ village_tui()                                  # Launch from MCP
 
 | Tool | Use |
 |------|-----|
-| `msg` | Send message (subj, to, global=true for broadcast) |
-| `inbox` | Get messages |
+| `msg` | Send message (subj, to, global=true for broadcast, cc, thread, ack_required) |
+| `inbox` | Get messages (thread for filtering) |
 
 ## Status & Discovery
 
@@ -62,7 +64,7 @@ village_tui()                                  # Launch from MCP
 
 | Tool | Use |
 |------|-----|
-| `sync` | Git sync |
+| `sync` | Sync with git (bd: dolt push/pull, br: br sync) |
 | `cleanup` | Remove old issues (days) |
 | `doctor` | Fix database |
 

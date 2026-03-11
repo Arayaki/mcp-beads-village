@@ -35,6 +35,8 @@ This guide helps AI agents use Beads Village MCP correctly for task management a
 
 **CRITICAL**: Always call `init()` BEFORE any other Beads tool!
 
+> **Backend support**: Works with both `bd` (Go/Beads) and `br` (Rust/Beads Rust) CLI backends. The backend is auto-detected, or set `BEADS_BACKEND=bd|br` to override.
+
 ---
 
 ## 📊 Dashboard (Human Monitoring)
@@ -424,8 +426,8 @@ claim()
 ### Messaging
 | Tool | When to Use | Key Args | Returns |
 |------|-------------|----------|---------|
-| `msg` | Send message or broadcast | `subj`, `body`, `to`, `global` | `{sent}` |
-| `inbox` | Check messages | `n`, `unread`, `global` | `[{f, s, b, ts}...]` |
+| `msg` | Send message or broadcast | `subj`, `body`, `to`, `global`, `cc`, `thread`, `ack_required` | `{sent}` |
+| `inbox` | Check messages | `n`, `unread`, `global`, `thread` | `[{f, s, b, ts}...]` |
 
 **Broadcasting (replaces old `broadcast` tool):**
 ```python
@@ -446,7 +448,7 @@ status(include_agents=true)
 ### Maintenance
 | Tool | When to Use | Key Args | Returns |
 |------|-------------|----------|---------|
-| `sync` | Force git sync | - | `{ok}` |
+| `sync` | Sync with git (bd: dolt push/pull, br: br sync) | - | `{ok}` |
 | `cleanup` | Remove old closed issues | `days` | `{deleted}` |
 | `doctor` | Fix database issues | - | Health report |
 
@@ -780,7 +782,7 @@ init(team="ecommerce", role="qa")   # QA agent
 | Error | Cause | Solution |
 |-------|-------|----------|
 | `workspace not found` | Invalid path in init() | Check path exists |
-| `bd CLI not found` | Beads not installed | `pip install beads` |
+| `bd/br CLI not found` | Beads not installed | `pip install beads` or `cargo install --git https://github.com/Dicklesworthstone/beads_rust` |
 | `no ready tasks` | No claimable work | Use `add()` to create tasks or `ls()` to see all |
 | `file reserved by agent-X` | Conflict | Wait, message agent, or work on different files |
 | `timeout` | Slow git operation | Run `sync()` manually, check network |
