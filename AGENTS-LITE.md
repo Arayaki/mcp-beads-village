@@ -1,158 +1,87 @@
 # Beads Village MCP - Quick Reference
 
-> Works with `bd` (Go) or `br` (Rust) backends. Auto-detected: **br is preferred** when both are installed. Override with `BEADS_BACKEND=bd|br`.
+> Works with `bd` (Go) or `br` (Rust) backends. Auto-detected: **br preferred**. Override: `BEADS_BACKEND=bd|br`.
 
 ## Workflow
 
-### Leader Agent
 ```
-init(team, leader=true) → add(tags=["role"]) → assign(id,role) → monitor
-```
-
-### Worker Agent
-```
-init(team, role="fe/be/mobile") → claim() → reserve(paths) → work → done(id,msg) → restart
+# Leader: init(team, leader=true) → add(tags=["role"]) → assign(id, role) → monitor
+# Worker: init(team, role="fe") → claim() → reserve(paths) → work → done(id, msg?) → restart
 ```
 
-## Dashboard
+## Tools (21 core + 6 br-only + 3 hive bridge = 30 max)
 
-```bash
-python -m beads_village.dashboard [workspace]   # Manual launch
-village_tui()                                  # Launch from MCP
-```
+### Lifecycle
+- `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op)
+- `claim()` — Get next task (auto-filtered by role)
+- `done(id, msg?)` — Complete task, auto-releases files (msg optional but strongly recommended)
 
-## Core Tools (21 total)
+### Issues
+- `add(title, desc?, typ?, pri?, tags?, parent?, deps?)` — Create issue
+- `assign(id, role, notify?)` — Assign to role (leader only)
+- `ls(status?, limit?, offset?)` — List issues (open/closed/ready/in_progress/all)
+- `show(id)` — Get issue details
 
-| Tool | Use | Key Args |
-|------|-----|----------|
-| `init` | Join workspace (FIRST) | `ws`, `team`, `role`, `leader`, `start_tui (deprecated)` |
-| `claim` | Get next task (filtered by role) | - |
-| `done` | Complete task | `id`, `msg` |
-| `add` | Create issue | `title`, `desc`, `typ`, `pri`, `tags` |
-| `assign` | Assign to role (leader only) | `id`, `role` |
+### File Locking
+- `reserve(paths, reason?, ttl?)` — Lock before editing (TTL default 600s)
+- `release(paths?)` — Unlock (empty=all)
+- `reservations()` — Check active locks
 
-## Query Tools
+### Messaging
+- `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` — Send/broadcast
+- `inbox(n?, unread?, global?, thread?)` — Check messages (auto-cleans >7 days)
 
-| Tool | Use |
-|------|-----|
-| `ls` | List issues (status=open/closed/ready/all) |
-| `show` | Get issue details (id) |
+### Status & Maintenance
+- `status(include_agents?, include_bv?)` — Workspace overview + teammate discovery
+- `sync()` — Sync with git
+- `cleanup(days?)` — Remove old closed issues
+- `doctor()` — Fix database
 
-## File Locking
+### Dashboard & Graph (requires bv)
+- `village_tui()` — TUI dashboard
+- `bv_insights()` / `bv_plan()` / `bv_priority(limit?)` / `bv_diff(since?, as_of?)`
 
-| Tool | Use |
-|------|-----|
-| `reserve` | Lock files (paths[], ttl, reason) |
-| `release` | Unlock files |
-| `reservations` | Check locks |
+### br-Only (error with install hint on bd)
+- `search(query, status?, label?, limit?)` — Full-text search
+- `stale(days?, status?)` — Find stale issues
+- `changelog(since?, since_tag?)` — Generate changelog
+- `graph(issue?, all?, compact?)` — Dependency graph
+- `defer(ids, until?)` / `undefer(ids)` — Schedule for later
 
-## Messaging
+### Hive Bridge (only when `.hive/` exists)
+- `hive_lock(paths, task, ttl?)` — Reserve files for Hive task
+- `hive_unlock()` — Release Hive reservations
+- `hive_status_bridge(include_agents?, include_bv?)` — Combined status
 
-| Tool | Use |
-|------|-----|
-| `msg` | Send message (subj, to, global=true for broadcast, cc, thread, ack_required) |
-| `inbox` | Get messages (thread for filtering) |
+## Quick Facts
 
-## Status & Discovery
-
-| Tool | Use |
-|------|-----|
-| `status` | Workspace overview (include_agents=true for discovery, include_bv=true for bv status) |
-
-## Maintenance
-
-| Tool | Use |
-|------|-----|
-| `sync` | Sync with git (bd: dolt push/pull, br: br sync) |
-| `cleanup` | Remove old issues (days) |
-| `doctor` | Fix database |
-
-## Dashboard & Graph Tools
-
-| Tool | Use |
-|------|-----|
-| `village_tui` | Launch unified dashboard (works without bv) |
-| `bv_insights` | Graph analysis (requires bv) |
-| `bv_plan` | Parallel execution tracks (requires bv) |
-| `bv_priority` | Priority recommendations (requires bv) |
-| `bv_diff` | Compare git revisions (requires bv) |
-
-## br-Only Tools (requires beads_rust)
-
-| Tool | Use |
-|------|-----|
-| `search` | Full-text issue search (query, status, label, limit) |
-| `stale` | Find stale issues (days, status) |
-| `changelog` | Generate changelog (since, since_tag) |
-| `graph` | Dependency graph (issue, all, compact) |
-| `defer` | Defer issues (ids[], until) |
-| `undefer` | Make deferred issues ready (ids[]) |
-
-## Hive Bridge Tools (optional, when `.hive/` exists)
-
-| Tool | Use |
-|------|-----|
-| `hive_lock` | Reserve files for Hive task (paths[], task, ttl) |
-| `hive_unlock` | Release Hive file reservations |
-| `hive_status_bridge` | Combined Hive + Beads status |
-
-## Response Fields
-
-`id`=ID, `t`=title, `p`=priority(0-4), `s`=status, `f`=from, `b`=body, `tags`=role tags
-
-## Priority
-
-0=critical, 1=high, 2=normal, 3=low, 4=backlog
-
-## Types
-
-task, bug, feature, epic, chore
-
-## Role Tags
-
-`fe`=frontend, `be`=backend, `mobile`, `devops`, `qa`
+**Types**: task (default), bug, feature, epic, chore
+**Priority**: 0=critical, 1=high, 2=medium (default), 3=low, 4=backlog
+**Roles**: `fe`, `be`, `mobile`, `devops`, `qa`
+**Response fields**: `id`=ID, `t`=title, `p`=priority(0-4), `s`=status, `f`=from, `b`=body, `ts`=timestamp, `ws`=workspace, `team`=team, `role`=agent role, `leader`=bool, `tags`=role tags, `global`=from team hub, `imp`=importance
 
 ## Rules
 
-1. Always `init()` first
-2. Leader: `init(leader=true)` to assign tasks
-3. Worker: `init(role="fe/be/...")` to auto-filter tasks
-4. Always `reserve()` before editing files
-5. Create issues for work >2min
+1. Always `init()` first — everything else fails without it
+2. Always `reserve()` before editing files
+3. Always include `desc` when creating issues
+4. `release()` before switching tasks
+5. File side-issues with `add()` for work >2min
 6. Restart session after `done()`
 
-## Tool Consolidation (v1.3.0)
-
-| Old Tool | New Usage |
-|----------|-----------|
-| `broadcast` | `msg(subj, body, global=true, to="all")` |
-| `discover` | `status(include_agents=true)` |
-| `ready` | `ls(status="ready")` |
-| `bv_status` | `status(include_bv=true)` |
-| `bv_tui` | `village_tui` |
-
-## Example: Multi-Agent Setup
+## Example
 
 ```python
-# Leader creates tasks
+# Leader
 init(team="proj", leader=true)
 add(title="Login API", tags=["be"])
 add(title="Login form", tags=["fe"])
 
-# BE agent claims BE tasks
+# Worker
 init(team="proj", role="be")
-claim()  # Gets "Login API"
-
-# FE agent claims FE tasks  
-init(team="proj", role="fe")
-claim()  # Gets "Login form"
-
-# Team-wide announcement (replaces broadcast)
-msg(subj="API Ready", body="Login endpoint live", global=true, to="all")
-
-# Find teammates (replaces discover)
-status(include_agents=true)
-
-# Get claimable tasks (replaces ready)
-ls(status="ready")
+claim()  # Gets "Login API" (auto-filtered)
+reserve(paths=["src/auth.py"], reason="bd-42")
+[implement]
+done(id="bd-42", msg="JWT auth implemented")
+msg(subj="API Ready", body="POST /auth/login live", global=true, to="all")
 ```
