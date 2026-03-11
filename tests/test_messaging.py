@@ -183,6 +183,55 @@ class TestCleanupMessages:
         assert len(remaining) == 1
 
 
+class TestAutoCleanupOnInbox:
+    def test_inbox_auto_cleans_old_messages(self, mail_env):
+        """inbox() should auto-delete messages older than 7 days."""
+        from beads_village.tools.messaging import tool_inbox
+
+        # Write a 10-day-old message and a fresh one
+        _write_msg(
+            mail_env["mail"],
+            {
+                "f": "a1",
+                "t": "all",
+                "s": "ancient",
+                "b": "",
+                "ts": "2024-01-01",
+                "thread": "",
+                "imp": "normal",
+                "ws": "",
+            },
+            age_seconds=10 * 86400,
+        )
+        _write_msg(
+            mail_env["mail"],
+            {
+                "f": "a1",
+                "t": "all",
+                "s": "fresh",
+                "b": "",
+                "ts": "2024-06-01",
+                "thread": "",
+                "imp": "normal",
+                "ws": "",
+            },
+            age_seconds=0,
+        )
+
+        json_files_before = [
+            f for f in os.listdir(mail_env["mail"]) if f.endswith(".json")
+        ]
+        assert len(json_files_before) == 2
+
+        # Reading inbox should auto-cleanup the old message
+        asyncio.run(tool_inbox({"n": 10}))
+
+        json_files_after = [
+            f for f in os.listdir(mail_env["mail"]) if f.endswith(".json")
+        ]
+        assert len(json_files_after) == 1  # only the fresh one remains
+
+
 class TestEnvelopeFields:
     def test_envelope_has_all_fields(self, mail_env):
         from beads_village.messaging import MessageEnvelope

@@ -51,6 +51,9 @@ async def send_msg(
     return {"sent": 1, "global": global_broadcast}
 
 
+_AUTO_CLEANUP_DAYS = 7  # auto-delete messages older than 7 days on inbox read
+
+
 async def recv_msgs(
     n: int = 5,
     unread_only: bool = False,
@@ -62,6 +65,10 @@ async def recv_msgs(
     dirs_to_check = [mail_dir()]
     if include_global:
         dirs_to_check.append(global_mail_dir())
+
+    # Auto-cleanup old messages (like reservations auto-expire)
+    for d in dirs_to_check:
+        cleanup_messages(days=_AUTO_CLEANUP_DAYS, directory=d)
 
     for d in dirs_to_check:
         read_file = os.path.join(d, f".read_{AGENT}")

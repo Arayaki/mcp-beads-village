@@ -1,0 +1,14 @@
+{
+  "status": "done",
+  "origin": "plan",
+  "planTitle": "Fix sync, cleanup commands + command translation",
+  "dependsOn": [
+    "02-remove-daemon-client-and-create-cli-backend-abstraction"
+  ],
+  "baseCommit": "94a483acc6f316aa5e59d7c04dcadd6037b3c935",
+  "schemaVersion": 1,
+  "startedAt": "2026-03-11T05:49:28.010Z",
+  "idempotencyKey": "hive-fix-issues-deep-dive-03-fix-sync-cleanup-commands--command-translation-1",
+  "summary": "Added `translate_sync()` and `translate_cleanup(days)` to `BeadsBackend` in `cli_backend.py` — BD uses `dolt pull/push` for sync and `admin cleanup` for cleanup; BR uses `br sync` and `br admin cleanup`. Updated `tool_sync()` and `tool_cleanup()` in `server.py` to use these translate methods with direct subprocess calls instead of the old `bd(\"sync\")`/`bd(\"cleanup\", \"--days\", ...)` patterns. TDD verified: 4 new tests written, watched fail (AttributeError), then implemented to pass. All 11 tests in test_cli_backend.py pass.",
+  "completedAt": "2026-03-11T05:54:46.073Z"
+}

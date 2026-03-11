@@ -1,0 +1,14 @@
+{
+  "status": "done",
+  "origin": "plan",
+  "planTitle": "Fix TOCTOU race condition in reservations",
+  "dependsOn": [
+    "04-extract-tool-functions-into-tools-package"
+  ],
+  "baseCommit": "01df57b2a75d7c3b7e328036a68b9943efaa6620",
+  "schemaVersion": 1,
+  "startedAt": "2026-03-11T06:06:46.229Z",
+  "idempotencyKey": "hive-fix-issues-deep-dive-05-fix-toctou-race-condition-in-reservations-1",
+  "summary": "Fixed TOCTOU race in `try_atomic_reserve()` by replacing `os.path.exists()` check-then-write with `os.open(O_CREAT|O_EXCL|O_WRONLY)` for atomic new-file creation. Extracted `_write_reservation()` helper for the tempfile+replace pattern used when overwriting expired/same-agent reservations. Added `tests/test_reservations.py` with 4 TDD tests (new_succeeds, conflict_different_agent, expired_overwrite, same_agent_refresh) — all pass. Full suite: 34 passed, 2 pre-existing failures in test_bv_manager.py (unrelated).",
+  "completedAt": "2026-03-11T06:14:04.513Z"
+}

@@ -6,7 +6,7 @@
 
 ### Leader Agent
 ```
-init(team, leader=true, start_tui=true) → add(tags=["role"]) → assign(id,role) → monitor
+init(team, leader=true) → add(tags=["role"]) → assign(id,role) → monitor
 ```
 
 ### Worker Agent
@@ -18,7 +18,6 @@ init(team, role="fe/be/mobile") → claim() → reserve(paths) → work → done
 
 ```bash
 python -m beads_village.dashboard [workspace]   # Manual launch
-init(leader=true, start_tui=true)              # Auto-launch for leader
 village_tui()                                  # Launch from MCP
 ```
 
@@ -26,7 +25,7 @@ village_tui()                                  # Launch from MCP
 
 | Tool | Use | Key Args |
 |------|-----|----------|
-| `init` | Join workspace (FIRST) | `ws`, `team`, `role`, `leader`, `start_tui` |
+| `init` | Join workspace (FIRST) | `ws`, `team`, `role`, `leader`, `start_tui (deprecated)` |
 | `claim` | Get next task (filtered by role) | - |
 | `done` | Complete task | `id`, `msg` |
 | `add` | Create issue | `title`, `desc`, `typ`, `pri`, `tags` |
@@ -117,7 +116,7 @@ task, bug, feature, epic, chore
 
 ```python
 # Leader creates tasks
-init(team="proj", leader=true, start_tui=true)
+init(team="proj", leader=true)
 add(title="Login API", tags=["be"])
 add(title="Login form", tags=["fe"])
 

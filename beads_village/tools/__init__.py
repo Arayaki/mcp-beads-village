@@ -10,6 +10,14 @@ from .bv_tools import (
     tool_bv_diff,
     tool_village_tui,
 )
+from .br_tools import (
+    tool_search,
+    tool_stale,
+    tool_changelog,
+    tool_graph,
+    tool_defer,
+    tool_undefer,
+)
 
 TOOLS = {
     "init": {
@@ -36,7 +44,7 @@ TOOLS = {
                 },
                 "start_tui": {
                     "type": "boolean",
-                    "description": "If true and leader, auto-launch bv TUI dashboard.",
+                    "description": "Deprecated/no-op. Kept for backward compatibility; use village_tui() to launch manually.",
                 },
             },
             "required": [],
@@ -428,6 +436,143 @@ TOOLS = {
             "openWorldHint": True,
         },
     },
+    # --- br-only tools (beads_rust) ---
+    "search": {
+        "fn": tool_search,
+        "desc": "Full-text search issues by query. (br only, returns error on bd)",
+        "input": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query text"},
+                "status": {
+                    "type": "string",
+                    "description": "Filter: open|closed|in_progress|all",
+                },
+                "label": {"type": "string", "description": "Filter by label"},
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results (default: 20)",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "stale": {
+        "fn": tool_stale,
+        "desc": "Find stale issues not updated in N days. (br only)",
+        "input": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Days threshold (default: 30)",
+                },
+                "status": {"type": "string", "description": "Filter by status"},
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "changelog": {
+        "fn": tool_changelog,
+        "desc": "Generate changelog from closed issues. (br only)",
+        "input": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "string",
+                    "description": "Start date (RFC3339 or relative)",
+                },
+                "since_tag": {"type": "string", "description": "Git tag to start from"},
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "graph": {
+        "fn": tool_graph,
+        "desc": "Visualize dependency graph. (br only)",
+        "input": {
+            "type": "object",
+            "properties": {
+                "issue": {
+                    "type": "string",
+                    "description": "Root issue ID (omit for all)",
+                },
+                "compact": {"type": "boolean", "description": "Compact view"},
+                "all": {"type": "boolean", "description": "Include closed issues"},
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "defer": {
+        "fn": tool_defer,
+        "desc": "Defer issues (schedule for later). (br only)",
+        "input": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Issue IDs to defer",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "Defer until date (RFC3339 or relative)",
+                },
+            },
+            "required": ["ids"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "undefer": {
+        "fn": tool_undefer,
+        "desc": "Undefer issues (make ready again). (br only)",
+        "input": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Issue IDs to undefer",
+                },
+            },
+            "required": ["ids"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
 }
 
 
@@ -470,4 +615,10 @@ __all__ = [
     "tool_bv_priority",
     "tool_bv_diff",
     "tool_village_tui",
+    "tool_search",
+    "tool_stale",
+    "tool_changelog",
+    "tool_graph",
+    "tool_defer",
+    "tool_undefer",
 ]

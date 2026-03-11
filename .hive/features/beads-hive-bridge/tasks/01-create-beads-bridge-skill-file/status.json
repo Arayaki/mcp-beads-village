@@ -1,0 +1,12 @@
+{
+  "status": "done",
+  "origin": "plan",
+  "planTitle": "Create beads-bridge skill file",
+  "dependsOn": [],
+  "baseCommit": "d936b72261e7938169eb6f51748155072af7a5bf",
+  "schemaVersion": 1,
+  "startedAt": "2026-03-11T08:07:26.409Z",
+  "idempotencyKey": "hive-beads-hive-bridge-01-create-beads-bridge-skill-file-1",
+  "summary": "Created `~/.config/opencode/skills/beads-bridge/SKILL.md` with YAML frontmatter (name: beads-bridge, description) and comprehensive agent instructions. Covers all 5 lifecycle hooks (worktree start, file editing, task completion, blocked state, resume), reserve/release patterns (basic, incremental, selective), messaging patterns (broadcast, directed, threaded), conflict resolution decision tree, and recovery instructions (stale locks, lost state, database repair). Includes tool availability check section so agents gracefully degrade when Beads tools are absent. Verified: file exists, frontmatter correct, 0 agent-hive source references.",
+  "completedAt": "2026-03-11T08:15:50.993Z"
+}

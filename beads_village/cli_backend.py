@@ -21,14 +21,14 @@ def detect_backend() -> BackendType:
         if shutil.which(env):
             return BackendType(env)
 
-    if shutil.which("bd"):
-        return BackendType.BD
     if shutil.which("br"):
         return BackendType.BR
+    if shutil.which("bd"):
+        return BackendType.BD
 
     raise FileNotFoundError(
-        "No beads CLI found. Install bd (Go): go install github.com/steveyegge/beads/cmd/bd@latest "
-        "or br (Rust): cargo install beads_rust"
+        "No beads CLI found. Install br (Rust, recommended): cargo install --git https://github.com/Dicklesworthstone/beads_rust "
+        "or bd (Go): go install github.com/steveyegge/beads/cmd/bd@latest"
     )
 
 
@@ -42,25 +42,78 @@ class BeadsBackend:
         self.timeout = timeout
 
     def translate_sync(self) -> List[List[str]]:
+        """Translate sync to backend-specific commands.
+
+        BD: dolt pull + dolt push (Dolt version control)
+        BR: sync --flush-only (export DB->JSONL) + sync --import-only (import JSONL->DB)
+            br sync requires explicit mode; bare `br sync` fails.
+        """
         if self.backend_type == BackendType.BD:
             return [[self.binary, "dolt", "pull"], [self.binary, "dolt", "push"]]
-        return [[self.binary, "sync"]]
+        return [
+            [self.binary, "sync", "--flush-only", "--json"],
+            [self.binary, "sync", "--import-only", "--json"],
+        ]
 
     def translate_cleanup(self, days: int = 2) -> List[str]:
-        return [self.binary, "admin", "cleanup", "--older-than", f"{days}d", "--json"]
+        """Translate cleanup to backend-specific commands.
+
+        BD: admin cleanup --older-than Nd (age-based issue removal)
+        BR: doctor --repair (no age-based cleanup exists; runs diagnostics + repair)
+            The days arg is kept for API compat but ignored by br.
+        """
+        if self.backend_type == BackendType.BD:
+            return [
+                self.binary,
+                "admin",
+                "cleanup",
+                "--older-than",
+                f"{days}d",
+                "--json",
+            ]
+        return [self.binary, "doctor", "--repair", "--json"]
+
+    def translate_doctor(self) -> List[str]:
+        """Translate doctor to backend-specific commands.
+
+        BD: doctor --fix
+        BR: doctor --repair (br uses --repair, not --fix)
+        """
+        if self.backend_type == BackendType.BD:
+            return [self.binary, "doctor", "--fix", "--json"]
+        return [self.binary, "doctor", "--repair", "--json"]
+
+    def do_sync(self) -> Dict[str, Any]:
+        """Run all sync commands for this backend. Convenience wrapper."""
+        results = []
+        for cmd in self.translate_sync():
+            try:
+                r = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    timeout=self.timeout,
+                    cwd=self.working_dir,
+                )
+                results.append({"cmd": cmd, "ok": r.returncode == 0})
+            except Exception:
+                results.append({"cmd": cmd, "ok": False})
+        return {"ok": 1, "results": results}
 
     def run(self, *args: str, timeout: float | None = None) -> Dict[str, Any]:
         t = timeout if timeout is not None else self.timeout
         try:
             cmd = [self.binary, *args]
+            # Commands that should auto-append --json for structured output.
+            # Both bd and br support --json as a global flag on these commands.
             json_cmds = {
                 "list",
                 "ready",
                 "show",
-                "stats",
-                "doctor",
-                "cleanup",
                 "create",
+                "doctor",
+                "close",
+                "update",
+                "init",
             }
             if args and args[0] in json_cmds and "--json" not in args:
                 cmd.append("--json")

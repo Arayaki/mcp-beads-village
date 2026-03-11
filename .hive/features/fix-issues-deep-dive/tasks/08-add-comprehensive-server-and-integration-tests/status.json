@@ -1,0 +1,19 @@
+{
+  "status": "done",
+  "origin": "plan",
+  "planTitle": "Add comprehensive server and integration tests",
+  "dependsOn": [
+    "02-remove-daemon-client-and-create-cli-backend-abstraction",
+    "03-fix-sync-cleanup-commands--command-translation",
+    "04-extract-tool-functions-into-tools-package",
+    "05-fix-toctou-race-condition-in-reservations",
+    "06-upgrade-messaging-with-agent-mail-concepts",
+    "07-fix-version-mismatch-and-minor-issues"
+  ],
+  "baseCommit": "b382df1f91078e4485a917d7370fb02a2842e3d5",
+  "schemaVersion": 1,
+  "startedAt": "2026-03-11T06:22:05.325Z",
+  "idempotencyKey": "hive-fix-issues-deep-dive-08-add-comprehensive-server-and-integration-tests-1",
+  "summary": "Created 4 test files: `tests/test_server_protocol.py` (4 tests: initialize, tools_list_count, unknown_tool_error, ping), `tests/test_tools_lifecycle.py` (3 tests: init_creates_directories, claim_no_tasks, done_clears_state), `tests/test_tools_issues.py` (3 tests: add_requires_title, add_validates_priority, ls_returns_paginated), `tests/test_state.py` (2 tests: state_defaults, reserved_files_is_set). All 12 new tests pass, all 52 pre-existing tests unaffected. Full suite: 64 passed, 0 failures. All backend calls mocked — no real bd/br binary required.",
+  "completedAt": "2026-03-11T06:27:38.244Z"
+}

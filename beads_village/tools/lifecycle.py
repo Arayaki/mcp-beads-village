@@ -66,7 +66,7 @@ async def tool_init(args: dict) -> str:
         team: Team/project name to join. Can switch teams at runtime.
         role: Agent role (fe/be/mobile/devops/qa/etc). Used for task filtering.
         leader: If True, this agent can assign tasks to others.
-        start_tui: If True and leader, auto-launch bv TUI dashboard for human monitoring.
+        start_tui: Deprecated/no-op. Kept for backward compatibility; use village_tui() manually.
     """
     if args.get("ws"):
         _state.WS = os.path.abspath(args["ws"])
@@ -97,7 +97,7 @@ async def tool_init(args: dict) -> str:
             return j(
                 {
                     "error": err_msg,
-                    "hint": "Ensure 'bd' CLI is installed: go install github.com/steveyegge/beads/cmd/bd@latest",
+                    "hint": "Ensure beads CLI is installed. Recommended: br (Rust) via cargo install --git https://github.com/Dicklesworthstone/beads_rust ; alternative: bd (Go) via go install github.com/steveyegge/beads/cmd/bd@latest",
                 }
             )
 
@@ -139,23 +139,9 @@ async def tool_init(args: dict) -> str:
 
     available_teams = get_available_teams()
 
+    # Backward-compatible no-op: keep accepting start_tui without auto-launching.
+    # Dashboard launch is now manual-only via village_tui().
     tui_started = False
-    if S.is_leader and args.get("start_tui"):
-        try:
-            import subprocess
-            import sys
-
-            subprocess.Popen(
-                [sys.executable, "-m", "beads_village.dashboard", _state.WS],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-                if os.name == "nt"
-                else 0,
-            )
-            tui_started = True
-        except Exception:
-            pass
 
     return j(
         {
@@ -178,7 +164,7 @@ async def tool_claim(_args: dict) -> str:
     If agent has a role set, will prioritize tasks with matching tags.
     Tasks with tags that don't match agent's role are filtered out.
     """
-    await bd("sync")
+    _get_backend().do_sync()
 
     r = await bd("ready")
 
@@ -279,7 +265,7 @@ async def tool_done(args: dict) -> str:
                     pass
         S.reserved_files.clear()
 
-    await bd("sync")
+    _get_backend().do_sync()
 
     await send_msg(f"done:{issue_id}", msg, importance="high")
 

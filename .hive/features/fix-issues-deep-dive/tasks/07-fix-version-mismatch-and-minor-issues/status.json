@@ -1,0 +1,15 @@
+{
+  "status": "done",
+  "origin": "plan",
+  "planTitle": "Fix version mismatch and minor issues",
+  "dependsOn": [
+    "02-remove-daemon-client-and-create-cli-backend-abstraction",
+    "06-upgrade-messaging-with-agent-mail-concepts"
+  ],
+  "baseCommit": "b1389f46c2ead885f065b6745dd124e681d6d8a2",
+  "schemaVersion": 1,
+  "startedAt": "2026-03-11T06:14:42.065Z",
+  "idempotencyKey": "hive-fix-issues-deep-dive-07-fix-version-mismatch-and-minor-issues-1",
+  "summary": "Fixed `_is_valid_bv()` in `bv_manager.py` by replacing hard-coded version string checks (`v0.`/`v1.`/`version`) with regex `re.match(r'bv\\s+(v(ersion\\s+)?)?\\d+\\.\\d+', ...)` to accept any bv version (v2+). Updated both `pyproject.toml` and `package.json` versions from mismatched 1.3.0/1.3.3 to unified \"1.4.0\". Added 7 TDD tests in `TestIsValidBv` class (v0, v1, v2, long-form, wrong binary, nonzero exit, timeout) and fixed 2 pre-existing test failures by adding `_is_valid_bv` mocks. All 23 tests pass.",
+  "completedAt": "2026-03-11T06:18:50.804Z"
+}

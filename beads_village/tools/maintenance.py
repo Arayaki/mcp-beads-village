@@ -110,8 +110,29 @@ async def tool_cleanup(args: dict) -> str:
 
 
 async def tool_doctor(_args: dict) -> str:
-    """Check and fix beads health."""
-    r = await bd("doctor", "--fix")
+    """Check and fix beads health.
+
+    Uses backend-specific flags: bd uses --fix, br uses --repair.
+    """
+    backend = _get_backend()
+    cmd = backend.translate_doctor()
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=backend.timeout,
+            cwd=backend.working_dir,
+        )
+        stdout = result.stdout.decode().strip() if result.stdout else ""
+        if result.returncode != 0:
+            stderr = result.stderr.decode()[:200] if result.stderr else ""
+            return j({"ok": 0, "error": stderr or "doctor failed"})
+        try:
+            r = json.loads(stdout) if stdout else {"ok": 1}
+        except json.JSONDecodeError:
+            r = {"ok": 1, "output": stdout}
+    except Exception as e:
+        return j({"ok": 0, "error": str(e)[:100]})
     return j(r)
 
 
@@ -206,7 +227,7 @@ async def tool_status(args: dict) -> str:
         else:
             result["bv"] = {
                 "available": False,
-                "hint": "Install bv: go install github.com/Dicklesworthstone/beads_viewer/cmd/bv@latest",
+                "hint": "Install the bv binary separately if you want graph analytics; core Beads Village tools work without it.",
             }
 
     return j(result)

@@ -1,0 +1,16 @@
+{
+  "status": "done",
+  "origin": "plan",
+  "planTitle": "Extract tool functions into tools/ package",
+  "dependsOn": [
+    "01-extract-state-config-and-helpers-into-separate-modules",
+    "02-remove-daemon-client-and-create-cli-backend-abstraction",
+    "03-fix-sync-cleanup-commands--command-translation"
+  ],
+  "baseCommit": "2883b5168e7d63c976d222dffa0b75ca2f52b40e",
+  "schemaVersion": 1,
+  "startedAt": "2026-03-11T05:55:22.934Z",
+  "idempotencyKey": "hive-fix-issues-deep-dive-04-extract-tool-functions-into-tools-package-1",
+  "summary": "Created `beads_village/tools/` package with 6 modules: `lifecycle.py` (tool_init, tool_claim, tool_done + register_agent + backend helpers), `issues.py` (tool_add, tool_assign, tool_ls, tool_show), `reservations.py` (tool_reserve, tool_release, tool_reservations + try_atomic_reserve, cleanup_expired, get_active_reservations, check_reservation_conflict), `messaging.py` (tool_msg, tool_inbox + send_msg, recv_msgs), `maintenance.py` (tool_sync, tool_cleanup, tool_doctor, tool_status + agent heartbeat/discovery helpers), `bv_tools.py` (bv_insights, bv_plan, bv_priority, bv_diff, village_tui + _get_bv). TOOLS registry moved to `tools/__init__.py`, server.py slimmed to 153 lines (handle_request + run_server only). Verified: TOOLS=21, tools/list=21, all 30 pre-existing passing tests still pass, server.py < 250 lines.",
+  "completedAt": "2026-03-11T06:06:07.667Z"
+}

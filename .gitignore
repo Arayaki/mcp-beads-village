@@ -44,3 +44,23 @@ nul
 
 # Logs
 *.log
+
+# Dolt database files (added by bd init)
+.dolt/
+*.db
+
+# Beads runtime data
+.beads/interactions.jsonl
+.beads-village/agents.json
+
+# Hive worktrees (branches already in git)
+.hive/.worktrees/
+
+# Research reference repos
+Codebeads-go-ref/
+Codebeads-rust-ref/
+Codemcp-agent-mail-ref/
+
+# Pytest temp directories
+pytest-of-*/
+pytest_cache/

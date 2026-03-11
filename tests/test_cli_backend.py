@@ -12,7 +12,16 @@ def test_backend_type_enum():
     assert BackendType.BR.value == "br"
 
 
-def test_detect_bd():
+def test_detect_br_preferred_when_both_available():
+    with patch(
+        "shutil.which",
+        side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("bd", "br") else None,
+    ):
+        result = detect_backend()
+    assert result == BackendType.BR
+
+
+def test_detect_bd_fallback_when_only_bd_available():
     with patch(
         "shutil.which", side_effect=lambda cmd: "/usr/bin/bd" if cmd == "bd" else None
     ):
@@ -39,6 +48,16 @@ def test_detect_env_override():
         with patch("shutil.which", return_value="/usr/bin/br"):
             result = detect_backend()
     assert result == BackendType.BR
+
+
+def test_detect_env_override_bd_even_when_br_exists():
+    with patch.dict(os.environ, {"BEADS_BACKEND": "bd"}):
+        with patch(
+            "shutil.which",
+            side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("bd", "br") else None,
+        ):
+            result = detect_backend()
+    assert result == BackendType.BD
 
 
 def test_run_json():
@@ -81,7 +100,9 @@ def test_translate_sync_bd():
 def test_translate_sync_br():
     b = BeadsBackend(BackendType.BR, "/tmp")
     cmds = b.translate_sync()
-    assert cmds == [["br", "sync"]]
+    assert len(cmds) == 2
+    assert cmds[0] == ["br", "sync", "--flush-only", "--json"]
+    assert cmds[1] == ["br", "sync", "--import-only", "--json"]
 
 
 def test_translate_cleanup_bd():
@@ -93,4 +114,44 @@ def test_translate_cleanup_bd():
 def test_translate_cleanup_br():
     b = BeadsBackend(BackendType.BR, "/tmp")
     cmd = b.translate_cleanup(days=3)
-    assert cmd == ["br", "admin", "cleanup", "--older-than", "3d", "--json"]
+    assert cmd == ["br", "doctor", "--repair", "--json"]
+
+
+def test_translate_doctor_bd():
+    b = BeadsBackend(BackendType.BD, "/tmp")
+    cmd = b.translate_doctor()
+    assert cmd == ["bd", "doctor", "--fix", "--json"]
+
+
+def test_translate_doctor_br():
+    b = BeadsBackend(BackendType.BR, "/tmp")
+    cmd = b.translate_doctor()
+    assert cmd == ["br", "doctor", "--repair", "--json"]
+
+
+def test_do_sync_bd():
+    b = BeadsBackend(BackendType.BD, "/tmp")
+    fake = MagicMock()
+    fake.returncode = 0
+    fake.stdout = b""
+    fake.stderr = b""
+    with patch("subprocess.run", return_value=fake) as mock_run:
+        result = b.do_sync()
+    assert result["ok"] == 1
+    assert len(mock_run.call_args_list) == 2
+    assert mock_run.call_args_list[0][0][0] == ["bd", "dolt", "pull"]
+    assert mock_run.call_args_list[1][0][0] == ["bd", "dolt", "push"]
+
+
+def test_do_sync_br():
+    b = BeadsBackend(BackendType.BR, "/tmp")
+    fake = MagicMock()
+    fake.returncode = 0
+    fake.stdout = b""
+    fake.stderr = b""
+    with patch("subprocess.run", return_value=fake) as mock_run:
+        result = b.do_sync()
+    assert result["ok"] == 1
+    assert len(mock_run.call_args_list) == 2
+    assert mock_run.call_args_list[0][0][0] == ["br", "sync", "--flush-only", "--json"]
+    assert mock_run.call_args_list[1][0][0] == ["br", "sync", "--import-only", "--json"]
