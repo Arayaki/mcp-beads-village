@@ -17,26 +17,14 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional, List, Any
 
-# Daemon client for faster operations (optional)
 try:
-    from .bd_daemon_client import (
-        BdDaemonClient,
-        is_daemon_available,
-        DaemonError,
-        DaemonNotRunningError,
-    )
+    from .cli_backend import BeadsBackend, BackendType, detect_backend
     from .agent_registry import get_registry, AgentInfo
 except ImportError:
-    # Running as standalone script (not as package)
     import sys
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from bd_daemon_client import (
-        BdDaemonClient,
-        is_daemon_available,
-        DaemonError,
-        DaemonNotRunningError,
-    )
+    from cli_backend import BeadsBackend, BackendType, detect_backend
     from agent_registry import get_registry, AgentInfo
 
 from . import state as _state
@@ -55,243 +43,29 @@ from .state import (
 )
 from .helpers import j, path_hash, to_posix_path, normalize_path, ensure_dir
 
-USE_DAEMON = os.environ.get("BEADS_USE_DAEMON", "1") == "1"
-
-_daemon_client: Optional[BdDaemonClient] = None
+_backend: Optional[BeadsBackend] = None
 
 # ============================================================================
 # HELPERS
 # ============================================================================
 
 
+def _get_backend() -> BeadsBackend:
+    global _backend
+    if _backend is None or _backend.working_dir != _state.WS:
+        backend_type = detect_backend()
+        _backend = BeadsBackend(backend_type, working_dir=_state.WS)
+    return _backend
+
+
 def bd_sync(*args, timeout: float = 30.0) -> dict:
-    """Run bd CLI command synchronously.
-
-    Runs in current WS directory - each workspace has its own beads database.
-    """
-    try:
-        cmd = ["bd", *args]
-        # Add --json if command supports it and not already present
-        json_cmds = {"list", "ready", "show", "stats", "doctor", "cleanup", "create"}
-        if args and args[0] in json_cmds and "--json" not in args:
-            cmd.append("--json")
-
-        # Run bd in current workspace
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=timeout,
-            cwd=_state.WS,
-        )
-        if result.returncode != 0:
-            stderr = result.stderr.decode()[:200] if result.stderr else ""
-            return {"error": stderr or "command failed"}
-
-        stdout = result.stdout.decode().strip() if result.stdout else ""
-        if not stdout:
-            return {"ok": 1}
-
-        try:
-            return json.loads(stdout)
-        except json.JSONDecodeError:
-            return {"output": stdout}
-    except subprocess.TimeoutExpired:
-        return {"error": "timeout"}
-    except FileNotFoundError:
-        return {"error": "bd CLI not found - install beads first"}
-    except Exception as e:
-        return {"error": str(e)[:100]}
-
-
-def _get_daemon_client() -> Optional[BdDaemonClient]:
-    """Get or create daemon client for current workspace.
-
-    Returns:
-        BdDaemonClient if daemon is available and enabled, None otherwise
-    """
-    global _daemon_client
-
-    if not USE_DAEMON:
-        return None
-
-    if not is_daemon_available(_state.WS):
-        return None
-
-    if _daemon_client is None or _daemon_client.working_dir != _state.WS:
-        _daemon_client = BdDaemonClient(working_dir=_state.WS, actor=AGENT)
-
-    return _daemon_client
+    """Run beads CLI command synchronously."""
+    return _get_backend().run(*args, timeout=timeout)
 
 
 async def bd(*args, timeout: float = 30.0) -> dict:
-    """Run bd command - uses daemon if available, falls back to CLI.
-
-    The daemon is ~10x faster than CLI for repeated operations.
-    """
-    # Try daemon first if enabled
-    daemon = _get_daemon_client()
-    if daemon:
-        try:
-            return await _bd_via_daemon(daemon, args)
-        except (DaemonError, DaemonNotRunningError):
-            # Fall back to CLI
-            pass
-
-    # Fall back to CLI
-    return bd_sync(*args, timeout=timeout)
-
-
-async def _bd_via_daemon(daemon: BdDaemonClient, args: tuple) -> dict:
-    """Execute bd command via daemon client.
-
-    Maps CLI-style args to daemon RPC calls.
-    """
-    if not args:
-        return {"error": "no command specified"}
-
-    cmd = args[0]
-
-    if cmd == "init":
-        # Init doesn't go through daemon
-        raise DaemonNotRunningError("init must use CLI")
-
-    elif cmd == "ready":
-        limit = 5
-        # Parse --limit from args
-        for i, arg in enumerate(args):
-            if arg == "--limit" and i + 1 < len(args):
-                try:
-                    limit = int(args[i + 1])
-                except ValueError:
-                    pass
-
-        issues = await daemon.ready(limit=limit)
-        return issues if isinstance(issues, list) else [issues] if issues else []
-
-    elif cmd == "list":
-        status = None
-        limit = 10
-        for i, arg in enumerate(args):
-            if arg == "--status" and i + 1 < len(args):
-                status = args[i + 1]
-            elif arg == "--limit" and i + 1 < len(args):
-                try:
-                    limit = int(args[i + 1])
-                except ValueError:
-                    pass
-
-        issues = await daemon.list_issues(status=status, limit=limit)
-        return issues if isinstance(issues, list) else [issues] if issues else []
-
-    elif cmd == "show" and len(args) > 1:
-        issue_id = args[1]
-        return await daemon.show(issue_id)
-
-    elif cmd == "create":
-        # Parse create args
-        title = args[1] if len(args) > 1 else ""
-        issue_type = "task"
-        priority = 2
-        description = ""
-        deps = []
-        has_labels = False
-
-        i = 2
-        while i < len(args):
-            arg = args[i]
-            if arg in ("-t", "--type") and i + 1 < len(args):
-                issue_type = args[i + 1]
-                i += 2
-            elif arg in ("-p", "--priority") and i + 1 < len(args):
-                try:
-                    priority = int(args[i + 1])
-                except ValueError:
-                    pass
-                i += 2
-            elif arg in ("-d", "--description") and i + 1 < len(args):
-                description = args[i + 1]
-                i += 2
-            elif arg == "--deps" and i + 1 < len(args):
-                deps.append(args[i + 1])
-                i += 2
-            elif arg in ("--labels", "-l") and i + 1 < len(args):
-                # --labels is comma-separated for create command
-                has_labels = True
-                i += 2
-            elif arg == "--json":
-                i += 1  # Skip
-            else:
-                i += 1
-
-        # If labels are used, fall back to CLI (daemon may not support labels yet)
-        if has_labels:
-            raise DaemonNotRunningError(
-                "Labels not supported by daemon, falling back to CLI"
-            )
-
-        return await daemon.create(
-            title=title,
-            issue_type=issue_type,
-            priority=priority,
-            description=description,
-            deps=deps if deps else None,
-        )
-
-    elif cmd == "update" and len(args) > 1:
-        issue_id = args[1]
-        status = None
-        priority = None
-        has_labels = False
-
-        for i, arg in enumerate(args):
-            if arg == "--status" and i + 1 < len(args):
-                status = args[i + 1]
-            elif arg in ("-p", "--priority") and i + 1 < len(args):
-                try:
-                    priority = int(args[i + 1])
-                except ValueError:
-                    pass
-            elif arg in ("--add-label", "--remove-label", "--set-labels"):
-                # Any label-related flag means we need CLI fallback
-                has_labels = True
-
-        # If labels are used, fall back to CLI (daemon may not support labels yet)
-        if has_labels:
-            raise DaemonNotRunningError(
-                "Labels not supported by daemon, falling back to CLI"
-            )
-
-        return await daemon.update(issue_id, status=status, priority=priority)
-
-    elif cmd == "close" and len(args) > 1:
-        issue_id = args[1]
-        reason = "Completed"
-        for i, arg in enumerate(args):
-            if arg == "--reason" and i + 1 < len(args):
-                reason = args[i + 1]
-
-        return await daemon.close(issue_id, reason=reason)
-
-    elif cmd == "sync":
-        return await daemon.sync()
-
-    elif cmd == "stats":
-        return await daemon.stats()
-
-    elif cmd == "dep" and len(args) > 3 and args[1] == "add":
-        from_id = args[2]
-        to_id = args[3]
-        dep_type = "blocks"
-        for i, arg in enumerate(args):
-            if arg == "--type" and i + 1 < len(args):
-                dep_type = args[i + 1]
-
-        await daemon.add_dependency(from_id, to_id, dep_type)
-        return {"ok": 1}
-
-    else:
-        # Command not supported by daemon, fall back to CLI
-        raise DaemonNotRunningError(f"Command '{cmd}' not supported by daemon")
+    """Run beads CLI command. Uses detected backend (bd or br)."""
+    return _get_backend().run(*args, timeout=timeout)
 
 
 def try_atomic_reserve(path: str, reservation: dict) -> tuple:
