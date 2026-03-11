@@ -8,28 +8,12 @@ from ..state import AGENT, S, reservation_dir
 from ..helpers import j, path_hash, normalize_path
 
 
-def try_atomic_reserve(path: str, reservation: dict) -> tuple:
-    """Atomically try to create reservation file.
-
-    Uses temp file + rename pattern for atomicity.
-    On Windows, os.replace() is used which is atomic.
+def _write_reservation(res_file: str, reservation: dict) -> tuple:
+    """Write reservation via temp file + atomic replace.
 
     Returns:
         (success: bool, existing_reservation: Optional[dict])
     """
-    res_file = os.path.join(reservation_dir(), f"{path_hash(path)}.json")
-    now = datetime.now()
-
-    if os.path.exists(res_file):
-        try:
-            with open(res_file, encoding="utf-8") as f:
-                existing = json.load(f)
-            if datetime.fromisoformat(existing["expires"]) > now:
-                if existing["agent"] != AGENT:
-                    return False, existing
-        except (json.JSONDecodeError, OSError, KeyError, ValueError):
-            pass
-
     fd = None
     tmp_path = None
     try:
@@ -54,6 +38,48 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def try_atomic_reserve(path: str, reservation: dict) -> tuple:
+    """Atomically try to create or take over a reservation file.
+
+    Uses O_CREAT|O_EXCL for new file creation to eliminate TOCTOU race.
+    Falls back to read-then-replace for existing files (expired/same-agent).
+
+    Returns:
+        (success: bool, existing_reservation: Optional[dict])
+    """
+    res_file = os.path.join(reservation_dir(), f"{path_hash(path)}.json")
+    now = datetime.now()
+
+    try:
+        fd = os.open(res_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        pass
+    except OSError:
+        return False, None
+    else:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(reservation, f)
+            return True, None
+        except OSError:
+            try:
+                os.unlink(res_file)
+            except OSError:
+                pass
+            return False, None
+
+    try:
+        with open(res_file, encoding="utf-8") as f:
+            existing = json.load(f)
+        if datetime.fromisoformat(existing["expires"]) > now:
+            if existing["agent"] != AGENT:
+                return False, existing
+    except (json.JSONDecodeError, OSError, KeyError, ValueError):
+        pass
+
+    return _write_reservation(res_file, reservation)
 
 
 def cleanup_expired_reservations():
