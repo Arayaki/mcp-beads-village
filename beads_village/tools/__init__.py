@@ -282,9 +282,21 @@ TOOLS = {
                 "subj": {"type": "string", "description": "Subject"},
                 "body": {"type": "string", "description": "Message body"},
                 "to": {"type": "string", "description": "Recipient or 'all'"},
-                "thread": {"type": "string", "description": "Thread ID"},
+                "thread": {
+                    "type": "string",
+                    "description": "Thread ID (defaults to current issue)",
+                },
                 "importance": {"type": "string", "description": "low|normal|high"},
                 "global": {"type": "boolean", "description": "Send to all workspaces"},
+                "cc": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "CC list of agent IDs",
+                },
+                "ack_required": {
+                    "type": "boolean",
+                    "description": "Request read acknowledgement (default: false)",
+                },
             },
             "required": ["subj"],
         },
@@ -297,13 +309,14 @@ TOOLS = {
     },
     "inbox": {
         "fn": tool_inbox,
-        "desc": "Get messages. Includes global by default.",
+        "desc": "Get messages. Includes global by default. Filter by thread.",
         "input": {
             "type": "object",
             "properties": {
                 "n": {"type": "integer", "description": "Max messages (default:5)"},
                 "unread": {"type": "boolean", "description": "Unread only"},
                 "global": {"type": "boolean", "description": "Include cross-workspace"},
+                "thread": {"type": "string", "description": "Filter by thread ID"},
             },
             "required": [],
         },
