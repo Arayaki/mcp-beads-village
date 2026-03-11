@@ -1,0 +1,212 @@
+import json
+import os
+import subprocess
+from datetime import datetime, timedelta
+from typing import List
+
+from .. import state as _state
+from ..state import AGENT, S, agent_registry_dir
+from ..helpers import j
+from .lifecycle import _get_backend, bd
+from .reservations import get_active_reservations
+
+
+def update_agent_heartbeat() -> None:
+    """Update last_seen timestamp for this agent."""
+    reg_file = os.path.join(agent_registry_dir(), f"{AGENT}.json")
+
+    if os.path.exists(reg_file):
+        try:
+            with open(reg_file, encoding="utf-8") as f:
+                reg = json.load(f)
+            reg["last_seen"] = datetime.now().isoformat()
+            with open(reg_file, "w", encoding="utf-8") as f:
+                json.dump(reg, f)
+        except (json.JSONDecodeError, OSError):
+            pass
+
+
+def get_active_agents(max_age_minutes: int = 30) -> List[dict]:
+    """Get list of active agents across all workspaces.
+
+    Args:
+        max_age_minutes: Consider agent inactive if not seen within this time
+    """
+    agents = []
+    cutoff = datetime.now() - timedelta(minutes=max_age_minutes)
+
+    try:
+        for fname in os.listdir(agent_registry_dir()):
+            if not fname.endswith(".json"):
+                continue
+            try:
+                with open(
+                    os.path.join(agent_registry_dir(), fname), encoding="utf-8"
+                ) as f:
+                    reg = json.load(f)
+                last_seen = datetime.fromisoformat(reg.get("last_seen", "2000-01-01"))
+                if last_seen > cutoff:
+                    agents.append(reg)
+            except (json.JSONDecodeError, OSError, ValueError):
+                pass
+    except OSError:
+        pass
+
+    return agents
+
+
+def discover_workspaces() -> List[dict]:
+    """Discover all workspaces from registered agents in the same team.
+
+    Returns unique workspaces with their active agent counts.
+    """
+    agents = get_active_agents()
+    ws_map = {}
+
+    for agent in agents:
+        ws = agent.get("ws", "")
+        if ws:
+            if ws not in ws_map:
+                ws_map[ws] = {"ws": ws, "agents": [], "count": 0, "team": _state.TEAM}
+            ws_map[ws]["agents"].append(agent.get("agent", "unknown"))
+            ws_map[ws]["count"] += 1
+
+    return list(ws_map.values())
+
+
+async def tool_cleanup(args: dict) -> str:
+    """Cleanup old closed issues (run every few days)."""
+    days = args.get("days", 2)
+    backend = _get_backend()
+    cmd = backend.translate_cleanup(days=days)
+
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir
+        )
+        stdout = result.stdout.decode().strip() if result.stdout else ""
+        if result.returncode != 0:
+            stderr = result.stderr.decode()[:200] if result.stderr else ""
+            return j({"ok": 0, "error": stderr or "cleanup failed"})
+        try:
+            r = json.loads(stdout) if stdout else {}
+        except json.JSONDecodeError:
+            r = {"output": stdout}
+    except Exception as e:
+        return j({"ok": 0, "error": str(e)[:100]})
+
+    for sync_cmd in backend.translate_sync():
+        try:
+            subprocess.run(
+                sync_cmd,
+                capture_output=True,
+                timeout=backend.timeout,
+                cwd=backend.working_dir,
+            )
+        except Exception:
+            pass
+
+    return j({"ok": 1, "days": days, "cleaned": r.get("deleted", r.get("cleaned", 0))})
+
+
+async def tool_doctor(_args: dict) -> str:
+    """Check and fix beads health."""
+    r = await bd("doctor", "--fix")
+    return j(r)
+
+
+async def tool_sync(_args: dict) -> str:
+    """Sync beads with git."""
+    backend = _get_backend()
+    results = []
+    for cmd in backend.translate_sync():
+        try:
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=backend.timeout,
+                cwd=backend.working_dir,
+            )
+            out = r.stdout.decode().strip() if r.stdout else ""
+            err = r.stderr.decode().strip() if r.stderr else ""
+            results.append(
+                {"cmd": cmd, "ok": r.returncode == 0, "out": out, "err": err}
+            )
+        except Exception as e:
+            results.append({"cmd": cmd, "ok": False, "err": str(e)[:100]})
+    return j({"ok": 1, "results": results})
+
+
+async def tool_status(args: dict) -> str:
+    """Get village status overview.
+
+    Consolidated tool that includes:
+    - Basic workspace status (always)
+    - Agent/team discovery (include_agents=true)
+    - bv tool availability (include_bv=true)
+
+    Replaces: discover, bv_status (now merged here)
+    """
+    include_agents = args.get("include_agents", False)
+    include_bv = args.get("include_bv", False)
+
+    update_agent_heartbeat()
+
+    lst = await bd("list", "--status", "open")
+    open_count = len(lst) if isinstance(lst, list) else 0
+
+    reservations = get_active_reservations()
+
+    mins = (datetime.now() - S.start).total_seconds() / 60
+
+    result = {
+        "agent": AGENT,
+        "ws": _state.WS,
+        "team": _state.TEAM,
+        "open": open_count,
+        "warn": open_count > 200,
+        "current": S.issue,
+        "reserved": len(S.reserved_files),
+        "local_agents": len(set(r.get("agent", "") for r in reservations)),
+        "min": round(mins, 1),
+        "done": S.done,
+    }
+
+    if include_agents:
+        all_agents = get_active_agents()
+        workspaces = discover_workspaces()
+        result["agents"] = [
+            {
+                "agent": a.get("agent", ""),
+                "ws": a.get("ws", ""),
+                "capabilities": a.get("capabilities", []),
+                "last_seen": a.get("last_seen", ""),
+            }
+            for a in all_agents
+        ]
+        result["workspaces"] = workspaces
+        result["team_agents"] = len(all_agents)
+        result["total_workspaces"] = len(workspaces)
+    else:
+        all_agents = get_active_agents()
+        workspaces = discover_workspaces()
+        result["team_agents"] = len(all_agents)
+        result["workspaces"] = len(workspaces)
+
+    if include_bv:
+        from .bv_tools import _get_bv
+
+        bv = _get_bv()
+        if bv.is_available:
+            result["bv"] = {
+                "available": True,
+                "version": bv.get_version(),
+                "path": bv.get_bv_path(),
+            }
+        else:
+            result["bv"] = {
+                "available": False,
+                "hint": "Install bv: go install github.com/Dicklesworthstone/beads_viewer/cmd/bv@latest",
+            }
+
+    return j(result)

@@ -1,0 +1,443 @@
+from .lifecycle import tool_init, tool_claim, tool_done
+from .issues import tool_add, tool_assign, tool_ls, tool_show
+from .reservations import tool_reserve, tool_release, tool_reservations
+from .messaging import tool_msg, tool_inbox
+from .maintenance import tool_cleanup, tool_doctor, tool_sync, tool_status
+from .bv_tools import (
+    tool_bv_insights,
+    tool_bv_plan,
+    tool_bv_priority,
+    tool_bv_diff,
+    tool_village_tui,
+)
+
+TOOLS = {
+    "init": {
+        "fn": tool_init,
+        "desc": "Join workspace. MUST call first. Returns agent ID, workspace, team.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "ws": {
+                    "type": "string",
+                    "description": "Workspace path (default: cwd)",
+                },
+                "team": {
+                    "type": "string",
+                    "description": "Team name to join (default: 'default')",
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Agent role (fe/be/mobile/devops/qa). Used for task filtering.",
+                },
+                "leader": {
+                    "type": "boolean",
+                    "description": "If true, agent can assign tasks to others.",
+                },
+                "start_tui": {
+                    "type": "boolean",
+                    "description": "If true and leader, auto-launch bv TUI dashboard.",
+                },
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "claim": {
+        "fn": tool_claim,
+        "desc": "Claim next ready task. Filters by role if set. Auto-syncs, marks in_progress.",
+        "input": {"type": "object", "properties": {}, "required": []},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+    },
+    "done": {
+        "fn": tool_done,
+        "desc": "Complete task. Auto-releases files, syncs. Restart session after.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Issue ID to close"},
+                "msg": {"type": "string", "description": "What was done"},
+            },
+            "required": ["id"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "add": {
+        "fn": tool_add,
+        "desc": "Create issue. Use tags to assign to roles (fe/be/mobile/etc).",
+        "input": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Actionable title"},
+                "desc": {"type": "string", "description": "Why/what/how context"},
+                "typ": {"type": "string", "description": "task|bug|feature|epic|chore"},
+                "pri": {
+                    "type": "integer",
+                    "description": "0=critical,1=high,2=normal,3=low,4=backlog",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Role tags: fe,be,mobile,devops,qa",
+                },
+                "deps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "type:id format",
+                },
+                "parent": {"type": "string", "description": "Parent issue ID"},
+            },
+            "required": ["title"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+    },
+    "assign": {
+        "fn": tool_assign,
+        "desc": "Assign task to role (leader only). Adds tag and notifies team.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Issue ID to assign"},
+                "role": {
+                    "type": "string",
+                    "description": "Role to assign: fe,be,mobile,devops,qa",
+                },
+                "notify": {
+                    "type": "boolean",
+                    "description": "Broadcast notification (default: true)",
+                },
+            },
+            "required": ["id", "role"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "ls": {
+        "fn": tool_ls,
+        "desc": "List issues. Use status='ready' for claimable tasks (no blockers).",
+        "input": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "description": "open|closed|in_progress|ready|all",
+                },
+                "limit": {"type": "integer", "description": "Max results (default:10)"},
+                "offset": {"type": "integer", "description": "Skip N issues"},
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "show": {
+        "fn": tool_show,
+        "desc": "Get full issue details.",
+        "input": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Issue ID"}},
+            "required": ["id"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "cleanup": {
+        "fn": tool_cleanup,
+        "desc": "Remove old closed issues. Run every few days.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Delete closed >N days (default:2)",
+                }
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "doctor": {
+        "fn": tool_doctor,
+        "desc": "Check/repair database health.",
+        "input": {"type": "object", "properties": {}, "required": []},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "sync": {
+        "fn": tool_sync,
+        "desc": "Sync with git. Pull/push changes.",
+        "input": {"type": "object", "properties": {}, "required": []},
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "reserve": {
+        "fn": tool_reserve,
+        "desc": "Lock files for editing. Prevents conflicts.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Files to lock",
+                },
+                "ttl": {
+                    "type": "integer",
+                    "description": "Seconds until expiry (default:600)",
+                },
+                "reason": {"type": "string", "description": "Why reserving"},
+            },
+            "required": ["paths"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    "release": {
+        "fn": tool_release,
+        "desc": "Unlock files. Auto-released on done().",
+        "input": {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Files to unlock (empty=all)",
+                }
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    "reservations": {
+        "fn": tool_reservations,
+        "desc": "List active file locks. Check before editing.",
+        "input": {"type": "object", "properties": {}, "required": []},
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    "msg": {
+        "fn": tool_msg,
+        "desc": "Send message. Use global=true + to='all' for team-wide broadcast.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "subj": {"type": "string", "description": "Subject"},
+                "body": {"type": "string", "description": "Message body"},
+                "to": {"type": "string", "description": "Recipient or 'all'"},
+                "thread": {"type": "string", "description": "Thread ID"},
+                "importance": {"type": "string", "description": "low|normal|high"},
+                "global": {"type": "boolean", "description": "Send to all workspaces"},
+            },
+            "required": ["subj"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    "inbox": {
+        "fn": tool_inbox,
+        "desc": "Get messages. Includes global by default.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer", "description": "Max messages (default:5)"},
+                "unread": {"type": "boolean", "description": "Unread only"},
+                "global": {"type": "boolean", "description": "Include cross-workspace"},
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    "status": {
+        "fn": tool_status,
+        "desc": "Workspace overview. Use include_agents=true for team discovery, include_bv=true for bv status.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "include_agents": {
+                    "type": "boolean",
+                    "description": "Include detailed agent/workspace info (replaces discover)",
+                },
+                "include_bv": {
+                    "type": "boolean",
+                    "description": "Include bv tool availability (replaces bv_status)",
+                },
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "bv_insights": {
+        "fn": tool_bv_insights,
+        "desc": "Graph analysis: bottlenecks, keystones, cycles, PageRank, Betweenness.",
+        "input": {"type": "object", "properties": {}, "required": []},
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "bv_plan": {
+        "fn": tool_bv_plan,
+        "desc": "Parallel execution plan with tracks.",
+        "input": {"type": "object", "properties": {}, "required": []},
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "bv_priority": {
+        "fn": tool_bv_priority,
+        "desc": "Priority recommendations based on graph analysis.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Max issues to return (default 5)",
+                }
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "bv_diff": {
+        "fn": tool_bv_diff,
+        "desc": "Compare issue changes between git revisions.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "string",
+                    "description": "Start revision (commit SHA, tag, branch, or date)",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": "End revision (default: current state)",
+                },
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    "village_tui": {
+        "fn": tool_village_tui,
+        "desc": "Launch Beads Village Dashboard TUI in new terminal. Shows teams, agents, tasks, locks, messages with live updates.",
+        "input": {"type": "object", "properties": {}, "required": []},
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+    },
+}
+
+__all__ = [
+    "TOOLS",
+    "tool_init",
+    "tool_claim",
+    "tool_done",
+    "tool_add",
+    "tool_assign",
+    "tool_ls",
+    "tool_show",
+    "tool_reserve",
+    "tool_release",
+    "tool_reservations",
+    "tool_msg",
+    "tool_inbox",
+    "tool_cleanup",
+    "tool_doctor",
+    "tool_sync",
+    "tool_status",
+    "tool_bv_insights",
+    "tool_bv_plan",
+    "tool_bv_priority",
+    "tool_bv_diff",
+    "tool_village_tui",
+]
