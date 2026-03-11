@@ -989,9 +989,34 @@ async def tool_show(args: dict) -> str:
 async def tool_cleanup(args: dict) -> str:
     """Cleanup old closed issues (run every few days)."""
     days = args.get("days", 2)
+    backend = _get_backend()
+    cmd = backend.translate_cleanup(days=days)
 
-    r = await bd("cleanup", "--days", str(days))
-    await bd("sync")
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir
+        )
+        stdout = result.stdout.decode().strip() if result.stdout else ""
+        if result.returncode != 0:
+            stderr = result.stderr.decode()[:200] if result.stderr else ""
+            return j({"ok": 0, "error": stderr or "cleanup failed"})
+        try:
+            r = json.loads(stdout) if stdout else {}
+        except json.JSONDecodeError:
+            r = {"output": stdout}
+    except Exception as e:
+        return j({"ok": 0, "error": str(e)[:100]})
+
+    for sync_cmd in backend.translate_sync():
+        try:
+            subprocess.run(
+                sync_cmd,
+                capture_output=True,
+                timeout=backend.timeout,
+                cwd=backend.working_dir,
+            )
+        except Exception:
+            pass
 
     return j({"ok": 1, "days": days, "cleaned": r.get("deleted", r.get("cleaned", 0))})
 
@@ -1004,8 +1029,24 @@ async def tool_doctor(_args: dict) -> str:
 
 async def tool_sync(_args: dict) -> str:
     """Sync beads with git."""
-    r = await bd("sync")
-    return j({"ok": 1, "result": r})
+    backend = _get_backend()
+    results = []
+    for cmd in backend.translate_sync():
+        try:
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=backend.timeout,
+                cwd=backend.working_dir,
+            )
+            out = r.stdout.decode().strip() if r.stdout else ""
+            err = r.stderr.decode().strip() if r.stderr else ""
+            results.append(
+                {"cmd": cmd, "ok": r.returncode == 0, "out": out, "err": err}
+            )
+        except Exception as e:
+            results.append({"cmd": cmd, "ok": False, "err": str(e)[:100]})
+    return j({"ok": 1, "results": results})
 
 
 # ============================================================================

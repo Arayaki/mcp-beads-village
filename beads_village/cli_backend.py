@@ -3,7 +3,7 @@ import json
 import os
 import shutil
 import subprocess
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 
 class BackendType(enum.Enum):
@@ -40,6 +40,14 @@ class BeadsBackend:
         self.binary = backend_type.value
         self.working_dir = working_dir
         self.timeout = timeout
+
+    def translate_sync(self) -> List[List[str]]:
+        if self.backend_type == BackendType.BD:
+            return [[self.binary, "dolt", "pull"], [self.binary, "dolt", "push"]]
+        return [[self.binary, "sync"]]
+
+    def translate_cleanup(self, days: int = 2) -> List[str]:
+        return [self.binary, "admin", "cleanup", "--older-than", f"{days}d", "--json"]
 
     def run(self, *args: str, timeout: float | None = None) -> Dict[str, Any]:
         t = timeout if timeout is not None else self.timeout
