@@ -70,3 +70,27 @@ def test_run_error():
 
     assert "error" in result
     assert "issue not found" in result["error"]
+
+
+def test_translate_sync_bd():
+    b = BeadsBackend(BackendType.BD, "/tmp")
+    cmds = b.translate_sync()
+    assert cmds == [["bd", "dolt", "pull"], ["bd", "dolt", "push"]]
+
+
+def test_translate_sync_br():
+    b = BeadsBackend(BackendType.BR, "/tmp")
+    cmds = b.translate_sync()
+    assert cmds == [["br", "sync"]]
+
+
+def test_translate_cleanup_bd():
+    b = BeadsBackend(BackendType.BD, "/tmp")
+    cmd = b.translate_cleanup(days=2)
+    assert cmd == ["bd", "admin", "cleanup", "--older-than", "2d", "--json"]
+
+
+def test_translate_cleanup_br():
+    b = BeadsBackend(BackendType.BR, "/tmp")
+    cmd = b.translate_cleanup(days=3)
+    assert cmd == ["br", "admin", "cleanup", "--older-than", "3d", "--json"]
