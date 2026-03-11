@@ -23,9 +23,14 @@ Combines [Beads](https://github.com/steveyegge/beads) (issue tracking) + built-i
 ### 1. Install Prerequisites
 
 ```bash
-pip install beads    # Required: Beads CLI
+pip install beads    # Option A: Beads Go CLI (bd)
+# or
+cargo install --git https://github.com/Dicklesworthstone/beads_rust  # Option B: Beads Rust CLI (br)
+
 node --version       # Required: Node.js 16+
 ```
+
+> Either `bd` or `br` is required. The backend is auto-detected at runtime.
 
 ### 2. Install Beads Village
 
@@ -286,7 +291,7 @@ status(include_bv=True)
 │  ──────────              │  ─────────────────               │
 │  init, claim, done       │  bv_insights (graph metrics)     │
 │  reserve, release        │  bv_plan (execution tracks)      │
-│  msg, inbox, broadcast   │  bv_priority (recommendations)   │
+│  msg, inbox              │  bv_priority (recommendations)   │
 │  ls, show, add           │  bv_tui (dashboard)              │
 └─────────────────────────────────────────────────────────────┘
                               │
@@ -315,6 +320,15 @@ status(include_bv=True)
    │ Agent 1 │    │ Agent 2  │      │  Agent 3   │
    │ (FE)    │    │ (BE)     │      │  (Mobile)  │
    └─────────┘    └──────────┘      └────────────┘
+        │               │                  │
+        └───────────┬────┘─────────────────┘
+                    ▼
+     ┌──────────────────────────────┐
+     │   CLI Backend (auto-detect)  │
+     │  ┌──────────┐ ┌───────────┐ │
+     │  │ bd (Go)  │ │ br (Rust) │ │
+     │  └──────────┘ └───────────┘ │
+     └──────────────────────────────┘
 ```
 
 ---
@@ -347,7 +361,7 @@ status(include_bv=True)
 | `BEADS_AGENT` | `agent-{pid}` | Agent name |
 | `BEADS_WS` | Current dir | Workspace path |
 | `BEADS_TEAM` | `default` | Team name |
-| `BEADS_USE_DAEMON` | `1` | Use daemon if available |
+| `BEADS_BACKEND` | auto-detect | Force backend: `bd` or `br` |
 
 ---
 
@@ -355,13 +369,14 @@ status(include_bv=True)
 
 | Issue | Solution |
 |-------|----------|
-| `bd: command not found` | `pip install beads` |
+| `bd: command not found` | `pip install beads` or use `br` alternative |
+| `br: command not found` | `cargo install --git https://github.com/Dicklesworthstone/beads_rust` |
 | MCP server not starting | Check Node.js 16+ |
 | Tools not appearing | Restart IDE after config |
 
 ```bash
 # Verify installation
-bd --version
+bd --version   # or: br --version
 node --version
 npx beads-village --help
 ```
@@ -370,7 +385,8 @@ npx beads-village --help
 
 ## Links
 
-- [Beads CLI](https://github.com/steveyegge/beads) - Git-native issue tracker
+- [Beads CLI](https://github.com/steveyegge/beads) - Git-native issue tracker (Go)
+- [Beads Rust](https://github.com/Dicklesworthstone/beads_rust) - Alternative Rust implementation
 - [Beads Best Practices](https://steve-yegge.medium.com/beads-best-practices-2db636b9760c)
 - [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail) - Inspiration for messaging concept
 - [Model Context Protocol](https://modelcontextprotocol.io/)
@@ -378,6 +394,39 @@ npx beads-village --help
 ---
 
 ## Changelog
+
+<details>
+<summary><strong>v1.4.0</strong> - Dual Backend Support & Major Refactor</summary>
+
+**Dual Backend Support:**
+- Added Beads Rust (`br`) as alternative backend alongside Beads Go (`bd`)
+- Auto-detection of available backend at runtime (`BEADS_BACKEND` env var to override)
+- Backend-aware command translation for `sync` and `cleanup` operations
+
+**Architecture Refactor:**
+- Removed legacy daemon client (`bd_daemon_client.py`) - daemon was removed in Beads Go v0.51+
+- Extracted tool functions into `beads_village/tools/` package (6 modules)
+- Extracted helpers and state into separate modules (`helpers.py`, `state.py`)
+- Server.py reduced from ~1200 lines to ~150 lines
+
+**Bug Fixes:**
+- Fixed TOCTOU race condition in file reservations (atomic `O_CREAT|O_EXCL`)
+- Fixed `sync` command (now uses `dolt push/pull` for bd, `br sync` for br)
+- Fixed `cleanup` command (now uses `admin cleanup` subcommand)
+- Fixed `bv` version detection to support v2+ and future versions
+- Fixed version mismatch between `pyproject.toml` and `package.json`
+
+**Messaging Enhancements:**
+- Added `cc` (carbon copy) support to `msg` tool
+- Added `thread` parameter for threaded conversations
+- Added `ack_required` flag for read acknowledgements
+- Added `thread` filter to `inbox` tool
+- Message cleanup utility for old messages
+
+**Testing:**
+- Added comprehensive test suite (64 tests covering server, tools, and modules)
+
+</details>
 
 <details>
 <summary><strong>v1.3.2</strong> - Dashboard Launch Fix (Windows)</summary>
@@ -394,7 +443,7 @@ npx beads-village --help
 **Bug Fixes:**
 - Fixed `--tag` flag error in `add` tool - now uses correct `--labels` flag for `bd create`
 - Fixed `--tag` flag error in `assign` tool - now uses correct `--add-label` flag for `bd update`
-- Fixed daemon fallback detection for `--labels` and `--add-label` flags
+- Fixed CLI fallback detection for `--labels` and `--add-label` flags
 
 </details>
 
