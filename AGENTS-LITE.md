@@ -9,7 +9,7 @@
 # Worker: init(team, role="fe") → claim() → reserve(paths) → work → done(id, msg?) → restart
 ```
 
-## Tools (21 core + 6 br-only = 27 max)
+## Tools (23 core + 6 br-only = 29 max)
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op)
@@ -23,13 +23,15 @@
 - `show(id)` — Get issue details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?)` — Lock before editing (TTL default 600s)
+- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing (mode: exclusive/shared, region: edit scope hint)
 - `release(paths?)` — Unlock (empty=all)
-- `reservations()` — Check active locks
+- `reservations()` — Check active locks (shows mode/region)
 
 ### Messaging
 - `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` — Send/broadcast
-- `inbox(n?, unread?, global?, thread?)` — Check messages (auto-cleans >7 days)
+- `inbox(n?, unread?, global?, thread?)` — Check messages
+- `search_messages(query, status?, limit?)` — FTS5 search across messages
+- `ack_message(id)` — Acknowledge a message (auto-replies to sender)
 
 ### Status & Maintenance
 - `status(include_agents?, include_bv?)` — Workspace overview + teammate discovery

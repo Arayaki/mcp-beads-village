@@ -1,7 +1,7 @@
 from .lifecycle import tool_init, tool_claim, tool_done
 from .issues import tool_add, tool_assign, tool_ls, tool_show
 from .reservations import tool_reserve, tool_release, tool_reservations
-from .messaging import tool_msg, tool_inbox
+from .messaging import tool_msg, tool_inbox, tool_search_messages, tool_ack_message
 from .maintenance import tool_cleanup, tool_doctor, tool_sync, tool_status
 from .bv_tools import (
     tool_bv_insights,
@@ -239,6 +239,14 @@ TOOLS = {
                     "description": "Seconds until expiry (default:600)",
                 },
                 "reason": {"type": "string", "description": "Why reserving"},
+                "mode": {
+                    "type": "string",
+                    "description": "exclusive (default) or shared",
+                },
+                "region": {
+                    "type": "string",
+                    "description": "Edit scope hint (e.g., 'auth middleware lines 50-120')",
+                },
             },
             "required": ["paths"],
         },
@@ -330,6 +338,51 @@ TOOLS = {
         },
         "annotations": {
             "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    "search_messages": {
+        "fn": tool_search_messages,
+        "desc": "FTS5 search across message subjects and bodies.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query text"},
+                "status": {
+                    "type": "string",
+                    "description": "all (default), unread, acked",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results (default: 10)",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    "ack_message": {
+        "fn": tool_ack_message,
+        "desc": "Acknowledge a message. Auto-sends reply to sender.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "description": "Message ID to acknowledge",
+                }
+            },
+            "required": ["id"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
             "destructiveHint": False,
             "idempotentHint": True,
             "openWorldHint": False,
@@ -591,6 +644,8 @@ __all__ = [
     "tool_reservations",
     "tool_msg",
     "tool_inbox",
+    "tool_search_messages",
+    "tool_ack_message",
     "tool_cleanup",
     "tool_doctor",
     "tool_sync",

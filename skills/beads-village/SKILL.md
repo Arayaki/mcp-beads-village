@@ -53,18 +53,25 @@ digraph lifecycle {
 |------|---------|------------|
 | `init(team?, role?, leader?)` | Join workspace | `start_tui` is deprecated |
 | `claim()` | Get next ready task | Auto-filtered by role |
-| `reserve(paths, reason?, ttl?)` | Lock files | TTL default 600s |
+| `reserve(paths, reason?, ttl?, mode?, region?)` | Lock files | `mode`: exclusive/shared, `region`: edit scope hint |
 | `release(paths?)` | Unlock files | Empty = release all |
 | `done(id, msg?)` | Complete task | Auto-releases locks |
 | `add(title, desc, typ?, pri?, tags?)` | Create issue | Always include desc |
 | `ls(status?)` | List issues | `ready` = no blockers |
 | `show(id)` | Full issue details | |
 | `msg(subj, body?, to?, global?)` | Send message | `global=true, to="all"` = broadcast |
-| `inbox(n?, unread?)` | Check messages | |
+| `inbox(n?, unread?)` | Check messages | SQLite-backed |
+| `search_messages(query, status?, limit?)` | FTS5 search messages | Search subjects + bodies |
+| `ack_message(id)` | Acknowledge message | Auto-replies to sender |
 | `status(include_agents?)` | Workspace overview | Teammate discovery |
 | `sync()` | Git sync | Auto-called by done() |
 
 ### Patterns
+
+**Shared reservation (concurrent editing):**
+```
+reserve(paths=["src/app.py"], mode="shared", region="function parse_args")
+```
 
 **Side issue:**
 ```
@@ -75,6 +82,12 @@ add(title="Bug in auth", desc="Found during bd-42", typ="bug", parent="bd-42")
 ```
 done(id="bd-10", msg="API endpoints ready")
 msg(subj="API Ready", global=true, to="all")
+```
+
+**Search + acknowledge:**
+```
+search_messages(query="deploy")
+ack_message(id=42)
 ```
 
 **Blocked → switch:**

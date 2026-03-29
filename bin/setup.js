@@ -252,6 +252,25 @@ async function main() {
       warn('Skill files not found in package — skipping skill install');
     }
 
+    // ── Install Python dependencies ──
+    log('');
+    info('Installing Python dependencies...');
+    const pythonCmd = isWindows
+      ? (['python', 'python3', 'py'].find(c => commandExists(c)))
+      : (['python3', 'python'].find(c => commandExists(c)));
+
+    if (pythonCmd) {
+      const pipResult = run(`${pythonCmd} -m pip install --quiet textual>=0.40.0`, { stdio: 'pipe' });
+      if (pipResult !== null) {
+        ok('Python dependencies installed (textual)');
+      } else {
+        warn('Could not install Python deps automatically. Run manually if needed:');
+        log(`    ${pythonCmd} -m pip install textual`);
+      }
+    } else {
+      warn('Python not found — install Python 3.8+ and run: pip install textual');
+    }
+
     // ── Init workspace (project scope only) ──
     if (scope === 'project') {
       const beadsDir = path.join(absWorkspace, '.beads');

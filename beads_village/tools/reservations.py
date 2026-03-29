@@ -1,10 +1,12 @@
+"""File reservations with shared/exclusive locks, region hints, and auto-notifications."""
+
 import json
 import os
 import tempfile
 from datetime import datetime, timedelta
 from typing import Optional, List
 
-from ..state import AGENT, S, reservation_dir
+from ..state import AGENT, S, reservation_dir, mail_db_path, mail_dir
 from ..helpers import j, path_hash, normalize_path
 
 
@@ -40,18 +42,157 @@ def _write_reservation(res_file: str, reservation: dict) -> tuple:
                 pass
 
 
+def _regions_overlap(region_a: str, region_b: str) -> bool:
+    """Simple heuristic: regions overlap if they share keywords or line ranges overlap.
+
+    Non-overlapping examples:
+      "auth middleware lines 50-120" vs "routes handler lines 200-300"
+      "function parse_args" vs "function validate_input"
+
+    Overlapping: same function name, overlapping line ranges, or ambiguous.
+    """
+    if not region_a or not region_b:
+        return False  # No region info → assume non-overlapping for shared
+
+    a_lower = region_a.lower()
+    b_lower = region_b.lower()
+
+    # Extract line ranges if present (e.g., "lines 50-120")
+    import re
+    range_pattern = r'lines?\s+(\d+)\s*[-–]\s*(\d+)'
+    a_ranges = re.findall(range_pattern, a_lower)
+    b_ranges = re.findall(range_pattern, b_lower)
+
+    if a_ranges and b_ranges:
+        a_start, a_end = int(a_ranges[0][0]), int(a_ranges[0][1])
+        b_start, b_end = int(b_ranges[0][0]), int(b_ranges[0][1])
+        return a_start <= b_end and b_start <= a_end
+
+    # Extract function/class names (word after "function", "def", "class", "method")
+    id_pattern = r'(?:function|def|class|method|module)\s+(\w+)'
+    a_ids = set(re.findall(id_pattern, a_lower))
+    b_ids = set(re.findall(id_pattern, b_lower))
+
+    if a_ids and b_ids:
+        return bool(a_ids & b_ids)  # Overlap if shared identifiers
+
+    # Fallback: check word overlap (excluding common words)
+    stop_words = {"the", "a", "an", "in", "on", "at", "to", "for", "of", "and", "or",
+                  "lines", "line", "editing", "working", "region"}
+    a_words = set(a_lower.split()) - stop_words
+    b_words = set(b_lower.split()) - stop_words
+
+    if a_words and b_words:
+        overlap = a_words & b_words
+        # Significant overlap = more than 50% of smaller set
+        return len(overlap) > len(min(a_words, b_words, key=len)) * 0.5
+
+    return False
+
+
+def _get_all_reservations_for_path(path: str) -> List[dict]:
+    """Get all active reservations for a specific path (may be multiple for shared)."""
+    d = reservation_dir()
+    h = path_hash(path)
+    now = datetime.now()
+    result = []
+
+    try:
+        for fname in os.listdir(d):
+            if not fname.endswith(".json"):
+                continue
+            # Check both exact hash and shared-lock files (hash_N.json)
+            base = fname.replace(".json", "")
+            if base != h and not base.startswith(h + "_"):
+                continue
+            fp = os.path.join(d, fname)
+            try:
+                with open(fp, encoding="utf-8") as f:
+                    res = json.load(f)
+                if datetime.fromisoformat(res["expires"]) > now:
+                    res["_file"] = fname
+                    result.append(res)
+            except (json.JSONDecodeError, OSError, KeyError, ValueError):
+                pass
+    except OSError:
+        pass
+
+    return result
+
+
+def _check_conflict(path: str, requester: str, mode: str, region: str) -> Optional[dict]:
+    """Check if a reservation request conflicts with existing locks.
+
+    Returns None if no conflict, or the conflicting reservation dict.
+    """
+    existing = _get_all_reservations_for_path(path)
+    if not existing:
+        return None
+
+    for lock in existing:
+        if lock.get("agent") == requester:
+            continue  # Same agent, allow
+
+        lock_mode = lock.get("mode", "exclusive")
+
+        if mode == "shared" and lock_mode == "shared":
+            # Both shared — check region overlap
+            lock_region = lock.get("region", "")
+            if region and lock_region and _regions_overlap(region, lock_region):
+                return {**lock, "_reason": "overlapping regions"}
+            # Different or no regions → allow shared access
+            continue
+
+        # Any exclusive involved → conflict
+        return {**lock, "_reason": "exclusive lock held"}
+
+    return None
+
+
+def _notify(subject: str, body: str = "", to: str = "all", thread_id: str = "reservations"):
+    """Send a notification via SQLite messaging (fire-and-forget)."""
+    try:
+        from ..messaging import send_message
+        db = mail_db_path()
+        send_message(
+            db_path=db,
+            sender=AGENT,
+            subject=subject,
+            body=body,
+            to=to,
+            thread_id=thread_id,
+            importance="low",
+        )
+    except Exception:
+        pass  # Notifications are best-effort
+
+
 def try_atomic_reserve(path: str, reservation: dict) -> tuple:
     """Atomically try to create or take over a reservation file.
 
-    Uses O_CREAT|O_EXCL for new file creation to eliminate TOCTOU race.
-    Falls back to read-then-replace for existing files (expired/same-agent).
+    For shared mode, allows multiple reservation files per path.
+    For exclusive mode, uses O_CREAT|O_EXCL for new file creation.
 
     Returns:
         (success: bool, existing_reservation: Optional[dict])
     """
-    res_file = os.path.join(reservation_dir(), f"{path_hash(path)}.json")
+    mode = reservation.get("mode", "exclusive")
+    region = reservation.get("region", "")
+    h = path_hash(path)
     now = datetime.now()
 
+    # Check for conflicts first
+    conflict = _check_conflict(path, reservation["agent"], mode, region)
+    if conflict:
+        return False, conflict
+
+    if mode == "shared":
+        # For shared locks, create a unique file per agent
+        res_file = os.path.join(reservation_dir(), f"{h}_{path_hash(reservation['agent'])}.json")
+    else:
+        res_file = os.path.join(reservation_dir(), f"{h}.json")
+
+    # Try atomic create for new files
     try:
         fd = os.open(res_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
@@ -70,11 +211,12 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
                 pass
             return False, None
 
+    # File exists — check if expired or same agent
     try:
         with open(res_file, encoding="utf-8") as f:
             existing = json.load(f)
         if datetime.fromisoformat(existing["expires"]) > now:
-            if existing["agent"] != AGENT:
+            if existing["agent"] != reservation["agent"]:
                 return False, existing
     except (json.JSONDecodeError, OSError, KeyError, ValueError):
         pass
@@ -83,7 +225,7 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
 
 
 def cleanup_expired_reservations():
-    """Remove expired reservations."""
+    """Remove expired reservations and notify."""
     now = datetime.now()
     d = reservation_dir()
     cleaned = 0
@@ -97,8 +239,11 @@ def cleanup_expired_reservations():
                 with open(fp, encoding="utf-8") as file:
                     res = json.load(file)
                 if datetime.fromisoformat(res["expires"]) < now:
+                    agent = res.get("agent", "unknown")
+                    path = res.get("path", "unknown")
                     os.remove(fp)
                     cleaned += 1
+                    _notify(f"TTL expired: {agent}'s lock on {path}")
             except (json.JSONDecodeError, OSError, KeyError, ValueError):
                 pass
     except OSError:
@@ -132,30 +277,17 @@ def get_active_reservations() -> List[dict]:
 
 
 def check_reservation_conflict(path: str) -> Optional[dict]:
-    """Check if path conflicts with existing reservation."""
+    """Check if path conflicts with existing reservation (for external callers)."""
     cleanup_expired_reservations()
-    now = datetime.now()
-    res_file = os.path.join(reservation_dir(), f"{path_hash(path)}.json")
-
-    if os.path.exists(res_file):
-        try:
-            with open(res_file, encoding="utf-8") as f:
-                existing = json.load(f)
-            if datetime.fromisoformat(existing["expires"]) > now:
-                if existing["agent"] != AGENT:
-                    return existing
-        except (json.JSONDecodeError, OSError, KeyError, ValueError):
-            pass
-
-    return None
+    return _check_conflict(path, AGENT, "exclusive", "")
 
 
 async def tool_reserve(args: dict) -> str:
-    """Reserve files/paths for exclusive editing.
+    """Reserve files/paths for editing with shared/exclusive modes and region hints.
 
-    Use this before editing files to prevent conflicts with other agents.
-    Reservations expire after TTL seconds.
-    Uses atomic file creation to prevent race conditions.
+    mode: "exclusive" (default) — only this agent can access
+          "shared"    — multiple agents can access if regions don't overlap
+    region: optional string describing edit scope (e.g., "auth middleware lines 50-120")
     """
     paths = args.get("paths", [])
     if isinstance(paths, str):
@@ -168,6 +300,11 @@ async def tool_reserve(args: dict) -> str:
 
     ttl = args.get("ttl", 600)
     reason = args.get("reason", S.issue or "editing")
+    mode = args.get("mode", "exclusive")
+    region = args.get("region", "")
+
+    if mode not in ("exclusive", "shared"):
+        return j({"error": "mode must be 'exclusive' or 'shared'"})
 
     conflicts = []
     grants = []
@@ -186,6 +323,8 @@ async def tool_reserve(args: dict) -> str:
             "path": normalized,
             "agent": AGENT,
             "reason": reason,
+            "mode": mode,
+            "region": region,
             "created": now.isoformat(),
             "expires": expires.isoformat(),
         }
@@ -195,14 +334,48 @@ async def tool_reserve(args: dict) -> str:
         if success:
             grants.append(normalized)
             S.reserved_files.add(normalized)
+
+            # Notify on grant
+            region_info = f", region: {region}" if region else ""
+            _notify(f"{AGENT} reserved {normalized} ({mode}{region_info})")
+
+            # If shared and others hold it, notify all holders
+            if mode == "shared":
+                others = _get_all_reservations_for_path(normalized)
+                other_agents = [r["agent"] for r in others if r["agent"] != AGENT]
+                if other_agents:
+                    for agent in other_agents:
+                        _notify(
+                            f"Shared access: {AGENT} joined {normalized}",
+                            body=f"Region: {region or 'unspecified'}. Other holders: {', '.join(other_agents)}. Coordinate to avoid conflicts.",
+                            to=agent,
+                        )
         elif existing:
-            conflicts.append(
-                {
-                    "path": normalized,
-                    "holder": existing["agent"],
-                    "reason": existing.get("reason", ""),
-                    "expires": existing["expires"],
-                }
+            holder = existing.get("agent", "unknown")
+            holder_mode = existing.get("mode", "exclusive")
+            holder_region = existing.get("region", "")
+            remaining = ""
+            try:
+                exp = datetime.fromisoformat(existing["expires"])
+                remaining = f"{int((exp - now).total_seconds())}s"
+            except (KeyError, ValueError):
+                pass
+
+            conflict_info = {
+                "path": normalized,
+                "holder": holder,
+                "mode": holder_mode,
+                "region": holder_region,
+                "reason": existing.get("reason", ""),
+                "expires": existing.get("expires", ""),
+            }
+            conflicts.append(conflict_info)
+
+            # Notify requester about conflict
+            _notify(
+                f"Cannot reserve {normalized}: held by {holder} ({holder_mode})",
+                body=f"Region: {holder_region or 'N/A'}, TTL: {remaining}. Suggestion: wait or claim() a different task.",
+                to=AGENT,
             )
         else:
             errors.append({"path": normalized, "error": "failed to reserve"})
@@ -236,18 +409,28 @@ async def tool_release(args: dict) -> str:
         except ValueError:
             normalized = path
 
-        res_file = os.path.join(reservation_dir(), f"{path_hash(normalized)}.json")
-        if os.path.exists(res_file):
-            try:
-                with open(res_file, encoding="utf-8") as f:
-                    res = json.load(f)
-                if res.get("agent") == AGENT:
-                    os.remove(res_file)
-                    released.append(normalized)
-            except (json.JSONDecodeError, OSError):
-                pass
+        # Check both exclusive and shared lock files
+        h = path_hash(normalized)
+        d = reservation_dir()
+        for suffix in [f"{h}.json", f"{h}_{path_hash(AGENT)}.json"]:
+            res_file = os.path.join(d, suffix)
+            if os.path.exists(res_file):
+                try:
+                    with open(res_file, encoding="utf-8") as f:
+                        res = json.load(f)
+                    if res.get("agent") == AGENT:
+                        os.remove(res_file)
+                        if normalized not in released:
+                            released.append(normalized)
+                except (json.JSONDecodeError, OSError):
+                    pass
+
         S.reserved_files.discard(path)
         S.reserved_files.discard(normalized)
+
+    # Notify releases
+    for p in released:
+        _notify(f"{AGENT} released {p}")
 
     return j({"released": released})
 
@@ -261,6 +444,8 @@ async def tool_reservations(_args: dict) -> str:
             "path": r.get("path", ""),
             "agent": r.get("agent", ""),
             "reason": r.get("reason", ""),
+            "mode": r.get("mode", "exclusive"),
+            "region": r.get("region", ""),
             "expires": r.get("expires", ""),
         }
         for r in active

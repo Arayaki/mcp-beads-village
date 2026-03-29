@@ -95,16 +95,21 @@ Task done?
 - `show(id)` → full issue object — Get details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?)` → `{granted, conflicts}` — Lock before editing (TTL default 600s)
+- `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing
+  - `mode`: `"exclusive"` (default) or `"shared"` (concurrent access with region hints)
+  - `region`: edit scope hint (e.g., `"auth middleware lines 50-120"`)
+  - Auto-notifies team on reserve/release/conflict/TTL expiry
 - `release(paths?)` → `{released}` — Unlock (empty=all)
-- `reservations()` → active locks list — Check before editing
+- `reservations()` → active locks list — Shows mode, region, and expiry
 
 ### Messaging
-- `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` → `{sent}` — Send message
+- `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` → `{ok, id}` — Send message
   - Broadcast: `msg(subj="...", body="...", global=true, to="all")`
   - Direct: `msg(subj="...", to="agent-id", global=true)`
   - Thread: `msg(subj="...", thread="bd-42")`
-- `inbox(n?, unread?, global?, thread?)` → message list — Check messages (auto-cleans >7 days)
+- `inbox(n?, unread?, global?, thread?)` → message list — Check messages
+- `search_messages(query, status?, limit?)` → search results — FTS5 search across subjects and bodies
+- `ack_message(id)` → `{acked, message_id}` — Acknowledge a message (auto-replies to sender)
 
 ### Status & Discovery
 - `status(include_agents?, include_bv?)` → workspace overview
@@ -132,7 +137,7 @@ These return error with install hint when `bd` is active:
 - `defer(ids, until?)` — Schedule issues for later
 - `undefer(ids)` — Make deferred issues ready again
 
-**Tool counts**: 21 core + 6 br-only = 27 max
+**Tool counts**: 23 core + 6 br-only = 29 max
 
 ---
 

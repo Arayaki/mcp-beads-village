@@ -83,6 +83,16 @@ def mail_dir() -> str:
     return ensure_dir(WS, ".mail")
 
 
+def mail_db_path() -> str:
+    """Path to workspace SQLite mail database."""
+    return os.path.join(mail_dir(), "mail.db")
+
+
+def global_mail_db_path() -> str:
+    """Path to global (team-level) SQLite mail database."""
+    return os.path.join(global_mail_dir(), "mail.db")
+
+
 def reservation_dir() -> str:
     """Reservation directory - in current workspace."""
     from .helpers import ensure_dir

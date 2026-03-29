@@ -1,18 +1,39 @@
-import json
+"""Messaging tools — SQLite-backed with FTS5 search and ack tracking."""
+
 import os
-import uuid
-from datetime import datetime
 from typing import List, Optional
 
 from .. import state as _state
-from ..state import AGENT, S, global_mail_dir, mail_dir
+from ..state import AGENT, S, mail_dir, global_mail_dir, mail_db_path, global_mail_db_path
 from ..helpers import j
 from ..messaging import (
     MessageEnvelope,
     cleanup_messages,
     create_envelope,
     envelope_to_dict,
+    send_message,
+    recv_messages,
+    ack_message as _ack_message,
+    search_messages as _search_messages,
+    migrate_json_to_sqlite,
 )
+
+
+def _ensure_migrated(db_path: str, json_dir: str):
+    """Run one-time migration if JSON files exist and db is fresh."""
+    migrated_marker = os.path.join(json_dir, ".migrated")
+    if os.path.exists(migrated_marker):
+        return
+    json_files = [f for f in os.listdir(json_dir)
+                  if f.endswith(".json") and not f.startswith(".")] if os.path.isdir(json_dir) else []
+    if json_files:
+        result = migrate_json_to_sqlite(json_dir, db_path)
+        # Write marker so we don't re-scan
+        try:
+            with open(migrated_marker, "w") as f:
+                f.write(f"migrated={result['migrated']} skipped={result['skipped']}\n")
+        except OSError:
+            pass
 
 
 async def send_msg(
@@ -25,33 +46,23 @@ async def send_msg(
     cc: Optional[List[str]] = None,
     ack_required: bool = False,
 ) -> dict:
-    env = create_envelope(
-        subject=subj,
+    db = global_mail_db_path() if global_broadcast else mail_db_path()
+    json_dir = global_mail_dir() if global_broadcast else mail_dir()
+    _ensure_migrated(db, json_dir)
+
+    return send_message(
+        db_path=db,
         sender=AGENT,
-        to=to,
+        subject=subj,
         body=body,
+        to=to,
+        cc=cc,
         thread_id=thread_id or S.issue or "",
         importance=importance,
-        cc=cc,
         ack_required=ack_required,
-        issue=S.issue or "",
         workspace=_state.WS,
+        is_global=global_broadcast,
     )
-
-    msg = envelope_to_dict(env)
-    ts = datetime.now().timestamp()
-    unique = uuid.uuid4().hex[:6]
-
-    target_dir = global_mail_dir() if global_broadcast else mail_dir()
-    p = os.path.join(target_dir, f"{ts:.6f}_{unique}.json")
-
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(msg, f)
-
-    return {"sent": 1, "global": global_broadcast}
-
-
-_AUTO_CLEANUP_DAYS = 7  # auto-delete messages older than 7 days on inbox read
 
 
 async def recv_msgs(
@@ -60,70 +71,26 @@ async def recv_msgs(
     include_global: bool = True,
     thread: str = "",
 ) -> List[dict]:
-    msgs = []
+    all_msgs: List[dict] = []
 
-    dirs_to_check = [mail_dir()]
+    # Local workspace messages
+    local_db = mail_db_path()
+    _ensure_migrated(local_db, mail_dir())
+    local = recv_messages(local_db, AGENT, n=n, unread_only=unread_only, thread=thread)
+    all_msgs.extend(local)
+
+    # Global (team-level) messages
     if include_global:
-        dirs_to_check.append(global_mail_dir())
+        global_db = global_mail_db_path()
+        _ensure_migrated(global_db, global_mail_dir())
+        globl = recv_messages(global_db, AGENT, n=n, unread_only=unread_only, thread=thread)
+        for m in globl:
+            m["global"] = True
+        all_msgs.extend(globl)
 
-    # Auto-cleanup old messages (like reservations auto-expire)
-    for d in dirs_to_check:
-        cleanup_messages(days=_AUTO_CLEANUP_DAYS, directory=d)
-
-    for d in dirs_to_check:
-        read_file = os.path.join(d, f".read_{AGENT}")
-        read_ts = 0.0
-
-        if os.path.exists(read_file):
-            try:
-                with open(read_file, encoding="utf-8") as f:
-                    read_ts = float(f.read().strip())
-            except (OSError, ValueError):
-                read_ts = 0.0
-
-        try:
-            files = sorted(os.listdir(d))
-            for fname in files[-50:]:
-                if not fname.endswith(".json") or fname.startswith("."):
-                    continue
-                try:
-                    fp = os.path.join(d, fname)
-                    with open(fp, encoding="utf-8") as file:
-                        m = json.load(file)
-
-                    if m.get("t") not in ["all", AGENT]:
-                        continue
-
-                    if thread and m.get("thread", "") != thread:
-                        continue
-
-                    if unread_only:
-                        ts_part = fname.replace(".json", "").split("_")[0]
-                        try:
-                            file_ts = float(ts_part)
-                            if file_ts <= read_ts:
-                                continue
-                        except ValueError:
-                            pass
-
-                    if d == global_mail_dir():
-                        m["_global"] = True
-
-                    msgs.append(m)
-                except (json.JSONDecodeError, OSError):
-                    pass
-        except OSError:
-            pass
-
-        if msgs:
-            try:
-                with open(read_file, "w", encoding="utf-8") as f:
-                    f.write(str(datetime.now().timestamp()))
-            except OSError:
-                pass
-
-    msgs.sort(key=lambda x: x.get("ts", ""))
-    return msgs[-n:]
+    # Sort by timestamp and return last N
+    all_msgs.sort(key=lambda x: x.get("ts", ""))
+    return all_msgs[-n:]
 
 
 async def tool_msg(args: dict) -> str:
@@ -139,11 +106,11 @@ async def tool_msg(args: dict) -> str:
     cc = args.get("cc", [])
     ack_required = args.get("ack_required", False)
 
-    await send_msg(
+    result = await send_msg(
         subj, body, to, thread_id, importance, global_broadcast, cc, ack_required
     )
 
-    return j({"ok": 1, "global": global_broadcast})
+    return j({"ok": 1, "id": result.get("id"), "global": global_broadcast})
 
 
 async def tool_inbox(args: dict) -> str:
@@ -156,15 +123,57 @@ async def tool_inbox(args: dict) -> str:
 
     items = [
         {
+            "id": m.get("id"),
             "f": m.get("f", ""),
             "s": m.get("s", ""),
             "b": m.get("b", "")[:100],
             "ts": m.get("ts", ""),
             "imp": m.get("imp", "normal"),
             "ws": m.get("ws", ""),
-            "global": m.get("_global", False),
+            "global": m.get("global", False),
+            "acked": m.get("acked", False),
         }
         for m in msgs
     ]
 
     return j(items)
+
+
+async def tool_search_messages(args: dict) -> str:
+    """FTS5 search across message subjects and bodies."""
+    query = args.get("query", "")
+    if not query:
+        return j({"error": "query required"})
+
+    status = args.get("status", "all")
+    limit = args.get("limit", 10)
+
+    db = mail_db_path()
+    _ensure_migrated(db, mail_dir())
+
+    results = _search_messages(db, query, status=status, agent=AGENT, limit=limit)
+    return j(results)
+
+
+async def tool_ack_message(args: dict) -> str:
+    """Acknowledge a message by ID."""
+    msg_id = args.get("id")
+    if msg_id is None:
+        return j({"error": "id required"})
+
+    try:
+        msg_id = int(msg_id)
+    except (ValueError, TypeError):
+        return j({"error": "id must be integer"})
+
+    # Try local db first, then global
+    db = mail_db_path()
+    _ensure_migrated(db, mail_dir())
+    result = _ack_message(db, msg_id, AGENT)
+
+    if not result["acked"]:
+        global_db = global_mail_db_path()
+        _ensure_migrated(global_db, global_mail_dir())
+        result = _ack_message(global_db, msg_id, AGENT)
+
+    return j(result)

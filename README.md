@@ -150,8 +150,8 @@ Choose the right documentation for your AI model:
 |----------|-------|-------------|
 | **Lifecycle** | `init`, `claim`, `done` | Task workflow |
 | **Issues** | `add`, `assign`, `ls`, `show` | Task management (`ls` supports `status="ready"`) |
-| **Files** | `reserve`, `release`, `reservations` | Conflict prevention |
-| **Messages** | `msg`, `inbox` | Agent communication (`msg` with `global=true` for broadcast) |
+| **Files** | `reserve`, `release`, `reservations` | Conflict prevention (shared/exclusive locks, region hints) |
+| **Messages** | `msg`, `inbox`, `search_messages`, `ack_message` | SQLite-backed messaging with FTS5 search and ack tracking |
 | **Status** | `status` | Team visibility (use `include_agents=true` for discovery) |
 | **Maintenance** | `sync`, `cleanup`, `doctor` | Housekeeping |
 | **Graph Analysis** | `bv_insights`, `bv_plan`, `bv_priority`, `bv_diff` | Requires optional `bv` binary |
