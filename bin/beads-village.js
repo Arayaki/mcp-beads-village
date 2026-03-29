@@ -10,6 +10,13 @@ const { spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
+// Handle --setup flag: run interactive setup wizard instead of MCP server
+if (process.argv.includes('--setup')) {
+    require('./setup.js');
+    process.exitCode = 0;
+    return;
+}
+
 const serverPath = path.join(__dirname, '..', 'beads_village', 'server.py');
 
 if (!fs.existsSync(serverPath)) {

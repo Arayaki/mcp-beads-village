@@ -3,10 +3,10 @@
     "beads-village": {
       "command": "python",
       "args": ["-m", "beads_village.server"],
-      "cwd": "C:\\Working\\mcp-beads-village",
+      "cwd": "/home/nhatsang/Working/Code/mcp-beads-village",
       "env": {
         "BEADS_AGENT": "claude-code",
-        "BEADS_WS": "C:\\Working\\Code\\ProxyAPI\\CLIPROXYAPI"
+        "BEADS_WS": "/home/nhatsang/Working/Code/mcp-beads-village"
       }
     }
   }

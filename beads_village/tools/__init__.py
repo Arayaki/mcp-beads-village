@@ -576,21 +576,6 @@ TOOLS = {
 }
 
 
-def _register_bridge_tools():
-    """Conditionally register Hive bridge tools if .hive/ exists in workspace."""
-    import os
-    from ..state import WS
-    from .hive_bridge import get_bridge_tools
-
-    bridge = get_bridge_tools(WS)
-    if bridge:
-        TOOLS.update(bridge)
-
-
-try:
-    _register_bridge_tools()
-except Exception:
-    pass
 
 __all__ = [
     "TOOLS",

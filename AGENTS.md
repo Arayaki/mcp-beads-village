@@ -132,13 +132,7 @@ These return error with install hint when `bd` is active:
 - `defer(ids, until?)` — Schedule issues for later
 - `undefer(ids)` — Make deferred issues ready again
 
-### Hive Bridge Tools (optional, when `.hive/` exists)
-Only registered when Agent Hive is detected:
-- `hive_lock(paths, task, ttl?)` → `{granted, conflicts}` — Reserve files for Hive task
-- `hive_unlock()` → `{released}` — Release all Hive reservations
-- `hive_status_bridge(include_agents?, include_bv?)` — Combined Hive + Beads status
-
-**Tool counts**: 21 core + 6 br-only + 3 optional hive bridge = 30 max
+**Tool counts**: 21 core + 6 br-only = 27 max
 
 ---
 

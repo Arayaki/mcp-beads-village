@@ -53,9 +53,6 @@ nul
 .beads/interactions.jsonl
 .beads-village/agents.json
 
-# Hive worktrees (branches already in git)
-.hive/.worktrees/
-
 # Research reference repos
 Codebeads-go-ref/
 Codebeads-rust-ref/

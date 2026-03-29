@@ -9,7 +9,7 @@
 # Worker: init(team, role="fe") → claim() → reserve(paths) → work → done(id, msg?) → restart
 ```
 
-## Tools (21 core + 6 br-only + 3 hive bridge = 30 max)
+## Tools (21 core + 6 br-only = 27 max)
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op)
@@ -47,11 +47,6 @@
 - `changelog(since?, since_tag?)` — Generate changelog
 - `graph(issue?, all?, compact?)` — Dependency graph
 - `defer(ids, until?)` / `undefer(ids)` — Schedule for later
-
-### Hive Bridge (only when `.hive/` exists)
-- `hive_lock(paths, task, ttl?)` — Reserve files for Hive task
-- `hive_unlock()` — Release Hive reservations
-- `hive_status_bridge(include_agents?, include_bv?)` — Combined status
 
 ## Quick Facts
 
