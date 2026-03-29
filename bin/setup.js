@@ -234,13 +234,13 @@ async function main() {
     }
 
     // ── Install skill ──
-    const skillSrc = path.join(__dirname, '..', 'skills', 'beads-village-workflow');
+    const skillSrc = path.join(__dirname, '..', 'skills', 'beads-village');
     const skillDests = [];
     // Always install for the chosen IDE
     if (ide === 'claude-code') {
-      skillDests.push(path.join(os.homedir(), '.claude', 'skills', 'beads-village-workflow'));
+      skillDests.push(path.join(os.homedir(), '.claude', 'skills', 'beads-village'));
     } else {
-      skillDests.push(path.join(os.homedir(), '.config', 'opencode', 'skills', 'beads-village-workflow'));
+      skillDests.push(path.join(os.homedir(), '.config', 'opencode', 'skills', 'beads-village'));
     }
 
     if (fs.existsSync(skillSrc)) {
