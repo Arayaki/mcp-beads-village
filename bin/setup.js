@@ -211,15 +211,39 @@ async function main() {
     }
 
     if (ide === 'claude-code') {
-      if (scope === 'project') {
-        const mcpPath = path.join(absWorkspace, '.mcp.json');
-        mergeJSON(mcpPath, { mcpServers: { 'beads-village': mcpEntry } });
-        ok(`Claude Code config → ${mcpPath}`);
+      // Prefer `claude mcp add` CLI (registers properly) over writing JSON
+      const claudeScope = scope === 'project' ? 'project' : 'user';
+      const envArgs = Object.entries(mcpEntry.env || {})
+        .map(([k, v]) => `-e ${k}=${v}`)
+        .join(' ');
+
+      if (commandExists('claude')) {
+        // Remove existing entry first (ignore errors if not present)
+        run(`claude mcp remove beads-village -s ${claudeScope}`, { stdio: 'pipe' });
+
+        const addCmd = `claude mcp add ${envArgs} -s ${claudeScope} beads-village -- npx -y beads-village`;
+        const addResult = run(addCmd, { stdio: 'pipe' });
+        if (addResult !== null) {
+          ok(`Claude Code MCP registered (scope: ${claudeScope})`);
+        } else {
+          warn('claude mcp add failed — falling back to JSON config');
+          _writeMcpJson();
+        }
       } else {
-        // Global: ~/.claude/settings.json
-        const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
-        mergeJSON(settingsPath, { mcpServers: { 'beads-village': mcpEntry } });
-        ok(`Claude Code global config → ${settingsPath}`);
+        // claude CLI not on PATH — write JSON directly
+        _writeMcpJson();
+      }
+
+      function _writeMcpJson() {
+        if (scope === 'project') {
+          const mcpPath = path.join(absWorkspace, '.mcp.json');
+          mergeJSON(mcpPath, { mcpServers: { 'beads-village': mcpEntry } });
+          ok(`Claude Code config → ${mcpPath}`);
+        } else {
+          const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+          mergeJSON(settingsPath, { mcpServers: { 'beads-village': mcpEntry } });
+          ok(`Claude Code global config → ${settingsPath}`);
+        }
       }
     } else {
       // OpenCode is always global (~/.config/opencode/config.json)
@@ -227,7 +251,7 @@ async function main() {
       const ocEntry = {
         type: 'local',
         command: ['npx', '-y', 'beads-village'],
-        env: mcpEntry.env,
+        environment: mcpEntry.env || {},
       };
       mergeJSON(configPath, { mcp: { 'beads-village': ocEntry } });
       ok(`OpenCode config → ${configPath}`);

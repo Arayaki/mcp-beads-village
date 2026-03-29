@@ -64,7 +64,7 @@ const newPythonPath = existingPythonPath
     ? `${packageRoot}${pathSeparator}${existingPythonPath}`
     : packageRoot;
 
-const server = spawn(pythonCmd, [serverPath], {
+const server = spawn(pythonCmd, ['-m', 'beads_village.server'], {
     stdio: ['pipe', 'pipe', 'inherit'],
     env: {
         ...process.env,
