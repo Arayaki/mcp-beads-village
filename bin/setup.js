@@ -183,83 +183,91 @@ async function main() {
 
     // ── IDE ──
     const ide = await askChoice(rl, 'Which IDE to configure?', [
-      { label: 'Claude Code', desc: 'Config via .mcp.json in project', value: 'claude-code' },
+      { label: 'Claude Code', desc: 'Config via .mcp.json or global settings', value: 'claude-code' },
       { label: 'OpenCode',    desc: 'Config via ~/.config/opencode/config.json', value: 'opencode' },
     ], 0);
 
-    // ── Workspace ──
-    log('');
-    const workspace = await ask(rl, 'Workspace path', process.cwd());
-    const absWorkspace = path.resolve(workspace);
+    // ── Scope ──
+    const scope = await askChoice(rl, 'Install scope?', [
+      { label: 'Project', desc: `Use current directory: ${process.cwd()}`, value: 'project' },
+      { label: 'Global',  desc: 'Available in all projects', value: 'global' },
+    ], 0);
 
-    // ── Agent name ──
+    const absWorkspace = process.cwd();
     const defaultAgent = ide === 'claude-code' ? 'claude-code' : 'opencode';
-    const agentName = await ask(rl, 'Agent name', defaultAgent);
 
     log('');
     info('Configuring...');
 
     // ── Write IDE config ──
+    const mcpEntry = {
+      command: 'npx',
+      args: ['-y', 'beads-village'],
+      env: { BEADS_AGENT: defaultAgent },
+    };
+
+    if (scope === 'project') {
+      mcpEntry.env.BEADS_WS = absWorkspace;
+    }
+
     if (ide === 'claude-code') {
-      const mcpPath = path.join(absWorkspace, '.mcp.json');
-      mergeJSON(mcpPath, {
-        mcpServers: {
-          'beads-village': {
-            command: 'npx',
-            args: ['-y', 'beads-village'],
-            env: {
-              BEADS_AGENT: agentName,
-              BEADS_WS: absWorkspace,
-            },
-          },
-        },
-      });
-      ok(`Claude Code config written to ${mcpPath}`);
+      if (scope === 'project') {
+        const mcpPath = path.join(absWorkspace, '.mcp.json');
+        mergeJSON(mcpPath, { mcpServers: { 'beads-village': mcpEntry } });
+        ok(`Claude Code config → ${mcpPath}`);
+      } else {
+        // Global: ~/.claude/settings.json
+        const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+        mergeJSON(settingsPath, { mcpServers: { 'beads-village': mcpEntry } });
+        ok(`Claude Code global config → ${settingsPath}`);
+      }
     } else {
+      // OpenCode is always global (~/.config/opencode/config.json)
       const configPath = path.join(os.homedir(), '.config', 'opencode', 'config.json');
-      mergeJSON(configPath, {
-        mcp: {
-          'beads-village': {
-            type: 'local',
-            command: ['npx', '-y', 'beads-village'],
-            env: {
-              BEADS_AGENT: agentName,
-              BEADS_WS: absWorkspace,
-            },
-          },
-        },
-      });
-      ok(`OpenCode config written to ${configPath}`);
+      const ocEntry = {
+        type: 'local',
+        command: ['npx', '-y', 'beads-village'],
+        env: mcpEntry.env,
+      };
+      mergeJSON(configPath, { mcp: { 'beads-village': ocEntry } });
+      ok(`OpenCode config → ${configPath}`);
     }
 
     // ── Install skill ──
     const skillSrc = path.join(__dirname, '..', 'skills', 'beads-village-workflow');
-    let skillDest;
+    const skillDests = [];
+    // Always install for the chosen IDE
     if (ide === 'claude-code') {
-      skillDest = path.join(os.homedir(), '.claude', 'skills', 'beads-village-workflow');
+      skillDests.push(path.join(os.homedir(), '.claude', 'skills', 'beads-village-workflow'));
     } else {
-      skillDest = path.join(os.homedir(), '.config', 'opencode', 'skills', 'beads-village-workflow');
+      skillDests.push(path.join(os.homedir(), '.config', 'opencode', 'skills', 'beads-village-workflow'));
     }
 
     if (fs.existsSync(skillSrc)) {
-      copyDirSync(skillSrc, skillDest);
-      ok(`Workflow skill installed to ${skillDest}`);
+      for (const dest of skillDests) {
+        copyDirSync(skillSrc, dest);
+        ok(`Workflow skill → ${dest}`);
+      }
     } else {
       warn('Skill files not found in package — skipping skill install');
     }
 
-    // ── Init workspace ──
-    const beadsDir = path.join(absWorkspace, '.beads');
-    if (!fs.existsSync(beadsDir)) {
-      info(`Initializing workspace with ${backend}...`);
-      run(`${backend} init`, { cwd: absWorkspace });
-      if (fs.existsSync(beadsDir)) {
-        ok('Workspace initialized');
+    // ── Init workspace (project scope only) ──
+    if (scope === 'project') {
+      const beadsDir = path.join(absWorkspace, '.beads');
+      if (!fs.existsSync(beadsDir)) {
+        info(`Initializing workspace with ${backend}...`);
+        run(`${backend} init`, { cwd: absWorkspace });
+        if (fs.existsSync(beadsDir)) {
+          ok('Workspace initialized');
+        } else {
+          warn(`${backend} init did not create .beads/ — run "${backend} init" manually in your project`);
+        }
       } else {
-        warn(`${backend} init did not create .beads/ — you may need to run it manually`);
+        ok('.beads/ already exists — skipping init');
       }
     } else {
-      ok('.beads/ already exists — skipping init');
+      info(`Run "${backend} init" in each project to initialize beads`);
     }
 
     // ── Summary ──
@@ -270,9 +278,8 @@ async function main() {
     log('');
     log(`  ${C.bold}Backend:${C.reset}   ${backend}`);
     log(`  ${C.bold}IDE:${C.reset}       ${ide}`);
-    log(`  ${C.bold}Workspace:${C.reset} ${absWorkspace}`);
-    log(`  ${C.bold}Agent:${C.reset}     ${agentName}`);
-    log(`  ${C.bold}Skill:${C.reset}     ${skillDest}`);
+    log(`  ${C.bold}Scope:${C.reset}     ${scope}${scope === 'project' ? ` (${absWorkspace})` : ''}`);
+    log(`  ${C.bold}Skill:${C.reset}     ${skillDests[0]}`);
     log('');
     log(`  ${C.dim}Next: Restart your IDE to activate beads-village MCP server.${C.reset}`);
     log('');
