@@ -20,61 +20,64 @@ Combines [Beads](https://github.com/steveyegge/beads) (issue tracking) + built-i
 
 ## Quick Start
 
-### 1. Install Prerequisites
-
 ```bash
-pip install beads    # Option A: Beads Go CLI (bd)
-# or
-cargo install --git https://github.com/Dicklesworthstone/beads_rust  # Option B: Beads Rust CLI (br)
-
-node --version       # Required: Node.js 16+
+npx beads-village --setup
 ```
 
-> Either `bd` or `br` is required. The backend is auto-detected at runtime.
+The setup wizard will:
+1. Install a beads backend (`br` or `bd`)
+2. Configure your IDE (Claude Code or OpenCode)
+3. Install the `beads-village` workflow skill
+4. Initialize your workspace
 
-### 2. Install Beads Village
-
-```bash
-npx beads-village    # Recommended
-# or: npm install -g beads-village
-# or: pip install beads-village
-```
-
-### 3. Configure Your IDE/Agent
+### Manual Setup
 
 <details>
-<summary><strong>Claude Desktop</strong></summary>
+<summary><strong>Install backend manually</strong></summary>
 
-Edit `claude_desktop_config.json`:
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
-- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+```bash
+# Option A: Beads Rust (recommended)
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh" | bash
+# or: cargo install --git https://github.com/Dicklesworthstone/beads_rust.git
 
+# Option B: Beads Go
+npm install -g @beads/bd
+# or: go install github.com/steveyegge/beads/cmd/bd@latest
+```
+
+</details>
+
+<details>
+<summary><strong>Claude Code</strong></summary>
+
+Project-level (`.mcp.json` in project root):
 ```json
 {
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["-y", "beads-village"]
     }
   }
 }
 ```
-</details>
 
-<details>
-<summary><strong>Claude Code (CLI)</strong></summary>
-
+Or via CLI:
 ```bash
-claude mcp add beads-village -- npx beads-village
+claude mcp add beads-village -- npx -y beads-village
 ```
+</details>
 
-Or create `.mcp.json` in project root:
+<details>
+<summary><strong>OpenCode</strong></summary>
+
+Edit `~/.config/opencode/config.json`:
 ```json
 {
-  "mcpServers": {
+  "mcp": {
     "beads-village": {
-      "command": "npx",
-      "args": ["beads-village"]
+      "type": "local",
+      "command": ["npx", "-y", "beads-village"]
     }
   }
 }
@@ -82,41 +85,9 @@ Or create `.mcp.json` in project root:
 </details>
 
 <details>
-<summary><strong>Cursor</strong></summary>
+<summary><strong>More IDEs (Claude Desktop, Cursor, Copilot, Cline...)</strong></summary>
 
-Create `.cursor/mcp.json`:
-```json
-{
-  "mcpServers": {
-    "beads-village": {
-      "command": "npx",
-      "args": ["beads-village"]
-    }
-  }
-}
-```
-</details>
-
-<details>
-<summary><strong>GitHub Copilot (VS Code)</strong></summary>
-
-Add to VS Code `settings.json`:
-```json
-{
-  "github.copilot.chat.mcp.servers": {
-    "beads-village": {
-      "command": "npx",
-      "args": ["beads-village"]
-    }
-  }
-}
-```
-</details>
-
-<details>
-<summary><strong>More IDEs (OpenCode, Cline, Roo Code, Zed, Continue...)</strong></summary>
-
-See **[📖 Full Setup Guide](docs/SETUP.md)** for complete configuration instructions for all supported IDEs and agents.
+See **[Full Setup Guide](docs/SETUP.md)** for all supported IDEs.
 
 </details>
 
@@ -220,10 +191,7 @@ The dashboard works **without `bv`**. Install `bv` only if you need advanced gra
 python -m beads_village.dashboard
 
 # Run dashboard for specific workspace
-python -m beads_village.dashboard "C:\path\to\workspace"
-
-# Auto-start when leader inits
-init(leader=True, start_tui=True)
+python -m beads_village.dashboard /path/to/workspace
 ```
 
 ### Keyboard Shortcuts
@@ -273,9 +241,6 @@ bv_priority(limit=5)
 
 # Launch unified TUI dashboard
 village_tui()
-
-# Auto-start TUI when leader inits
-init(leader=True, start_tui=True)
 
 # Check bv availability via status
 status(include_bv=True)
@@ -396,6 +361,21 @@ npx beads-village --help
 ## Changelog
 
 <details>
+<summary><strong>v1.5.0</strong> - Setup Wizard & Workflow Skill</summary>
+
+**Setup Wizard:**
+- `npx beads-village --setup` — interactive one-command setup
+- Installs backend (`br` or `bd`), configures IDE, initializes workspace
+- Supports Claude Code (project/global) and OpenCode
+- Bundled `beads-village` workflow skill auto-installed
+
+**Cleanup:**
+- Removed hive-agent bridge code, tests, and documentation
+- Fixed `package.json` files glob to include Python subpackages
+
+</details>
+
+<details>
 <summary><strong>v1.4.0</strong> - Dual Backend Support & Major Refactor</summary>
 
 **Dual Backend Support:**
@@ -469,7 +449,6 @@ npx beads-village --help
 <summary><strong>v1.2.0</strong> - Textual Dashboard & Optimizations</summary>
 
 - **Built-in Textual Dashboard** - `python -m beads_village.dashboard` for monitoring
-- **Auto-start TUI** - `init(leader=true, start_tui=true)` launches dashboard automatically
 - **Stateless team discovery** - Dashboard reads agents from `.mail` messages (no registry file needed)
 - **Cross-workspace task lookup** - Task details fetched from correct workspace
 - **I/O optimization** - Mail messages cached, reducing disk reads by 80%
