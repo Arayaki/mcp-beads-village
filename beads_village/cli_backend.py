@@ -32,6 +32,22 @@ def detect_backend() -> BackendType:
     )
 
 
+def _json_error_message(stdout: str) -> str:
+    """Extract "CODE: message" from a br JSON error envelope, or ""."""
+    try:
+        data = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        code = err.get("code", "")
+        message = err.get("message", "")
+        return f"{code}: {message}" if code else str(message)
+    if isinstance(err, str):
+        return err
+    return ""
+
+
 class BeadsBackend:
     def __init__(
         self, backend_type: BackendType, working_dir: str, timeout: float = 30.0
@@ -125,18 +141,27 @@ class BeadsBackend:
                 cwd=self.working_dir,
             )
 
-            if result.returncode != 0:
-                stderr = result.stderr.decode()[:200] if result.stderr else ""
-                return {"error": stderr or "command failed"}
-
             stdout = result.stdout.decode().strip() if result.stdout else ""
+
+            if result.returncode != 0:
+                # br >= 0.7 writes structured errors as JSON on stdout.
+                msg = _json_error_message(stdout)
+                if not msg:
+                    msg = result.stderr.decode()[:200] if result.stderr else ""
+                return {"error": msg or "command failed"}
+
             if not stdout:
                 return {"ok": 1}
 
             try:
-                return json.loads(stdout)
+                data = json.loads(stdout)
             except json.JSONDecodeError:
                 return {"output": stdout}
+
+            # br >= 0.7 wraps list output: {"issues": [...], "total": ...}
+            if isinstance(data, dict) and isinstance(data.get("issues"), list):
+                return data["issues"]
+            return data
 
         except subprocess.TimeoutExpired:
             return {"error": "timeout"}

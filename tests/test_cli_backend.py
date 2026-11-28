@@ -155,3 +155,26 @@ def test_do_sync_br():
     assert len(mock_run.call_args_list) == 2
     assert mock_run.call_args_list[0][0][0] == ["br", "sync", "--flush-only", "--json"]
     assert mock_run.call_args_list[1][0][0] == ["br", "sync", "--import-only", "--json"]
+
+
+def _fake(rc, stdout=b"", stderr=b""):
+    f = MagicMock()
+    f.returncode = rc
+    f.stdout = stdout
+    f.stderr = stderr
+    return f
+
+
+def test_run_unwraps_br_list_envelope():
+    b = BeadsBackend(BackendType.BR, "/tmp")
+    out = b'{"issues":[{"id":"x-1"}],"total":1,"limit":0,"offset":0,"has_more":false}'
+    with patch("subprocess.run", return_value=_fake(0, out)):
+        assert b.run("list") == [{"id": "x-1"}]
+
+
+def test_run_reads_br_json_error_from_stdout():
+    b = BeadsBackend(BackendType.BR, "/tmp")
+    out = b'{"error":{"code":"ALREADY_INITIALIZED","message":"Already initialized"}}'
+    with patch("subprocess.run", return_value=_fake(2, out)):
+        r = b.run("init")
+    assert r == {"error": "ALREADY_INITIALIZED: Already initialized"}
