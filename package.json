@@ -11,11 +11,11 @@
     "issue-tracker",
     "multi-agent"
   ],
-  "author": "LNS2905",
+  "author": "Arayaki",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/LNS2905/mcp-beads-village.git"
+    "url": "git+https://github.com/Arayaki/mcp-beads-village.git"
   },
   "bin": {
     "beads-village": "bin/beads-village.js"

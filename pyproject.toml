@@ -7,7 +7,7 @@ license = {text = "MIT"}
 requires-python = ">=3.8"
 keywords = ["mcp", "beads", "agent", "ai", "workflow", "issue-tracker"]
 authors = [
-    {name = "LNS2905"}
+    {name = "Arayaki"}
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -29,8 +29,8 @@ dependencies = [
 beads-village = "beads_village.server:main"
 
 [project.urls]
-Homepage = "https://github.com/LNS2905/mcp-beads-village"
-Repository = "https://github.com/LNS2905/mcp-beads-village"
+Homepage = "https://github.com/Arayaki/mcp-beads-village"
+Repository = "https://github.com/Arayaki/mcp-beads-village"
 
 [build-system]
 requires = ["hatchling"]
