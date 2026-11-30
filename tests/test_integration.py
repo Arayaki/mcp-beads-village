@@ -1,0 +1,70 @@
+"""Cross-lane wiring (R4): places where two lanes' code had to be joined.
+
+- one agent-registry writer (L3) used by init (L1), status heartbeat (L2) and the server loop
+- one `br` argv builder (L2) used by the dashboard (L3): tested in test_sec_l3
+- the context store (L5) lives in state.ws_data_dir() (L1): tested in test_sec_l5
+"""
+
+import json
+import os
+import stat
+
+import pytest
+
+from beads_village import agent_registry as reg
+from beads_village import server, state as st
+from beads_village.tools import lifecycle as lc, maintenance as mt
+
+
+def _registry_dir():
+    return os.path.join(st.agent_registry_dir(), "registry")
+
+
+@pytest.mark.asyncio
+async def test_init_status_and_heartbeat_share_one_registry_writer(br_ws, monkeypatch):
+    out = json.loads(await lc.tool_init({"role": "be", "leader": True}))
+    assert out["ok"] == 1
+    # exactly one file for this agent, in the registry dir, and nothing else under <team>/agents
+    assert os.listdir(st.agent_registry_dir()) == ["registry"]
+    f = os.path.join(_registry_dir(), "agent-test.json")
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
+    first = json.load(open(f))["last_seen"]
+
+    # status shows it, with capabilities derived from role and leader flag
+    res = json.loads(await mt.tool_status({"include_agents": True}))
+    me = [a for a in res["agents"] if a["agent"] == "agent-test"]
+    assert me and me[0]["capabilities"] == ["general", "be", "leader"] and me[0]["ws"] == str(br_ws)
+    assert res["team_agents"] == 1 and res["total_workspaces"] == 1
+
+    # the server's per-call heartbeat goes through safe_heartbeat (rate limited by the registry)
+    calls = []
+    real = reg.safe_heartbeat
+    monkeypatch.setattr(reg, "safe_heartbeat", lambda *a, **k: calls.append(1) or real(*a, **k))
+    server._heartbeat()
+    assert calls == [1]
+    reg.get_registry(st.WS)._beat_at.clear()  # let the next heartbeat write
+    server._heartbeat()
+    assert json.load(open(f))["last_seen"] >= first
+
+
+def test_heartbeat_and_register_never_raise_on_a_broken_registry(ws, agent):
+    # a symlinked registry dir: refused, no exception, nothing written through the link
+    victim = ws.parent / "victim"
+    victim.mkdir()
+    os.makedirs(os.path.join(st.BEADS_VILLAGE_BASE, "test-team"))
+    os.symlink(victim, os.path.join(st.BEADS_VILLAGE_BASE, "test-team", "agents"))
+    assert lc.register_agent() is False
+    server._heartbeat()
+    assert reg.safe_heartbeat() is False
+    assert mt.get_active_agents() == []
+    assert list(victim.iterdir()) == []
+
+
+def test_registry_dirs_come_from_team_dir(ws, agent, monkeypatch):
+    """`_dir(create=True)` goes through state.team_dir (validated, private base and team dir)."""
+    seen = []
+    real = st.team_dir
+    monkeypatch.setattr(st, "team_dir", lambda t=None: seen.append(t) or real(t))
+    assert lc.register_agent() is True
+    assert seen == ["test-team"]
+    assert stat.S_IMODE(os.stat(os.path.join(st.BEADS_VILLAGE_BASE, "test-team")).st_mode) == 0o700

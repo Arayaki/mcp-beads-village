@@ -192,13 +192,9 @@ def _heartbeat() -> None:
 
     No-op until init() has registered the agent.
     """
-    try:
-        from . import state
-        from .agent_registry import get_registry
+    from .agent_registry import safe_heartbeat
 
-        get_registry(state.WS).heartbeat(state.AGENT)
-    except Exception:
-        pass
+    safe_heartbeat()  # never raises
 
 
 def _tool_result(text: str) -> dict:

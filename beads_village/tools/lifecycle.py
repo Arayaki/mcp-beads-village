@@ -41,30 +41,26 @@ async def br(*args, timeout: float = 30.0, unwrap: bool = True) -> dict:
     return _get_backend().run(*args, timeout=timeout, unwrap=unwrap)
 
 
-def register_agent(capabilities: List[str] = None) -> dict:
-    """Register this agent in the team registry.
+def register_agent() -> bool:
+    """Register this agent in the team registry, so teammates see it and reclaim has liveness evidence.
 
-    Other agents in the same team can discover us and see what workspace we're in.
-    This is the ONLY writer of `<team>/agents/<AGENT>.json` in this module (one function,
-    atomic and private: 0600, a symlink is replaced, never followed). AGENT is validated
-    at startup, so it is a safe file name.
+    `agent_registry` is the ONE writer of agent files (`<team>/agents/registry/<AGENT>.json`:
+    atomic, private, locked, a symlink is replaced, never followed). Never raises: False when the
+    entry could not be written. Role and leader come from the session; capabilities are derived
+    from them when read (`maintenance.get_active_agents`).
     """
-    from ..state import agent_registry_dir
-
-    reg_file = os.path.join(agent_registry_dir(), f"{AGENT}.json")
-
-    registration = {
-        "agent": AGENT,
-        "ws": _state.WS,
-        "team": _state.TEAM,
-        "capabilities": capabilities or ["general"],
-        "registered": datetime.now().isoformat(),
-        "last_seen": datetime.now().isoformat(),
-    }
-
-    safety.write_atomic(reg_file, json.dumps(registration))
-
-    return registration
+    return bool(
+        get_registry(_state.WS).register(
+            AgentInfo(
+                agent_id=AGENT,
+                team=_state.TEAM,
+                role=S.role,
+                workspace=_state.WS,
+                is_leader=S.is_leader,
+                current_task=S.current_task,
+            )
+        )
+    )
 
 
 def _init_error(message: str, hint: str = "") -> str:
@@ -149,24 +145,8 @@ async def _join_workspace() -> dict:
 
     cleanup_expired_reservations()
 
-    capabilities = ["general"]
-    if S.role:
-        capabilities.append(S.role)
-    if S.is_leader:
-        capabilities.append("leader")
-    register_agent(capabilities=capabilities)
-
     S.team = _state.TEAM
-    registry = get_registry(_state.WS)
-    agent_info = AgentInfo(
-        agent_id=AGENT,
-        team=S.team,
-        role=S.role,
-        workspace=_state.WS,
-        is_leader=S.is_leader,
-        current_task=S.current_task,
-    )
-    registry.register(agent_info)
+    register_agent()
 
     role_info = f" (role={S.role})" if S.role else ""
     leader_info = " [LEADER]" if S.is_leader else ""

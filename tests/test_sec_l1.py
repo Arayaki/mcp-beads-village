@@ -1213,28 +1213,34 @@ class TestWorkspaceDataDirOutsideTheRepo:
 
 class TestRegisterAgent:
     def test_registry_file_is_written_atomically_and_privately(self, ws, agent):
-        reg = lc.register_agent(["general", "be"])
-        f = os.path.join(st.agent_registry_dir(), f"{agent}.json")
-        assert json.load(open(f))["capabilities"] == ["general", "be"] and reg["agent"] == agent
+        # Integration: the registry (L3) is the one writer; register_agent only calls it.
+        assert lc.register_agent() is True
+        d = os.path.join(st.agent_registry_dir(), "registry")
+        f = os.path.join(d, f"{agent}.json")
+        assert json.load(open(f))["agent_id"] == agent
         assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
-        assert [n for n in os.listdir(st.agent_registry_dir()) if n != f"{agent}.json"] == []  # no temp left
+        assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
+        assert sorted(n for n in os.listdir(d) if n != f"{agent}.json") == [".lock"]  # no temp left
+        # no second writer: nothing else in <team>/agents
+        assert os.listdir(st.agent_registry_dir()) == ["registry"]
 
     def test_a_symlink_at_the_registry_file_is_replaced_not_followed(self, ws, agent, tmp_path):
         victim = ws.parent / "victim-registry.json"
         victim.write_text("keep")
-        f = os.path.join(st.agent_registry_dir(), f"{agent}.json")
+        d = os.path.join(st.agent_registry_dir(), "registry")
+        os.makedirs(d, mode=0o700)
+        f = os.path.join(d, f"{agent}.json")
         os.symlink(victim, f)
-        lc.register_agent()
+        assert lc.register_agent() is True
         assert victim.read_text() == "keep"
-        assert not os.path.islink(f) and json.load(open(f))["agent"] == agent
+        assert not os.path.islink(f) and json.load(open(f))["agent_id"] == agent
 
     def test_registry_dir_symlink_is_refused(self, ws, agent):
         victim = ws.parent / "victim6"
         victim.mkdir()
         os.makedirs(os.path.join(st.BEADS_VILLAGE_BASE, "test-team"))
         os.symlink(victim, os.path.join(st.BEADS_VILLAGE_BASE, "test-team", "agents"))
-        with pytest.raises(sf.UnsafePath):
-            lc.register_agent()
+        assert lc.register_agent() is False  # never raises; refuses to follow the link
         assert list(victim.iterdir()) == []
 
 

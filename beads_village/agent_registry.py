@@ -199,9 +199,8 @@ class AgentRegistry:
         t = safety.validate_team(team or self.team)
         d = os.path.join(_state._get_team_registry_dir(t), "registry")
         if create:
-            base = _state.BEADS_VILLAGE_BASE
-            os.makedirs(base, mode=0o700, exist_ok=True)
-            safety.private_dir(d, under=base)
+            # team_dir: private base and team dir, validated name (L1); then agents/registry.
+            safety.private_dir(d, under=_state.team_dir(t))
         return d
 
     @staticmethod

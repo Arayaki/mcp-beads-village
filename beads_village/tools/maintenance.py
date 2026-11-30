@@ -7,26 +7,12 @@ from typing import List
 
 from .. import safety
 from .. import state as _state
-from ..state import AGENT, S, agent_registry_dir
+from ..state import AGENT, S
+from ..agent_registry import get_registry, safe_heartbeat
 from ..helpers import j
 from ..cli_backend import _json_error_message, trusted_env
 from .lifecycle import _get_backend, br
 from .reservations import cleanup_expired_reservations, get_active_reservations
-
-
-def update_agent_heartbeat() -> None:
-    """Update last_seen timestamp for this agent."""
-    reg_file = os.path.join(agent_registry_dir(), f"{AGENT}.json")
-
-    if os.path.exists(reg_file):
-        try:
-            with open(reg_file, encoding="utf-8") as f:
-                reg = json.load(f)
-            reg["last_seen"] = datetime.now().isoformat()
-            with open(reg_file, "w", encoding="utf-8") as f:
-                json.dump(reg, f)
-        except (json.JSONDecodeError, OSError):
-            pass
 
 
 def get_active_agents(max_age_minutes: int = 30) -> List[dict]:
@@ -36,25 +22,17 @@ def get_active_agents(max_age_minutes: int = 30) -> List[dict]:
         max_age_minutes: Consider agent inactive if not seen within this time
     """
     agents = []
-    cutoff = datetime.now() - timedelta(minutes=max_age_minutes)
-
-    try:
-        for fname in os.listdir(agent_registry_dir()):
-            if not fname.endswith(".json"):
-                continue
-            try:
-                with open(
-                    os.path.join(agent_registry_dir(), fname), encoding="utf-8"
-                ) as f:
-                    reg = json.load(f)
-                last_seen = datetime.fromisoformat(reg.get("last_seen", "2000-01-01"))
-                if last_seen > cutoff:
-                    agents.append(reg)
-            except (json.JSONDecodeError, OSError, ValueError):
-                pass
-    except OSError:
-        pass
-
+    # The registry (agent_registry) is the one source: validated per entry, never raises.
+    for a in get_registry(_state.WS).get_active_agents(max_age=max_age_minutes * 60):
+        capabilities = ["general"] + ([a.role] if a.role else []) + (["leader"] if a.is_leader else [])
+        agents.append(
+            {
+                "agent": a.agent_id,
+                "ws": a.workspace,
+                "capabilities": capabilities,
+                "last_seen": datetime.fromtimestamp(a.last_seen).isoformat(),
+            }
+        )
     return agents
 
 
@@ -260,7 +238,7 @@ async def tool_status(args: dict) -> str:
     include_agents = args.get("include_agents", False)
     include_bv = args.get("include_bv", False)
 
-    update_agent_heartbeat()
+    safe_heartbeat()
 
     # Only the count is needed: ask br for one row and read the total.
     lst = await br("list", "--status", "open", "--limit", "1", unwrap=False)
