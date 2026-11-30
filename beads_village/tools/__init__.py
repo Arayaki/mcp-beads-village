@@ -301,7 +301,13 @@ TOOLS = {
                 "check": {
                     "type": "array",
                     "maxItems": 50,
-                    "items": {"type": "string", "minLength": 1, "maxLength": 1000},
+                    # a number (1-based, as the guides show: check=[1]) or unique text
+                    "items": {
+                        "anyOf": [
+                            {"type": "string", "minLength": 1, "maxLength": 1000},
+                            {"type": "integer", "minimum": 1, "maximum": 1000},
+                        ]
+                    },
                     "description": "Tick acceptance items by number or unique text",
                 },
                 "ac": {

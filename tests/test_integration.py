@@ -120,3 +120,22 @@ def test_config_examples_use_variables_the_server_reads():
         text = open(path).read()
         assert "BEADS_AGENT_NAME" not in text and "BEADS_WORKING_DIR" not in text, path
         json.loads(text)
+
+
+@pytest.mark.asyncio
+async def test_update_check_accepts_a_number_as_the_guides_show(br_ws):
+    """The workflow guide says `update(note=..., check=[1])`. F0's schema only allowed strings,
+    so the documented call failed; ints are valid again (L2's tool code already handled them)."""
+    from beads_village.dispatch import call_tool
+
+    await lc.tool_init({})
+    added = json.loads(await __import__("beads_village.tools.issues", fromlist=["x"]).tool_add(
+        {"title": "t", "ac": ["first", "second"]}))
+    iid = added["id"]
+    claimed = json.loads(await lc.tool_claim({}))
+    assert claimed["id"] == iid
+    out = await call_tool("update", {"id": iid, "check": [1]})
+    assert out.ok, out.text
+    assert json.loads(out.text)["ac_left"] == ["second"]
+    bad = await call_tool("update", {"id": iid, "check": [True]})
+    assert not bad.ok and bad.code == -32602
