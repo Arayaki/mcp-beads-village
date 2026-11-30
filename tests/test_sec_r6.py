@@ -127,16 +127,19 @@ class TestForcedDb:
         assert isinstance(out, dict) and out["code"] == "UNSAFE_WORKSPACE" and "symlink" in out["error"]
         assert other_titles(victim) == ["SECRET-OTHER"]
 
-    def test_p21_config_yaml_db_loses_to_the_forced_flag(self, br_ws, monkeypatch, victim):
-        """Decision: `db:` in the repo's config.yaml is ignored; our --db always wins."""
+    def test_p21_config_yaml_db_is_refused_and_the_forced_flag_still_wins(self, br_ws, monkeypatch, victim):
+        """R12: `db:` in the repo's config.yaml makes the workspace unsafe (it was ignored before). Even so, the
+        forced --db beats it in br itself, so a br run with our argv never reaches the other database."""
         monkeypatch.delenv("BEADS_DIR")
         (br_ws / ".beads" / "config.yaml").write_text(f"db: {victim}/.beads/beads.db\n")
         b = backend(br_ws)
-        assert b.run("list") == []  # the workspace's own (empty) DB, not the other one
-        created = b.run("create", "MINE", "-t", "task")
-        assert created.get("title") == "MINE"
+        out = b.run("list")
+        assert out.get("code") == "UNSAFE_WORKSPACE" and "`db`" in out["error"], out
+        assert b.run("create", "MINE", "-t", "task").get("code") == "UNSAFE_WORKSPACE"
         assert other_titles(victim) == ["SECRET-OTHER"]
-        assert titles(b.run("list")) == ["MINE"]
+        raw = sh_br(str(br_ws), "create", "MINE", "-t", "task", "--json")  # br with `--db=<ours>`, config.yaml still there
+        assert raw.returncode == 0, raw.stderr
+        assert other_titles(victim) == ["SECRET-OTHER"]
 
     def test_p21_init_still_works_in_a_fresh_workspace(self, ws, monkeypatch):
         monkeypatch.delenv("BEADS_DIR")

@@ -78,9 +78,9 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    goes to the server log (stderr) only.
 9. **A repo cannot point `br` at another database.** `br` follows
    `.beads/redirect`, `config.yaml` `db:` and a symlinked `.beads` to other
-   projects' data. The forced `--db` wins over `redirect` and `db:` (a
-   `config.yaml` `db:` is ignored by design). `workspace_error` refuses what the
-   flag cannot beat: a symlinked `.beads` (unless the client named it with
+   projects' data. The forced `--db` wins over `redirect` and `db:`; since round 12 a
+   `config.yaml` that sets `db:` (or any other key, see 10) is refused too.
+   `workspace_error` refuses what the flag cannot beat: a symlinked `.beads` (unless the client named it with
    `BEADS_DIR`), a symlinked `beads.db`, a `.beads/redirect` that is not a
    link to a sibling worktree, and `metadata.json` paths outside `.beads`. The
    one redirect that is followed (so git worktrees work) must be a single hop to
@@ -95,7 +95,46 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    common dir, and a new checkout at the same path passes the proof (it is the same
    repository by git's own definition); a main checkout made with
    `--separate-git-dir` is refused (set `BEADS_DIR`).
-10. **Never run what the repo ships.** No binary under the workspace is
+10. **br takes settings from the repo and the environment (round 12).** `br` 0.7.6
+   reads `.beads/config.yaml`, `metadata.json`, `redirect`, `routes.jsonl` and the
+   JSONL (all of them come with a `git pull`) and about forty environment variables.
+   Rounds 6 to 11 each closed one such input (`db:`, `redirect`, `no-db`, ...). Round
+   12 closes the class, in `beads_village/br_settings.py`, which holds ONE table
+   (`SETTINGS`: key, source, effect, safe value, how it is held; the same table is in
+   the R12 report):
+   - **The environment br sees is built, not inherited** (`trusted_env`): every
+     `BD_*`, `BR_*`, `BEADS_*` (but `BEADS_DIR`, the client's own choice), `FSQLITE_*`
+     and `TOON_*` variable is dropped, because `BD_<x>` is read as config key `x`;
+     then `BD_NO_DB=false`, `BD_CLAIM_EXCLUSIVE=false`, `BR_INHERITED_CONTEXT=0` and
+     `BD_ACTOR=<our agent id>` are set (the env var beats every spelling in a file).
+   - **A repo's `config.yaml` is an allow-list.** It may set `issue_prefix`, the id
+     length keys, `default_priority`, `default_type`, `display.color`,
+     `sync.history_enabled` and `inherited_context.enabled`: nothing that changes the
+     database, an owner, the import or flush, the actor, claim rules or locks. Any
+     other key, in any spelling or YAML shape, makes the workspace unsafe
+     (`UNSAFE_WORKSPACE`, the message names the key). An allow-list, because br keeps
+     several spellings of one key (`no-db`, `no_db`, `no.db`, `sync.auto_import`,
+     `sync.auto.import`) and picks between two of them by hash order, so an
+     environment pin cannot be trusted for every key. The file is read by br itself
+     (`br config list --project --json`, once per distinct content, cached by hash),
+     so no YAML is parsed here.
+   - **`routes.jsonl`** (or one in the town root named by `mayor/town.json`) holding a
+     route is refused: br would run `show`/`update`/`close`/`defer`/`delete`/`dep` of
+     that id prefix in ANOTHER database, past `--db`. `metadata.json` with
+     `deletions_retention_days` or a `backend` other than sqlite is refused.
+   - **A canary** (`tests/test_sec_r12.py::TestBrUpgradeCanary`) fails when the
+     installed br is not `REVIEWED_BR_VERSION`, or when `br config schema` gains,
+     loses or re-spells a key the table does not classify, or when `br init` writes
+     anything but the two metadata keys and a comment-only config. A br upgrade is
+     therefore a review of the table.
+   - Not covered: the user's own `~/.config/beads/config.yaml` and
+     `~/.beads/config.yaml` (same trust as the environment; the pins above beat them
+     for `no_db`, `claim_exclusive`, `actor`; `sync.*`, `lock_timeout` and the id keys
+     from there still apply), the database's own config table, and a person running
+     `br` by hand. The config check reads the file, then br reads it again: a
+     rewrite in between is not seen until the next call (the pins and `--no-auto-import`
+     still hold).
+11. **Never run what the repo ships.** No binary under the workspace is
    executed (`bv` comes from PATH or an explicit env var set by the client), and the launcher must not put
    the workspace first on `sys.path`.
 
@@ -119,10 +158,23 @@ Known limits:
   read: it stops with `SYNC_CONFLICT` (a test pins this, and re-check it when br
   is upgraded). `create`, which reads nothing first, is also refused while the
   JSONL has an unimported change (its auto-flush would record that JSONL as
-  exported and leave `sync` with nothing to import). The imports left are
+  exported and leave `sync` with nothing to import). A pull that lands in the
+  ~10 ms between that probe and the create still wedges the workspace: `sync()`
+  imports nothing and br refuses the export (`refusing full export`). Holding the
+  owner lock across probe and create would not help, since the writer is not a
+  village agent, and `--no-auto-flush` plus an explicit export would add a process
+  to every write (every owned write has the same window between its `show` and its
+  write). So the failure is made recoverable: `sync()` and every read name the way
+  out (`br sync --merge` by a person who read `git diff`; `FLUSH_HINT`,
+  `SYNC_HINT`). The same hint answers a renamed id in the JSONL (br refuses to
+  export over a row the database lacks); the import step of that `sync()` is fine
+  and no owner changes, but `ok` stays 0 until a person acts. The village never
+  passes `--force`. The imports left are
   `sync()` and the one `init` does, both through `BeadsBackend.run_import`, and
-  `doctor(repair=true)`, which rebuilds a MISSING database from the JSONL (a
-  database that does not exist has no claim to protect, like a fresh clone; on a
+  `doctor(repair=true)`, which rebuilds a missing or damaged database from the JSONL
+  (a database that does not exist has no claim to protect, like a fresh clone; a
+  damaged one is rebuilt the same way, so whoever can damage `beads.db` can also
+  choose the owners from the JSONL, which is the same power as deleting it; on a
   healthy database it keeps owners). `br sync --reconcile --dry-run` names
   the JSONL and the rows br would update, and the import is refused when one of
   them changes the assignee or status of an issue somebody holds (checked under
@@ -144,7 +196,8 @@ Known limits:
   a template would vanish from every check); a JSONL row with `is_template` for a
   held issue is refused like an owner change. Residual: a row that the racing
   writer turns into a `tombstone` cannot be restored (`br update` and `reopen`
-  refuse tombstones): the reply says so, naming the id; a `br` run by hand in
+  refuse tombstones): the reply says so, naming the id (the row stays readable
+  with `show`, so a person can `br create` it again); a `br` run by hand in
   that window can still write; the JSONL stays newer than the database until a
   person imports or reverts it. `done` never syncs. The refusal names the ids; until a
   person imports or reverts the JSONL, br answers `SYNC_CONFLICT` to every read

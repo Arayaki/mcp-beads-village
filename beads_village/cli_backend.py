@@ -21,6 +21,9 @@ here and not at each call site:
   beats the first two and `workspace_error` refuses the third (P2-1). One redirect is
   followed: to the `.beads` of another worktree of the SAME git repo (`_redirect`, P3-3);
   the forced `--db` then names that target.
+* `--db` is one of many settings br takes from files a repo ships and from the environment. All of them are
+  listed in `br_settings.SETTINGS`: the environment br sees is built by `trusted_env` (`br_settings.scrub_env`),
+  and `workspace_error` refuses a `.beads` whose config.yaml, metadata.json or routes.jsonl sets one (R12).
 * `BeadsBackend.run` is the one write sink. A command that changes an existing
   issue (`_OWNED`) first reads it fresh and refuses unless this agent owns it
   (`safety.assert_owner`), so no tool can skip the owner rule (C-02, P2-2). The read and the
@@ -32,14 +35,16 @@ leading non-dash tokens after the command are its positionals.
 """
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
-from . import safety
+from . import br_settings, safety
 from .safety import ArgError
 
 BINARY = "br"
@@ -60,8 +65,26 @@ _SET_BEADS_DIR = " (set BEADS_DIR to the .beads directory you trust)"
 # What to tell a caller whose read or write was stopped because the JSONL has changes nobody imported.
 SYNC_HINT = (
     "A JSONL change is waiting. Review `git diff .beads/issues.jsonl`, then call sync(). If sync() refuses "
-    "because claimed issues would change, a person reviews those ids first (sync(accept=[ids]))."
+    "because claimed issues would change, a person reviews those ids first (sync(accept=[ids])). If sync() cannot "
+    "clear it either (a pull landed during a write), a person runs `br sync --merge` after reviewing the diff."
 )
+
+# What to tell a caller whose flush br refused although the import step ran: br will not overwrite a JSONL that
+# holds rows the database lacks, and the village never forces it (R12 P3-2, P3-5).
+FLUSH_HINT = (
+    "br refused to export over a JSONL that holds rows the database does not (a pull during a write, or an id "
+    "renamed in the JSONL). Nothing was lost and no owner changed. A person reviews `git diff .beads/issues.jsonl`, "
+    "then runs `br sync --merge` (keeps both sides) or reverts the JSONL. The village does not force the export."
+)
+
+
+_SYNC_CONFLICT_TEXT = re.compile(r"\bSync conflict\b")
+_BR_ADVICE = re.compile(r"\.?\s*Run `br .*$", re.S)
+
+
+def _without_br_advice(message: str) -> str:
+    """br's own sentence "Run `br sync --import-only` ..." tells whoever reads it to run the unguarded import."""
+    return _BR_ADVICE.sub("", message).strip()
 
 
 def error_hint(result: Any, default: str) -> str:
@@ -194,9 +217,11 @@ def trusted_path(environ: Dict[str, str] = os.environ) -> str:
     return os.pathsep.join(d for d in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d))
 
 
-def trusted_env() -> Dict[str, str]:
-    """Environment for child processes: ours, with `trusted_path()`."""
-    return {**os.environ, "PATH": trusted_path()}
+def trusted_env(actor: Optional[str] = None) -> Dict[str, str]:
+    """Environment for child processes: ours with `trusted_path()`, no variable br takes a setting from
+    (`BD_*`, `BR_*`, `BEADS_*` but `BEADS_DIR`, `FSQLITE_*`), and the pins of `br_settings.PINNED_ENV`.
+    `actor` is the agent id br records (R12)."""
+    return br_settings.scrub_env({**os.environ, "PATH": trusted_path()}, actor)
 
 
 def _has_flag(cmd: List[str], prefix: str) -> bool:
@@ -293,6 +318,8 @@ def _git_common_dir(root: str) -> Optional[str]:
 
 
 _MAX_JSONL_BYTES = 64 * 1024 * 1024
+_MAX_CONFIG_BYTES = 64 * 1024
+_CONFIG_VERDICTS: Dict[Tuple[str, str], Optional[str]] = {}  # (beads dir, sha256 of config.yaml) -> verdict
 
 
 def _read_jsonl(path: str) -> Optional[List[dict]]:
@@ -313,6 +340,18 @@ def _read_jsonl(path: str) -> Optional[List[dict]]:
         return rows
     except OSError:
         return None
+
+
+class _Review(NamedTuple):
+    """What ONE `_import_refusal` read of the JSONL showed, for the check after that same import. It is returned,
+    never stored on the backend: a review kept between calls was reused by a later `sync(accept=)` whose own
+    review had found nothing, and put back a row the first call had refused (R11 P2-2)."""
+
+    approved: Dict[str, Tuple[str, str]]  # id -> (assignee, status) the JSONL row says, for every changed held row
+    hidden_ok: FrozenSet[str]  # ids the row turns into a template (meant to leave `br list`)
+
+
+_NO_REVIEW = _Review({}, frozenset())
 
 
 class BeadsBackend:
@@ -406,7 +445,11 @@ class BeadsBackend:
         * `.beads` is a symlink (when it is not named by `BEADS_DIR`), or
           `beads.db` is a symlink;
         * `.beads/redirect` exists and is not a redirect to a worktree of this repo (`_redirect`);
-        * `.beads/metadata.json` points `database` or `jsonl_export` outside `.beads`.
+        * `.beads/metadata.json` points `database` or `jsonl_export` outside `.beads`, or sets
+          `deletions_retention_days` or a `backend` other than sqlite;
+        * `.beads/routes.jsonl` holds a route (br would run `show`/`update`/... of that id prefix in another
+          database, past `--db`);
+        * `.beads/config.yaml` sets a key that is not on `br_settings.ALLOWED_PROJECT_KEYS` (R12).
 
         The checks on `beads.db` and `metadata.json` apply to the directory br will really use,
         which is the redirect target when there is one. Every message ends with what to do.
@@ -437,7 +480,56 @@ class BeadsBackend:
             target = os.path.realpath(os.path.join(root, val))
             if target != root and not target.startswith(root + os.sep):
                 return f"unsafe .beads/metadata.json: {key} points outside .beads"
-        return None
+        return (
+            br_settings.metadata_error(meta)
+            or br_settings.routes_error([self._own_beads_dir(), beads])
+            or self._config_error(beads)
+        )
+
+    def _config_error(self, beads: str) -> Optional[str]:
+        """Why the project's `config.yaml` makes br unsafe here, or None. br itself reads the file (`br config
+        list --project`), so every YAML shape and key spelling it accepts is seen; `br_settings` judges the keys.
+        The answer is cached by the file's content, so an unchanged file costs one read."""
+        path = os.path.join(beads, br_settings.PROJECT_CONFIG)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "unsafe .beads/config.yaml: not readable"
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_CONFIG_BYTES:
+            return "unsafe .beads/config.yaml: not a small regular file"
+        try:
+            with open(path, "rb") as f:
+                data = f.read(_MAX_CONFIG_BYTES + 1)
+        except OSError:
+            return "unsafe .beads/config.yaml: not readable"
+        if all(not line.strip() or line.lstrip().startswith(b"#") for line in data.splitlines()):
+            return None  # what `br init` writes: comments only
+        key = (beads, hashlib.sha256(data).hexdigest())
+        if key in _CONFIG_VERDICTS:
+            return _CONFIG_VERDICTS[key]
+        try:
+            proc = subprocess.run(
+                [require_br(), "config", "list", "--project", "--json", "--db=" + os.path.join(beads, "beads.db")],
+                capture_output=True, timeout=min(self.timeout, 15.0), cwd=self.working_dir, env=trusted_env(self.actor),
+            )
+        except FileNotFoundError:
+            return None  # no br: the real command says so
+        except subprocess.TimeoutExpired:
+            return "unsafe .beads/config.yaml: br did not answer"
+        try:
+            listed = json.loads(proc.stdout.decode()) if proc.returncode == 0 else None
+        except (ValueError, UnicodeDecodeError):
+            listed = None
+        if isinstance(listed, dict):
+            verdict = br_settings.project_config_error(listed)
+        else:
+            verdict = "unsafe .beads/config.yaml: br cannot read it"
+        if len(_CONFIG_VERDICTS) > 64:
+            _CONFIG_VERDICTS.clear()
+        _CONFIG_VERDICTS[key] = verdict
+        return verdict
 
     def sync_cmds(self) -> List[List[str]]:
         return [self.build_cmd("sync", mode) for mode in SYNC_MODES]
@@ -599,8 +691,8 @@ class BeadsBackend:
 
     @contextlib.contextmanager
     def import_guard(self, t: Optional[float] = None, accept: Optional[List[str]] = None):
-        """Wrap `br sync --import-only`. Yields None when the import may run, else the refusal
-        (`{"error", "code": "NOT_OWNER", "ids"}`). The owner lock is held for the whole body, so
+        """Wrap `br sync --import-only`. Yields `(refusal, review)`: refusal is None when the import may run,
+        else `{"error", "code": "NOT_OWNER", "ids"}`; review is what this read of the JSONL showed. The owner lock is held for the whole body, so
         the check and the import are one step among village agents (P3-2). `accept` is a reviewer's
         list of the issue ids whose owner or status change they have read (R9 P3-4)."""
         t = t if t is not None else self.timeout
@@ -612,16 +704,16 @@ class BeadsBackend:
         `import_guard`. Returns `(refusal, None)` or `(None, CompletedProcess)`. May raise like `subprocess.run`."""
         t = t if t is not None else self.timeout
         cmd = self.build_cmd("sync", "--import-only")
-        with self.import_guard(t, accept) as refused:
+        with self.import_guard(t, accept) as (refused, review):
             if refused:
                 return refused, None
             before = self._claims(t)
-            proc = subprocess.run(cmd, capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env())
+            proc = subprocess.run(cmd, capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor))
             # The guard read the JSONL, then br read it again: a writer that is not a village agent (a
             # `git pull`) can change the file in between. So what br did is checked against what was held
             # before, and an unapproved change is put back (R10 break P1-1).
             if before is not None:
-                broken = self._undo_unapproved(before, set(accept or ()), t)
+                broken = self._undo_unapproved(before, set(accept or ()), review, t)
                 if broken:
                     return broken, proc
             return None, proc
@@ -677,7 +769,9 @@ class BeadsBackend:
             and r.get("status") not in ("closed", "tombstone") and _valid_id(r["id"])
         }
 
-    def _undo_unapproved(self, before: Dict[str, Tuple[str, str]], accepted: set, t: float) -> Optional[dict]:
+    def _undo_unapproved(
+        self, before: Dict[str, Tuple[str, str]], accepted: set, review: _Review, t: float
+    ) -> Optional[dict]:
         """After an import: every issue that was held and is not in `accepted` must still have its
         assignee and status. Puts back what changed. Returns an error naming the ids when something
         changed (also when it was put back), else None."""
@@ -689,9 +783,8 @@ class BeadsBackend:
                for r in now if isinstance(r, dict) and isinstance(r.get("id"), str)}
         # What each held issue must look like now: what it was, or for an accepted id what the reviewed
         # row said (a change after the review is not covered).
-        approved = getattr(self, "_approved", {})
-        want = {i: (approved.get(i, held) if i in accepted else held) for i, held in before.items()}
-        hidden_ok = getattr(self, "_hidden_ok", set())  # reviewed as a template: it is meant to leave `list`
+        want = {i: (review.approved.get(i, held) if i in accepted else held) for i, held in before.items()}
+        hidden_ok = review.hidden_ok  # reviewed as a template: it is meant to leave `list`
         changed = [i for i, w in want.items() if cur.get(i) != w and not (i in accepted and i in hidden_ok and i not in cur)]
         if not changed:
             return None
@@ -725,35 +818,36 @@ class BeadsBackend:
             "ids": changed[:100],
         }
 
-    def _import_refusal(self, t: float, accept: Optional[List[str]] = None) -> Optional[dict]:
+    def _import_refusal(self, t: float, accept: Optional[List[str]] = None) -> Tuple[Optional[dict], _Review]:
         """`br sync --import-only` writes issues into the database without passing `run`, so the
         owner rule has to be applied to what it would write: a JSONL row newer than the database
         row (br's rule) that changes the assignee or status of an issue somebody holds. Fails
         closed: a plan that cannot be read refuses the import. br's own `--reconcile --dry-run`
-        names the file and the rows it would update; the file is then read here for the assignee and status."""
+        names the file and the rows it would update; the file is then read here for the assignee and status.
+        Returns `(refusal or None, review)`; the review belongs to this one call (`_Review`)."""
         bad = self.workspace_error()
         if bad:
-            return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}
+            return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}, _NO_REVIEW
         plan = self.run("sync", "--reconcile", "--dry-run", timeout=t, unwrap=False)
         if isinstance(plan, dict) and "error" in plan:
             if "JSONL file not found" in str(plan["error"]):
-                return None  # nothing to import
-            return {"error": f"cannot check the import: {plan['error']}", "code": "SYNC_CHECK_FAILED"}
+                return None, _NO_REVIEW  # nothing to import
+            return {"error": f"cannot check the import: {plan['error']}", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         try:
             updated = int(plan["plan"]["updated"])
             ids = plan["previews"]["updated_ids"]
             path = os.path.realpath(plan["jsonl_path"])
         except (KeyError, TypeError, ValueError):
-            return {"error": "cannot check the import: unexpected br plan", "code": "SYNC_CHECK_FAILED"}
+            return {"error": "cannot check the import: unexpected br plan", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         if updated == 0:
-            return None
+            return None, _NO_REVIEW
         root = os.path.realpath(self.beads_dir())
         if not path.startswith(root + os.sep):
-            return {"error": "cannot check the import: the JSONL is outside .beads", "code": "SYNC_CHECK_FAILED"}
+            return {"error": "cannot check the import: the JSONL is outside .beads", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         rows = _read_jsonl(path)
         db = self.run("list", "--status", "all", "--limit", "0", "--allow-stale", timeout=t)
         if rows is None or not isinstance(db, list):
-            return {"error": "cannot check the import: JSONL or database unreadable", "code": "SYNC_CHECK_FAILED"}
+            return {"error": "cannot check the import: JSONL or database unreadable", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         wanted = set(ids) if isinstance(ids, list) and len(ids) >= updated else None  # None: preview was cut
         have = {r.get("id"): r for r in db if isinstance(r, dict)}
         # `br list` does not list template rows, so a held issue that is one would be invisible to this
@@ -763,7 +857,7 @@ class BeadsBackend:
         if missing:
             found = self._show_existing(missing, t)
             if found is None:
-                return {"error": "cannot check the import: some rows could not be read", "code": "SYNC_CHECK_FAILED"}
+                return {"error": "cannot check the import: some rows could not be read", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
             have.update({r["id"]: r for r in found if isinstance(r, dict) and isinstance(r.get("id"), str)})
         changed = []
         approved, hidden_ok = {}, set()
@@ -783,9 +877,9 @@ class BeadsBackend:
                 approved[row["id"]] = (row.get("assignee") or "", row.get("status") or "")
                 if row.get("is_template"):
                     hidden_ok.add(row["id"])
-        self._approved, self._hidden_ok = approved, hidden_ok  # what an `accept` vouches for, per id: `run_import` checks the result against it
+        review = _Review(approved, frozenset(hidden_ok))  # what an `accept` vouches for, per id: `run_import` checks the result against it
         if not changed:
-            return None
+            return None, review
         accepted = set(accept or ())
         if accepted:
             # A reviewer vouches for the ids they name, no more: a row changed after the review, or
@@ -794,7 +888,7 @@ class BeadsBackend:
             # process of this user can still run `br sync --import-only`.)
             rest = [i for i in changed if i not in accepted]
             if rest:
-                return self._refusal(rest, "not covered by accept=")
+                return self._refusal(rest, "not covered by accept="), review
             if any(
                 isinstance(r, dict) and r.get("assignee") == self.actor and r.get("status") not in ("closed", "tombstone")
                 for r in have.values()
@@ -804,9 +898,9 @@ class BeadsBackend:
                     "Finish or release it, or let an agent without a claim review and accept. Nothing was imported.",
                     "code": "NOT_OWNER",
                     "ids": changed[:100],
-                }
-            return None
-        return self._refusal(changed, "")
+                }, review
+            return None, review
+        return self._refusal(changed, ""), review
 
     @staticmethod
     def _refusal(changed: List[str], note: str) -> dict:
@@ -856,7 +950,7 @@ class BeadsBackend:
             capture_output=True,
             timeout=t,
             cwd=self.working_dir,
-            env=trusted_env(),
+            env=trusted_env(self.actor),
         )
 
         stdout = result.stdout.decode().strip() if result.stdout else ""
@@ -877,6 +971,11 @@ class BeadsBackend:
             out = {"error": msg or "command failed"}
             if err and err.get("code"):
                 out["code"] = err["code"]
+            elif _SYNC_CONFLICT_TEXT.search(msg):
+                out["code"] = "SYNC_CONFLICT"  # search, stale, changelog, graph take no --json: br's error is plain text
+            if out.get("code") == "SYNC_CONFLICT":
+                # One place for every tool: br's advice is the unguarded import, ours is SYNC_HINT (R12 P3-1).
+                out["error"], out["hint"] = _without_br_advice(out["error"]), SYNC_HINT
             return out
 
         if not stdout:

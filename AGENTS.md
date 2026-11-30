@@ -146,7 +146,7 @@ Task done?
   - The import is refused when the JSONL would change the assignee or status of an issue somebody holds (any JSONL row br lists as updated; timestamps are not judged). Reply: `{"ok":0,"results":[…,{"ok":false,"cmd":"sync --import-only","err":"…","ids":[…]}]}`: the refusal is the import step inside `results`, with the ids. Nothing was imported; until the JSONL is imported or reverted br answers `SYNC_CONFLICT` to reads
   - After you reviewed the JSONL (`git diff`): `sync(accept=["br-1", …])` imports it. It must name every changed id (1-100; more than 100 issues need `br sync --import-only` by hand after review); a row that changed after your review is not covered and nothing is imported. Refused for an agent that holds a claim of its own: use an agent with none (a reviewer, `init(leader=true)`). This is advisory, like `leader`: `br sync --import-only` by hand always works
 - `cleanup(days?, issues?)` → `{ok, days, context_pruned, locks_expired, cleaned, hint}` (a refused workspace adds `error` and the `BEADS_DIR` hint) — Prune stored output older than `days` (default 2) and expired file locks. Closed issues are deleted only with `issues=true` (needs `days>=1`; a recoverable soft delete). Does not repair or sync
-- `doctor(verbose?, repair?)` → health report — Check only by default. `repair=true` runs `br doctor --repair` (rebuilds the database from the JSONL file, up to 120 s)
+- `doctor(verbose?, repair?)` → health report — Check only by default. `repair=true` runs `br doctor --repair` (rebuilds a missing or damaged database from the JSONL file, up to 120 s)
 
 ### Dashboard & Graph (requires bv binary)
 - `village_tui()` — Launch TUI dashboard for human monitoring
@@ -211,7 +211,7 @@ Set by the MCP client in the server's environment. They are read once at start.
 | `BEADS_ALLOW_ANY_WS` | off | `1` lets `init(ws=...)` use any existing directory. Escape hatch for multi-workspace setups |
 | `BEADS_VILLAGE_BASE` | `~/.beads-village` | Where team data lives. Must not be a symlink |
 | `BEADS_BV` | none | Absolute path to a `bv` binary outside the workspace |
-| `BEADS_DIR` | none | `br`'s own variable, passed through. Every `br` call gets `--db=<BEADS_DIR or workspace>/.beads/beads.db`, which nothing in the repo can override. `br` is refused if `.beads` is a symlink (unless named by `BEADS_DIR`), `beads.db` is a symlink, `.beads/redirect` is not a one-hop link to the `.beads` of another worktree of the same git repo (that case is allowed; `--db` then names the target), or `.beads/metadata.json` points outside `.beads`. The error is `UNSAFE_WORKSPACE`; set `BEADS_DIR` to the `.beads` you trust. `db:` in `.beads/config.yaml` is ignored |
+| `BEADS_DIR` | none | `br`'s own variable, passed through. Every `br` call gets `--db=<BEADS_DIR or workspace>/.beads/beads.db`, which nothing in the repo can override. `br` is refused if `.beads` is a symlink (unless named by `BEADS_DIR`), `beads.db` is a symlink, `.beads/redirect` is not a one-hop link to the `.beads` of another worktree of the same git repo (that case is allowed; `--db` then names the target), or `.beads/metadata.json` points outside `.beads`. The error is `UNSAFE_WORKSPACE`; set `BEADS_DIR` to the `.beads` you trust. Also refused: a `.beads/config.yaml` that sets anything but `issue_prefix`, the id length keys, `default_priority`, `default_type`, `display.color`, `sync.history_enabled`, `inherited_context.enabled` (the village sets database, actor, import/flush, locks and claim rules itself; `br_settings.py` lists every setting), a `.beads/routes.jsonl` with a route, and `metadata.json` with `deletions_retention_days` or a `backend` other than sqlite. The environment `br` sees is built: every `BD_*`, `BR_*`, `BEADS_*` (except `BEADS_DIR`) and `FSQLITE_*` variable is dropped and the safe values are set. `db:` in `.beads/config.yaml` is refused, not ignored |
 
 ---
 
@@ -329,6 +329,7 @@ claim()  # Work on something else
 - `invalid arguments: ...` (`-32602`) — Fix the named argument; see [Argument rules](#argument-rules)
 - `br CLI not found` — Run `npx beads-village --setup` (pinned, checksum-verified), or install the pinned release: `cargo install --git https://github.com/Dicklesworthstone/beads_rust --rev ad4212f562ca59864946b8620c1361f0933ee4a8 --locked`
 - `issue is claimed by another agent` on `done` or `update` — The issue is assigned to a different agent id. Your id is `BEADS_AGENT`. After a restart the default `agent-<pid>` is new: use the same `BEADS_AGENT`, or `reclaim()`
+- `UNSAFE_WORKSPACE` — Something in `.beads` makes br use another database, owner or import rule (symlink, redirect, a `config.yaml` key, `routes.jsonl`, `metadata.json`). The error names it: remove it (or set `BEADS_DIR`), do not work around it
 - `lock busy, try again` — Another agent holds the lock file for a moment: call again
 - `tool not allowed in batch` — Call `cleanup`, `doctor`, `reclaim` on their own
 - `no ready tasks` — `add()` to create or `ls()` to see all

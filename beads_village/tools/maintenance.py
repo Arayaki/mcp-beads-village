@@ -10,7 +10,7 @@ from .. import state as _state
 from ..state import AGENT, S
 from ..agent_registry import get_registry, safe_heartbeat
 from ..helpers import j
-from ..cli_backend import UNSAFE_HINT, _json_error_message, error_hint, trusted_env
+from ..cli_backend import FLUSH_HINT, UNSAFE_HINT, _json_error_message, _without_br_advice, error_hint, trusted_env
 from .lifecycle import _get_backend, br
 from .reservations import cleanup_expired_reservations, get_active_reservations
 
@@ -198,8 +198,13 @@ def _compact_sync(cmd: list, out: str) -> dict:
     return {"step": "import", **{k: d.get(k) for k in keep if d.get(k)}}
 
 
+def _flush_refused(msg: str) -> bool:
+    """br refuses an export that would overwrite a JSONL holding rows the database lacks."""
+    return "refusing full export" in msg or "Refusing to export stale database" in msg
+
+
 def _run_sync(backend, cmd: list):
-    return subprocess.run(cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env())
+    return subprocess.run(cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env(backend.actor))
 
 
 async def tool_sync(args: dict) -> str:
@@ -232,7 +237,11 @@ async def tool_sync(args: dict) -> str:
                 results.append({"ok": True, **_compact_sync(cmd, out)})
             else:
                 msg = _json_error_message(out) or err[:200]
-                results.append({"ok": False, "cmd": " ".join(cmd[1:3]), "err": msg})
+                step = {"ok": False, "cmd": " ".join(cmd[1:3]), "err": msg}
+                if "--flush-only" in cmd and _flush_refused(msg):
+                    # br's own advice is `--force` or an unguarded import: say what a person does instead (R12 P3-2, P3-5).
+                    step["err"], step["hint"] = _without_br_advice(msg.split("\nHint:")[0]), FLUSH_HINT
+                results.append(step)
         except Exception as e:
             results.append({"ok": False, "cmd": " ".join(cmd[1:3]), "err": str(e)[:100]})
     return j({"ok": 1 if all(x["ok"] for x in results) else 0, "results": results})
