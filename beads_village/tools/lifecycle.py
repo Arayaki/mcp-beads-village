@@ -396,7 +396,7 @@ async def tool_done(args: dict) -> str:
         try:
             release_own(list(S.reserved_files))  # our own locks only, exclusive and shared
             S.reserved_files.clear()
-        except safety.LockTimeout:
+        except (safety.SafetyError, OSError):
             locks_left = True  # the issue is closed; the locks expire or release() frees them
 
     await send_msg(f"done:{issue_id}", msg, importance="high")
@@ -412,7 +412,7 @@ async def tool_done(args: dict) -> str:
         {
             "ok": 1,
             "done": S.done,
-            "hint": "Task closed, but the lock directory was busy: call release() to free your files."
+            "hint": "Task closed, but your file locks could not be released now: call release() later, or let them expire."
             if locks_left
             else "Task completed. Restart session for best performance (1 task = 1 session pattern).",
         }

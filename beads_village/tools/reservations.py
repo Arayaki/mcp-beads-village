@@ -29,8 +29,9 @@ MAX_PATHS_PER_CALL = 50
 MAX_LOCKS_PER_AGENT = 100  # active lock files one agent may hold
 MAX_WILDCARDS = 8  # `*`, `**`, `?` and `[...]` per pattern
 MAX_LOCK_FILES = 1000  # lock-named files read per scan; more means the directory is flooded
+MAX_CLEANUP_FILES = 20_000  # release and cleanup look further, so a flood can be cleaned up
 LOCK_TIMEOUT = 5.0  # seconds to wait for the lock before "try again"
-_MAX_LOCK_BYTES = 16 * 1024
+_MAX_LOCK_BYTES = 32 * 1024  # a written lock is far smaller (<= ~10 KB with 4-byte characters)
 _SLACK = 5  # seconds of clock slack when bounding an expiry
 
 # Legacy names are 12 hex (SHA-1 prefix), current ones 32 hex; shared locks add `_<agent hash>`.
@@ -104,10 +105,14 @@ _LIT, _ANY, _CLS, _STAR, _GSTAR, _EPS = range(6)
 
 @dataclass(frozen=True)
 class _Prog:
-    kinds: Tuple[int, ...]
-    args: tuple
+    size: int
     skip1: int  # positions that can match nothing: `*`, `**`, and the start of `**/`
     skip3: int  # start of `**/`: the whole `**/` may be absent
+    lit: Dict[str, int]  # literal char -> positions that consume it and advance
+    any1: int  # `?`: advance on any char but `/`
+    star: int  # `*`: stay on any char but `/`
+    gstar: int  # `**`: stay on any char
+    classes: tuple  # ((position, (negated, chars, ranges)), ...)
     wildcards: int
 
 
@@ -140,88 +145,69 @@ def _parse_class(pattern: str, i: int):
 def _compile(pattern: str) -> _Prog:
     if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_PATH_LEN:
         raise ValueError("bad pattern")
-    kinds: List[int] = []
-    args: list = []
-    skip1 = skip3 = wild = 0
-
-    def add(kind, arg=None):
-        kinds.append(kind)
-        args.append(arg)
+    size = skip1 = skip3 = any1 = star = gstar = wild = 0
+    lit: Dict[str, int] = {}
+    classes = []
 
     i, n = 0, len(pattern)
     while i < n:
         c = pattern[i]
+        bit = 1 << size
         if pattern.startswith("**/", i):
             # `(?:.*/)?` = EPS (enter or skip), GSTAR (any chars), LIT "/"
-            pos = len(kinds)
-            add(_EPS)
-            add(_GSTAR)
-            add(_LIT, "/")
-            skip1 |= 1 << pos | 1 << (pos + 1)
-            skip3 |= 1 << pos
+            skip1 |= bit | (bit << 1)
+            skip3 |= bit
+            gstar |= bit << 1
+            lit["/"] = lit.get("/", 0) | (bit << 2)
+            size += 3
             wild += 1
             i += 3
         elif pattern.startswith("**", i):
-            skip1 |= 1 << len(kinds)
-            add(_GSTAR)
+            skip1 |= bit
+            gstar |= bit
+            size += 1
             wild += 1
             i += 2
         elif c == "*":
-            skip1 |= 1 << len(kinds)
-            add(_STAR)
+            skip1 |= bit
+            star |= bit
+            size += 1
             wild += 1
             i += 1
         elif c == "?":
-            add(_ANY)
+            any1 |= bit
+            size += 1
             wild += 1
             i += 1
-        elif c == "[":
-            parsed = _parse_class(pattern, i)
-            if parsed is None:
-                add(_LIT, c)
-                i += 1
-            else:
-                add(_CLS, parsed[0])
-                wild += 1
-                i = parsed[1]
+        elif c == "[" and (parsed := _parse_class(pattern, i)) is not None:
+            classes.append((size, parsed[0]))
+            size += 1
+            wild += 1
+            i = parsed[1]
         else:
-            add(_LIT, c)
+            lit[c] = lit.get(c, 0) | bit
+            size += 1
             i += 1
     if wild > MAX_WILDCARDS:
         raise ValueError("too many wildcards")
-    return _Prog(tuple(kinds), tuple(args), skip1, skip3, wild)
+    return _Prog(size, skip1, skip3, lit, any1, star, gstar, tuple(classes), wild)
 
 
-def _accepting(prog: _Prog, c: str) -> Tuple[int, int]:
+def _step_masks(prog: _Prog, c: str) -> Tuple[int, int]:
     """(positions that consume c and advance, positions that consume c and stay)."""
-    adv = stay = 0
-    for pos, kind in enumerate(prog.kinds):
-        arg = prog.args[pos]
-        if kind == _EPS:
-            continue
-        if kind == _LIT:
-            ok = c == arg
-        elif kind == _GSTAR:
-            ok = True
-        elif c == "/":
-            ok = False
-        elif kind == _CLS:
-            neg, chars, ranges = arg
-            ok = (c in chars or any(lo <= c <= hi for lo, hi in ranges)) != neg
-        else:  # _ANY, _STAR
-            ok = True
-        if ok:
-            if kind in (_STAR, _GSTAR):
-                stay |= 1 << pos
-            else:
+    adv = prog.lit.get(c, 0)
+    stay = prog.gstar
+    if c != "/":
+        adv |= prog.any1
+        stay |= prog.star
+        for pos, (neg, chars, ranges) in prog.classes:
+            if (c in chars or any(lo <= c <= hi for lo, hi in ranges)) != neg:
                 adv |= 1 << pos
     return adv, stay
 
 
-def glob_match(pattern: str, text: str) -> bool:
-    """True if the whole of `text` matches `pattern`. Raises ValueError for an invalid pattern."""
-    prog = _compile(pattern)
-    m = len(prog.kinds)
+def _run(prog: _Prog, text: str) -> int:
+    """Set of NFA states (bit mask) after reading all of `text`; 0 means no continuation exists."""
 
     def close(states: int) -> int:
         while True:
@@ -235,11 +221,22 @@ def glob_match(pattern: str, text: str) -> bool:
     for c in text:
         step = seen.get(c)
         if step is None:
-            step = seen[c] = _accepting(prog, c)
+            step = seen[c] = _step_masks(prog, c)
         states = close(((states & step[0]) << 1) | (states & step[1]))
         if not states:
-            return False
-    return bool((states >> m) & 1)
+            return 0
+    return states
+
+
+def glob_match(pattern: str, text: str) -> bool:
+    """True if the whole of `text` matches `pattern`. Raises ValueError for an invalid pattern."""
+    prog = _compile(pattern)
+    return bool((_run(prog, text) >> prog.size) & 1)
+
+
+def glob_reaches_under(pattern: str, directory: str) -> bool:
+    """True if `pattern` can match something inside `directory` (a path below `directory/`)."""
+    return _run(_compile(pattern), directory.rstrip("/") + "/") != 0
 
 
 def validate_pattern(pattern: str) -> None:
@@ -264,7 +261,7 @@ def paths_overlap(a: str, b: str) -> bool:
     """True if two reserved paths or glob patterns can touch the same file.
 
     - Same path, or one is a directory that contains the other.
-    - A plain path that matches the other's glob.
+    - A plain path that matches the other's glob, or a directory the glob can match inside.
     - Two globs whose fixed prefixes nest (conservative: may over-report).
     A pattern that cannot be compiled is treated as overlapping (cannot rule it out);
     stored patterns are validated when they are loaded, so this only guards direct callers.
@@ -276,10 +273,12 @@ def paths_overlap(a: str, b: str) -> bool:
     try:
         if not ga and not gb:
             return a.startswith(b + "/") or b.startswith(a + "/")
+        # A plain path is a file or a directory: a glob overlaps it when it matches the path
+        # itself or can match something inside it.
         if ga and not gb:
-            return glob_match(a, b) or _literal_prefix(a).startswith(b + "/")
+            return glob_match(a, b) or glob_reaches_under(a, b)
         if gb and not ga:
-            return glob_match(b, a) or _literal_prefix(b).startswith(a + "/")
+            return glob_match(b, a) or glob_reaches_under(b, a)
     except ValueError:
         return True
     pa, pb = _literal_prefix(a), _literal_prefix(b)
@@ -319,7 +318,10 @@ def _clean_record(raw: object, mtime: float, now: datetime) -> Optional[dict]:
     stored = safety.parse_ts(raw.get("expires"))
     if stored is None:
         return None
-    start = datetime.fromtimestamp(min(mtime, time.time()))
+    try:
+        start = datetime.fromtimestamp(min(mtime, time.time()))
+    except (ValueError, OverflowError, OSError):  # a pre-epoch or absurd mtime: the file is old
+        start = datetime(1970, 1, 1)
     exp = min(stored, start + timedelta(seconds=MAX_TTL + _SLACK))
 
     def text(key: str) -> str:
@@ -338,12 +340,13 @@ def _clean_record(raw: object, mtime: float, now: datetime) -> Optional[dict]:
     }
 
 
-def _scan() -> Tuple[List[_Entry], bool]:
+def _scan(limit: int = None) -> Tuple[List[_Entry], bool]:
     """Read every lock-named regular file. Returns (entries, truncated).
 
-    `truncated` is True when the directory holds more than MAX_LOCK_FILES such
-    files, so the list is incomplete. Never raises on bad files.
+    `truncated` is True when the directory holds more than `limit` (default
+    MAX_LOCK_FILES) such files, so the list is incomplete. Never raises on bad files.
     """
+    limit = limit or MAX_LOCK_FILES
     d = reservation_dir()
     now = datetime.now()
     entries: List[_Entry] = []
@@ -351,7 +354,7 @@ def _scan() -> Tuple[List[_Entry], bool]:
         names = sorted(n for n in os.listdir(d) if _LOCK_NAME.fullmatch(n))
     except OSError:
         return entries, False
-    for name in names[:MAX_LOCK_FILES]:
+    for name in names[:limit]:
         fp = os.path.join(d, name)
         try:
             st = os.lstat(fp)
@@ -363,7 +366,7 @@ def _scan() -> Tuple[List[_Entry], bool]:
         if rec is not None:
             rec["_file"] = name
         entries.append(_Entry(name, fp, st.st_mtime, rec))
-    return entries, len(names) > MAX_LOCK_FILES
+    return entries, len(names) > limit
 
 
 def _active(entries: Iterable[_Entry], now: datetime) -> List[dict]:
@@ -446,8 +449,11 @@ def _reserve_batch(items: List[Tuple[str, dict]]) -> List[Outcome]:
                 out.append(("limit", None))
                 continue
             try:
-                write_atomic(os.path.join(reservation_dir(), name), json.dumps(reservation))
-            except (OSError, safety.SafetyError):
+                payload = json.dumps(reservation, ensure_ascii=False).encode("utf-8")
+                if len(payload) > _MAX_LOCK_BYTES:  # readers would drop it: never grant an invisible lock
+                    raise ValueError("lock too large")
+                write_atomic(os.path.join(reservation_dir(), name), payload)
+            except (OSError, ValueError, safety.SafetyError):
                 out.append(("error", None))
                 continue
             rec = _clean_record(reservation, time.time(), now)
@@ -481,7 +487,7 @@ def release_own(paths: Iterable[str]) -> List[str]:
         return []
     released: List[str] = []
     with _reserve_lock():
-        entries, _ = _scan()
+        entries, _ = _scan(MAX_CLEANUP_FILES)
         for e in entries:
             if e.rec and e.rec["agent"] == AGENT and path_key(e.rec["path"]) in wanted:
                 try:
@@ -504,7 +510,7 @@ def cleanup_expired_reservations():
     removed: List[dict] = []
     try:
         with _reserve_lock():
-            entries, _ = _scan()
+            entries, _ = _scan(MAX_CLEANUP_FILES)
             for e in entries:
                 if e.rec is not None:
                     dead = e.rec["_exp"] < now
@@ -518,7 +524,7 @@ def cleanup_expired_reservations():
                     continue
                 if e.rec is not None:
                     removed.append(e.rec)
-    except safety.LockTimeout:
+    except (safety.SafetyError, OSError):  # busy lock, or an unusable lock file: skip, readers ignore expired locks
         return 0
     for rec in removed:
         _notify(f"TTL expired: {rec['agent']}'s lock on {rec['path']}")

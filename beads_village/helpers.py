@@ -54,7 +54,7 @@ def normalize_path(path: str) -> str:
     the literal part are resolved (`realpath`), so `link/x.py` and `real/x.py`
     are one lock and a link that leaves the workspace is refused; the part
     from the first glob character on is kept as written. `..` is resolved
-    lexically first. Names are NFC.
+    physically (after symlinks), as the OS does. Names are NFC.
 
     Raises:
         ValueError: not a usable path, too long, or outside the workspace.
@@ -71,28 +71,30 @@ def normalize_path(path: str) -> str:
         raise ValueError("Path too long")
 
     ws_real = os.path.realpath(state.WS)
-    clean = unicodedata.normalize("NFC", to_posix_path(path))
+    clean = to_posix_path(path)  # NFC only at the end: the names on disk must be looked up as given
     if os.path.isabs(clean):
-        norm = os.path.normpath(clean)
-        # an absolute path must name the workspace itself, as realpath or as configured
-        rel = next(
-            (os.path.relpath(norm, r) for r in (ws_real, os.path.abspath(state.WS)) if _inside(norm, r)),
-            None,
-        )
-    else:
-        rel = os.path.normpath(clean)
-    if rel is None or rel == os.pardir or rel.startswith(os.pardir + os.sep):
-        raise ValueError(f"Path outside workspace: {path}")
+        # An absolute path inside the workspace (as configured or as realpath) becomes relative
+        # first, so a glob character in the workspace's own path is not read as a pattern.
+        for root in (ws_real, os.path.abspath(state.WS)):
+            r = to_posix_path(root).rstrip("/")
+            if clean == r or clean.startswith(r + "/"):
+                clean = clean[len(r):].lstrip("/") or "."
+                break
+    parts = clean.split("/")
 
-    # literal directory part (resolved on disk) + glob tail (kept as text)
-    parts = [] if rel == os.curdir else rel.split(os.sep)
+    # Literal directory part (resolved on disk, `..` after symlinks like the OS does) +
+    # glob tail (kept as text; a `..` after a glob has no single meaning, so it is refused).
     cut = next((i for i, p in enumerate(parts) if any(c in p for c in _GLOB_CHARS)), len(parts))
-    real_head = os.path.realpath(os.path.join(ws_real, *parts[:cut]))
+    if any(p == os.pardir for p in parts[cut:]):
+        raise ValueError(f"Path outside workspace: {path}")
+    literal = "/".join(parts[:cut]) or ("/" if clean.startswith("/") else "")
+    real_head = os.path.realpath(literal if os.path.isabs(literal) else os.path.join(ws_real, literal))
     if not _inside(real_head, ws_real):
         raise ValueError(f"Path outside workspace: {path}")
 
     rel = os.path.relpath(real_head, ws_real)
-    pieces = ([] if rel == os.curdir else rel.split(os.sep)) + parts[cut:]
+    tail = [p for p in parts[cut:] if p not in ("", os.curdir)]
+    pieces = ([] if rel == os.curdir else rel.split(os.sep)) + tail
     result = unicodedata.normalize("NFC", "/".join(pieces)) or "."
     if len(result) > MAX_PATH_LEN:
         raise ValueError("Path too long")
