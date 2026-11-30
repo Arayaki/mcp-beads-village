@@ -619,3 +619,164 @@ def test_c10_batch_answers_come_from_the_callers_own_rows(ws, agent, monkeypatch
     _as(monkeypatch, "agent-b")
     out = json.loads(_run(tool_batch({"ops": ["status"], "queries": ["secret token"]})))
     assert "secret-token" not in json.dumps(out)
+
+
+# ================================================================ batch / dispatch contract
+
+from beads_village import server
+from beads_village.dispatch import call_tool
+from beads_village.tools import TOOLS
+from beads_village.tools import batch as batch_mod
+from beads_village.tools.batch import tool_batch
+
+
+def _spy(monkeypatch, names):
+    calls = []
+    for n in names:
+        async def fn(args, n=n):
+            calls.append(n)
+            return json.dumps({"ok": 1})
+        monkeypatch.setitem(TOOLS[n], "fn", fn)
+    return calls
+
+
+def _batch(args):
+    """The whole path of a batch call: schema check, then the tool."""
+    out = _run(call_tool("batch", args))
+    return out, json.loads(out.text)
+
+
+# ---------------------------------------------------------------- E4
+
+
+@pytest.mark.parametrize("name", ["cleanup", "doctor", "reclaim", "batch", "village_tui"])
+def test_e4_destructive_tools_are_not_allowed_in_batch(ws, agent, monkeypatch, name):
+    calls = _spy(monkeypatch, [n for n in ("cleanup", "doctor", "reclaim", "village_tui") if n in TOOLS])
+    out, res = _batch({"ops": [{"tool": name}], "stop_on_error": False})
+    assert calls == []
+    assert res["results"][0]["ok"] is False and "not allowed" in json.dumps(res["results"][0])
+
+
+def test_e4_the_documented_workflow_still_runs(ws, agent, monkeypatch):
+    """AGENTS.md: batch(ops=[init, claim, reserve(paths)]) plus done."""
+    calls = _spy(monkeypatch, ["init", "claim", "reserve", "done"])
+    ops = [{"tool": "init"}, {"tool": "claim"}, {"tool": "reserve", "args": {"paths": ["src/**"]}},
+           {"tool": "done", "args": {"id": "x-1"}}]
+    out, res = _batch({"ops": ops})
+    assert calls == ["init", "claim", "reserve", "done"], res
+    assert res["ok"] == 1
+
+
+def test_e4_write_cap_refuses_the_whole_batch_before_running_anything(ws, agent, monkeypatch):
+    calls = _spy(monkeypatch, ["add", "show"])
+    n = batch_mod.MAX_WRITES if hasattr(batch_mod, "MAX_WRITES") else 10
+    ok_ops = [{"tool": "add", "args": {"title": "t"}}] * n
+    _, res = _batch({"ops": ok_ops})
+    assert res["ok"] == 1 and calls.count("add") == n
+
+    del calls[:]
+    _, res = _batch({"ops": ok_ops + [{"tool": "add", "args": {"title": "t"}}]})
+    assert calls == [], "nothing may run when the batch is over the write cap"
+    assert "write" in res["error"] and res.get("ok") != 1
+
+
+def test_e4_reads_are_not_counted_as_writes(ws, agent, monkeypatch):
+    calls = _spy(monkeypatch, ["show"])
+    _, res = _batch({"ops": [{"tool": "show", "args": {"id": "x-1"}}] * 20})
+    assert res["ok"] == 1 and len(calls) == 20
+
+
+def test_e4_a_tool_without_readonly_hint_counts_as_a_write(ws, agent):
+    assert batch_mod.is_write("add") and batch_mod.is_write("update") and batch_mod.is_write("msg")
+    assert not batch_mod.is_write("show") and not batch_mod.is_write("ls")
+    assert batch_mod.is_write("no_such_tool")  # unknown: assume the worst
+
+
+@pytest.mark.parametrize("queries", ["amp issue", ["q"] * 21, [5], [["x"]], {"a": 1}])
+def test_e4_queries_must_be_a_short_list_of_strings(ws, agent, queries):
+    out, res = _batch({"ops": ["status"], "queries": queries})
+    assert not out.ok and out.code == -32602
+
+
+def test_e4_duplicate_and_blank_queries_run_once(ws, agent, monkeypatch):
+    seen = []
+    real = cs.search
+    monkeypatch.setattr(cs, "search", lambda q, **k: (seen.append(q), real(q, **k))[1])
+    _spy(monkeypatch, ["show"])
+    _, res = _batch({"ops": [{"tool": "show", "args": {"id": "x-1"}}], "queries": ["amp"] * 18 + ["  ", ""]})
+    assert seen == ["amp"], seen
+
+
+@pytest.mark.parametrize("ops", [[5], [None], [[]], [{"tool": [1]}], [{"tool": "show", "args": 5}], [{}]])
+def test_e4_hostile_ops_never_raise_inside_the_batch(ws, agent, ops):
+    res = json.loads(_run(tool_batch({"ops": ops, "stop_on_error": False})))  # raw args: no schema in front
+    assert res["failed"] == len(ops)
+
+
+def test_e4_a_broken_store_does_not_lose_the_results_of_ops_that_ran(ws, agent, monkeypatch):
+    _spy(monkeypatch, ["show"])
+
+    def boom(*a, **k):
+        raise sqlite3.OperationalError("disk full /secret/path")
+
+    monkeypatch.setattr(cs, "store", boom)
+    _, res = _batch({"ops": [{"tool": "show", "args": {"id": "x-1"}}], "queries": ["x"]})
+    assert res["ran"] == 1 and res["ok"] == 1 and res["results"]
+    assert "secret" not in json.dumps(res)
+
+
+# ---------------------------------------------------------------- E8 (F0 did the wiring: confirm)
+
+
+@pytest.mark.parametrize("full", ["false", "0", "", 1, 0, "true", [True]])
+def test_e8_full_must_be_a_json_boolean(ws, agent, full):
+    out = _run(call_tool("ls", {"full": full}))
+    assert not out.ok and out.code == -32602 and out.full is False
+
+
+def test_e8_only_true_turns_the_gate_off(ws, agent, monkeypatch):
+    async def fn(args):
+        return json.dumps({"items": [{"id": f"x-{i}", "p": "q" * 90} for i in range(100)]})
+
+    monkeypatch.setitem(TOOLS["ls"], "fn", fn)
+    big = _run(server._call_tool(1, {"name": "ls", "arguments": {}}))["result"]["content"][0]["text"]
+    assert "stored" in json.loads(big) and len(big) < cs.OUTPUT_CAP
+    full = _run(server._call_tool(1, {"name": "ls", "arguments": {"full": True}}))["result"]["content"][0]["text"]
+    assert len(full) > 10_000
+    bad = _run(server._call_tool(1, {"name": "ls", "arguments": {"full": "false"}}))["result"]
+    assert bad["isError"] is True
+
+
+@pytest.mark.parametrize("name", ["find", "resume"])
+def test_e8_gate_params_are_refused_where_the_schema_does_not_list_them(ws, agent, name):
+    for k, v in (("full", True), ("intent", "x")):
+        out = _run(call_tool(name, {k: v}))
+        assert not out.ok and out.code == -32602, (name, k)
+
+
+def test_e8_a_batch_op_cannot_set_the_gate_params(ws, agent, monkeypatch):
+    calls = _spy(monkeypatch, ["show"])
+    for k, v in (("full", True), ("intent", "x")):
+        _, res = _batch({"ops": [{"tool": "show", "args": {"id": "x-1", k: v}}], "stop_on_error": False})
+        assert calls == [] and res["results"][0]["ok"] is False
+
+
+# ---------------------------------------------------------------- E9
+
+
+def test_e9_tool_exceptions_never_reach_the_client_verbatim(ws, agent, monkeypatch):
+    async def fn(args):
+        raise ValueError("invalid literal for int() with base 10: '/home/me/.ssh/id_rsa' token=abc123")
+
+    monkeypatch.setitem(TOOLS["ls"], "fn", fn)
+    direct = json.dumps(_run(server._call_tool(1, {"name": "ls", "arguments": {}})))
+    assert "ssh" not in direct and "abc123" not in direct and "internal error" in direct
+    _, res = _batch({"ops": [{"tool": "ls"}], "stop_on_error": False})
+    assert "ssh" not in json.dumps(res) and "abc123" not in json.dumps(res)
+
+
+def test_e9_bad_argument_errors_do_not_echo_the_value(ws, agent):
+    out = _run(call_tool("ls", {"limit": "abc/secret"}))
+    assert not out.ok and out.code == -32602 and "secret" not in out.text
+    out = _run(call_tool("show", {"id": "../../etc/passwd"}))
+    assert not out.ok and "passwd" not in out.text
