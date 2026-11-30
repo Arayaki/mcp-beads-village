@@ -38,7 +38,7 @@ DEP_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
 STATUS_PATTERN = r"[a-z_]{1,32}"
 TOOL_NAME_PATTERN = r"[a-z_]{1,32}"
 # Values that become one argv token for br/bv: must not start with "-".
-NO_LEADING_DASH = r"[^-].*"
+NO_LEADING_DASH = r"[^-\s\x00-\x1f][^\x00-\x1f]*"
 
 
 def _ID(description: str) -> dict:

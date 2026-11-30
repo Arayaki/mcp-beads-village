@@ -176,7 +176,7 @@ async def call_tool(name: Any, args: Any, *, nested: bool = False) -> Outcome:
             raise ArgError("intent and full are not allowed inside batch; set them on the batch call")
         intent = gate.get("intent") or ""
         if name == "batch" and not intent and clean.get("queries"):
-            intent = " ".join(clean["queries"])
+            intent = " ".join(clean["queries"])[:500]  # same cap as the intent schema
         text = await tool["fn"](clean)
         return Outcome(text=text, intent=intent, full=gate.get("full") is True)
     except ArgError as e:

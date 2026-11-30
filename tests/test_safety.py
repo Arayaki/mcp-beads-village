@@ -1,6 +1,5 @@
 """beads_village.safety: one test group per function, hostile inputs included."""
 
-import errno
 import json
 import os
 import stat
@@ -688,14 +687,16 @@ def test_skip_bad_none_result_drops_and_validator_errors_never_escape():
 # ------------------------------------------------------------ assert_owner
 
 def test_assert_owner_allows_unassigned_and_self():
-    for issue in ({}, {"assignee": None}, {"assignee": ""}, {"assignee": "me"}):
+    for issue in ({"id": "x"}, {"id": "x", "assignee": None}, {"id": "x", "assignee": ""}, {"id": "x", "assignee": "me"}):
         assert sf.assert_owner(issue, "me") is None
 
 
 @pytest.mark.parametrize("issue", [
-    {"assignee": "other"}, {"assignee": "ME"}, {"assignee": "me "}, {"assignee": 5},
-    {"assignee": ["me"]}, {"assignee": {"a": 1}}, {"assignee": True},
-    None, [], [{"assignee": "me"}], "me", 5,   # cannot verify: fail closed
+    {"id": "x", "assignee": "other"}, {"id": "x", "assignee": "ME"}, {"id": "x", "assignee": "me "},
+    {"id": "x", "assignee": 5}, {"id": "x", "assignee": ["me"]}, {"id": "x", "assignee": {"a": 1}},
+    {"id": "x", "assignee": True},
+    None, [], [{"id": "x", "assignee": "me"}], "me", 5,   # cannot verify: fail closed
+    {}, {"error": "not found"}, {"assignee": "me"}, {"id": 5}, {"id": ["x"]},  # not a br issue record
 ])
 def test_assert_owner_rejects(issue):
     with pytest.raises(NotOwner) as e:
@@ -731,3 +732,82 @@ def test_error_hierarchy():
     for cls in (ArgError, UnsafePath, NotOwner, LockTimeout):
         assert issubclass(cls, SafetyError)
     assert not issubclass(UnsafePath, ArgError)  # dispatch maps ArgError -> -32602 only
+
+
+# ------------------------------------------------------------ findings from the adversarial review
+
+def test_argv_arg_and_resolve_ws_reject_lone_surrogates(tmp_path):
+    with pytest.raises(ArgError):
+        sf.argv_arg("\ud800")
+    with pytest.raises(ArgError):
+        sf.resolve_ws("/tmp/\ud800", [str(tmp_path)])
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "\ud800", "", None, 5, b"x"])
+def test_file_helpers_raise_unsafepath_not_valueerror_for_bad_paths(tmp_path, bad):
+    with pytest.raises(UnsafePath):
+        sf.private_dir(bad, under=str(tmp_path))
+    with pytest.raises(UnsafePath):
+        sf.open_private(bad, os.O_RDONLY)
+    with pytest.raises(UnsafePath):
+        sf.write_atomic(bad, "x")
+
+
+@needs_posix
+def test_dotdot_cannot_hide_a_symlink_hop(tmp_path):
+    other = tmp_path / "other" / "deep"
+    other.mkdir(parents=True)
+    u = tmp_path / "u"
+    u.mkdir()
+    (u / "lnk").symlink_to(other)
+    with pytest.raises(UnsafePath):
+        sf.private_dir(str(u / "lnk" / ".." / "x"), under=str(u))
+    with pytest.raises(UnsafePath):
+        sf.write_atomic(str(u / "lnk" / ".." / "wa"), "x")
+    with pytest.raises(UnsafePath):
+        sf.open_private(str(u / "lnk" / ".." / "f"), os.O_RDONLY)
+    assert not (tmp_path / "other" / "x").exists() and not (tmp_path / "other" / "wa").exists()
+
+
+@needs_posix
+def test_private_dir_tightens_every_component_below_under(tmp_path):
+    mid = tmp_path / "mid"
+    mid.mkdir()
+    os.chmod(mid, 0o777)
+    sf.private_dir(str(mid / "leaf"), under=str(tmp_path))
+    assert stat.S_IMODE(mid.stat().st_mode) == 0o700
+
+
+@needs_posix
+def test_open_private_refuses_hardlinked_files(tmp_path):
+    a = tmp_path / "a"
+    a.write_text("x")
+    os.link(a, tmp_path / "b")
+    with pytest.raises(UnsafePath):
+        sf.open_private(str(tmp_path / "b"), os.O_RDONLY)
+
+
+@pytest.mark.parametrize("body", ['{"a": 1e999}', '{"a": -1e999}', '{"a": "\\ud800"}', '{"\\ud800": 1}',
+                                  '{"a": ["x", {"b": "\\udfff"}]}'])
+def test_load_json_dict_rejects_inf_and_lone_surrogates(tmp_path, body):
+    assert sf.load_json_dict(_w(tmp_path, body)) is None
+
+
+def test_ws_roots_are_made_absolute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    roots, _ = sf.ws_roots("rel-start", {"BEADS_ALLOWED_WS": "rel2" + os.pathsep + "a\x00b"})
+    assert roots == [str(tmp_path / "rel-start"), str(tmp_path / "rel2")]
+
+
+def test_parse_ts_rejects_negative_epoch_and_accepts_aware_now():
+    assert sf.parse_ts(-1) is None and sf.parse_ts(-1.5) is None
+    aware_now = datetime.now(timezone.utc)
+    got = sf.parse_ts(4_000_000_000, clamp_future=True, now=aware_now)
+    assert got is not None and got.tzinfo is None
+
+
+@pytest.mark.parametrize("bad", [None, "5", float("nan"), -1, 601, True])
+def test_file_lock_rejects_bad_timeouts(tmp_path, bad):
+    with pytest.raises(ArgError):
+        with sf.file_lock(str(tmp_path / ".l"), timeout=bad):
+            pass

@@ -107,6 +107,15 @@ def validate_issue_id(s: Any) -> str:
 
 # ---------------------------------------------------------------- argv
 
+def _encodable(v: str) -> bool:
+    """False for a lone surrogate: `.encode()`, argv and SQLite would crash on it."""
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def argv_arg(v: Any, name: str = "argument", max_len: int = 1024) -> str:
     """A user value that becomes ONE positional token for `br`/`bv`.
 
@@ -115,7 +124,7 @@ def argv_arg(v: Any, name: str = "argument", max_len: int = 1024) -> str:
     guard; `cli_backend` adds `--` as a second one (spike: br 0.7.6 honours `--`
     on show, update, close, defer, undefer, graph and dep).
     """
-    if not isinstance(v, str) or not v or len(v) > max_len or "\x00" in v:
+    if not isinstance(v, str) or not v or len(v) > max_len or "\x00" in v or not _encodable(v):
         raise ArgError(f"invalid {name}")
     if v.startswith("-"):
         raise ArgError(f"invalid {name}: must not start with '-'")
@@ -136,10 +145,8 @@ def check_text(v: Any, name: str, max_len: int, min_len: int = 0) -> str:
     later), `min_len <= len <= max_len`."""
     if not isinstance(v, str) or not (min_len <= len(v) <= max_len) or "\x00" in v:
         raise ArgError(f"{name} must be text of {min_len}-{max_len} chars without NUL")
-    try:
-        v.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ArgError(f"{name} is not valid Unicode") from None
+    if not _encodable(v):
+        raise ArgError(f"{name} is not valid Unicode")
     return v
 
 
@@ -223,12 +230,14 @@ def ws_roots(startup_ws: str, environ: Mapping[str, str] = os.environ) -> Tuple[
     """Allowed workspace roots and the escape hatch, from the environment.
 
     roots = the startup workspace + every path in BEADS_ALLOWED_WS (os.pathsep
-    separated). allow_any = BEADS_ALLOW_ANY_WS == "1" (documented escape hatch
+    separated), made absolute. allow_any = BEADS_ALLOW_ANY_WS == "1" (documented escape hatch
     for current multi-workspace users). Pure: pass `os.environ` or a dict.
     """
     roots = [startup_ws] if startup_ws else []
     extra = environ.get("BEADS_ALLOWED_WS", "")
     roots += [p for p in extra.split(os.pathsep) if p]
+    # absolute now: a relative root would mean a different directory after a chdir
+    roots = [os.path.abspath(r) for r in roots if "\x00" not in r and _encodable(r)]
     return roots, environ.get("BEADS_ALLOW_ANY_WS") == "1"
 
 
@@ -248,7 +257,7 @@ def resolve_ws(path: Any, roots: Iterable[str], allow_any: bool = False) -> str:
     symlinks cannot step out). Relative paths resolve against the process cwd.
     The caller must change state only after this returns.
     """
-    if not isinstance(path, str) or not path or "\x00" in path or len(path) > 4096:
+    if not isinstance(path, str) or not path or "\x00" in path or len(path) > 4096 or not _encodable(path):
         raise ArgError("invalid workspace path")
     real = os.path.realpath(path)
     if not os.path.isdir(real):
@@ -275,20 +284,33 @@ def _ours(st: os.stat_result) -> bool:
     return _EUID is None or st.st_uid == _EUID
 
 
+def _clean_path(path: Any, what: str = "path") -> str:
+    """A path for the file helpers: str, no NUL, encodable, no `..` component.
+    `..` is refused because the checks below normalise it away while the OS
+    would resolve it through a symlink, so the checked path and the used path
+    could differ."""
+    if not isinstance(path, str) or not path or "\x00" in path or not _encodable(path):
+        raise UnsafePath(f"invalid {what}")
+    if os.pardir in path.replace("\\", "/").split("/"):
+        raise UnsafePath(f"{what} must not contain '..'")
+    return path
+
+
 def private_dir(path: str, *, under: str) -> str:
     """Create/validate a 0700 directory `path` that sits inside `under`.
 
-    - `path` must be `under` or below it (lexically), else UnsafePath.
+    - `path` must be `under` or below it (lexically) and contain no `..`,
+      else UnsafePath. `under` itself is not checked, created or chmod'ed.
     - Every component below `under` must be a real directory, never a symlink
       (checked with lstat/O_NOFOLLOW, so `.mail -> /elsewhere` is refused).
-    - Missing components are created 0700. The final directory must be owned by
-      the current user and gets chmod 0700 if looser (existing deployments are
-      tightened on open, not only on create).
+    - Missing components are created 0700. Every component below `under` must
+      be owned by the current user and is chmod'ed to 0700 if looser (existing
+      deployments are tightened on open, not only on create).
     `under` itself may be a symlink or live anywhere; only what is below it is
     checked. Returns `path`. Raises UnsafePath or OSError.
     """
-    base = os.path.normpath(under)
-    target = os.path.normpath(path)
+    base = os.path.normpath(_clean_path(under, "root"))
+    target = os.path.normpath(_clean_path(path))
     try:
         rel = os.path.relpath(target, base)
     except ValueError:  # different drives on Windows
@@ -313,7 +335,7 @@ def private_dir(path: str, *, under: str) -> str:
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode) or not _ours(st):
                 raise UnsafePath("directory is not a plain directory owned by the current user")
-            if cur == target and (st.st_mode & 0o077) and hasattr(os, "fchmod"):
+            if (st.st_mode & 0o077) and hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o700)
         finally:
             os.close(fd)
@@ -324,7 +346,11 @@ def open_private(path: str, flags: int, mode: int = 0o600) -> int:
     """`os.open` that refuses symlinks and non-regular files. Returns an fd.
 
     Adds O_NOFOLLOW, O_CLOEXEC and O_NONBLOCK (so a FIFO cannot block the
-    server). New files get `mode` (default 0600); O_TRUNC truncates only after the checks. An existing file owned by the
+    server). Only the LAST path component is checked for symlinks: build the
+    directory with `private_dir` first. For private data files only: it chmods a
+    looser file you own down to `mode` (an exec bit would be dropped), and it
+    refuses a file with more than one hard link. New files get `mode` (default
+    0600); O_TRUNC truncates only after the checks. An existing file owned by the
     current user that is looser than `mode` is tightened with fchmod. Raises
     UnsafePath for a symlink, a FIFO/device/dir, or a file owned by someone
     else; other OS errors (ENOENT, EACCES) propagate as OSError.
@@ -332,6 +358,7 @@ def open_private(path: str, flags: int, mode: int = 0o600) -> int:
     # O_TRUNC is applied only after the checks below: truncating first would
     # already have destroyed a file that turns out not to be ours.
     truncate = bool(flags & os.O_TRUNC)
+    path = _clean_path(path)
     try:
         fd = os.open(path, (flags & ~os.O_TRUNC) | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK | _O_BINARY, mode)
     except OSError as e:
@@ -340,8 +367,8 @@ def open_private(path: str, flags: int, mode: int = 0o600) -> int:
         raise
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or not _ours(st):
-            raise UnsafePath("not a regular file owned by the current user")
+        if not stat.S_ISREG(st.st_mode) or not _ours(st) or st.st_nlink > 1:
+            raise UnsafePath("not a plain regular file owned by the current user")
         if (st.st_mode & 0o777) & ~mode and hasattr(os, "fchmod"):
             os.fchmod(fd, (st.st_mode & 0o777) & mode)
         if truncate:
@@ -364,8 +391,10 @@ def write_atomic(path: str, data: "bytes | str", mode: int = 0o600) -> None:
 
     Temp file in the same directory (created O_EXCL, 0600), fsync, then
     os.replace. If `path` is a symlink the link is replaced, not followed.
+    Directories above the last component are not checked: use `private_dir`.
     The temp file is removed on any failure.
     """
+    path = _clean_path(path)
     if isinstance(data, str):
         data = data.encode("utf-8")
     d = os.path.dirname(os.path.abspath(path))
@@ -397,6 +426,8 @@ def file_lock(path: str, timeout: float = 10.0) -> Iterator[None]:
     Keep the body short: it blocks the server's single event loop.
     shortcut: the Windows branch is untested here (no Windows host), verify before relying on it.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= 600:
+        raise ArgError("lock timeout must be 0-600 seconds")
     fd = open_private(path, os.O_RDWR | os.O_CREAT, 0o600)
     deadline = time.monotonic() + max(0.0, timeout)
     delay = 0.01
@@ -447,10 +478,33 @@ def _reject_constant(name: str) -> None:
     raise ValueError(name)  # NaN / Infinity / -Infinity are not JSON
 
 
+def _finite(text: str) -> float:
+    f = float(text)
+    if not math.isfinite(f):
+        raise ValueError(text)  # 1e999 parses to inf
+    return f
+
+
+def _all_text_ok(data: Any) -> bool:
+    """No lone surrogate in any string or key (json accepts "\\ud800")."""
+    stack = [data]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, str):
+            if not _encodable(x):
+                return False
+        elif isinstance(x, dict):
+            stack.extend(x.keys())
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
+    return True
+
+
 def load_json_dict(path: str, max_bytes: int = 1 << 20) -> Optional[dict]:
     """Read a JSON object from an untrusted file. Returns None on ANY problem
-    (missing, symlink, FIFO, not ours, too big, bad UTF-8, bad JSON, NaN/Infinity,
-    nesting too deep, not an object). Never raises. Size is checked on the open descriptor,
+    (missing, symlink, FIFO, not ours, too big, bad UTF-8, bad JSON, NaN/Infinity/1e999,
+    lone surrogate, nesting too deep, not an object). Never raises. Size is checked on the open descriptor,
     so a file that grows after the check is still capped at `max_bytes`."""
     try:
         fd = open_private(path, os.O_RDONLY)
@@ -463,7 +517,9 @@ def load_json_dict(path: str, max_bytes: int = 1 << 20) -> Optional[dict]:
             os.close(fd)
         if len(raw) > max_bytes:
             return None
-        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_finite)
+        if not _all_text_ok(data):
+            return None
     except Exception:  # includes RecursionError, MemoryError, ValueError, OSError, UnsafePath
         return None
     return data if isinstance(data, dict) else None
@@ -485,7 +541,7 @@ def parse_ts(v: Any, clamp_future: bool = False, now: Optional[datetime] = None)
         if isinstance(v, bool):
             return None
         if isinstance(v, (int, float)):
-            if not math.isfinite(v):
+            if not math.isfinite(v) or v < 0:  # a negative epoch is forged, not a heartbeat
                 return None
             out = datetime.fromtimestamp(v)  # local naive
         elif isinstance(v, str) and 0 < len(v) <= 64:
@@ -501,6 +557,8 @@ def parse_ts(v: Any, clamp_future: bool = False, now: Optional[datetime] = None)
         return None
     if clamp_future:
         ref = now or datetime.now()
+        if ref.tzinfo is not None:
+            ref = ref.astimezone().replace(tzinfo=None)
         if out > ref:
             out = ref
     return out
@@ -533,12 +591,13 @@ def assert_owner(issue: Any, agent: str) -> None:
     """Pure ownership check on a fresh `br show` record.
 
     Passes when the issue has no assignee, or the assignee equals `agent`.
-    Raises NotOwner otherwise, and also when `issue` is not a dict (cannot
-    verify, so fail closed). The caller must then write with
+    Raises NotOwner otherwise, and also when `issue` is not a br issue record
+    (a dict with a string `id`; cannot verify, so fail closed). The caller must then write with
     `--if-unchanged <updated_at>` so the check and the write cannot race.
     Same-OS-user processes can still run `br` directly; see THREAT-MODEL.md.
     """
-    if not isinstance(issue, dict):
+    if not isinstance(issue, dict) or not isinstance(issue.get("id"), str):
+        # not a br issue record (e.g. an error payload): cannot verify, fail closed
         raise NotOwner("cannot verify the issue owner")
     owner = issue.get("assignee")
     if owner in (None, ""):

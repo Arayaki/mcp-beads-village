@@ -224,6 +224,8 @@ def test_schema_patterns_are_the_safety_patterns():
     ("show", {"id": "br-1", "intent": 5}), ("show", {"id": "br-1", "intent": "x" * 501}),
     ("show", {"id": "br-1", "full": "false"}), ("show", {"id": "br-1", "full": 1}),
     ("show", {"id": ["br-1"]}), ("show", {"id": {"a": 1}}), ("show", {}), ("show", {"id": None}),
+    ("bv_diff", {"since": "\n--db=x"}), ("bv_diff", {"since": " --db=x"}), ("bv_diff", {"since": "\t-x"}),
+    ("bv_diff", {"since": "\x1b-x"}), ("changelog", {"since": "a\n--x"}),
     ("village_tui", {"recipe": "--x"}), ("cleanup", {"days": "--db=x"}), ("stale", {"days": 0}),
     ("search_messages", {"query": ""}), ("search_messages", {"query": "q", "status": "mine"}),
 ])
@@ -289,6 +291,8 @@ async def test_batch_intent_defaults_to_the_queries():
         assert out.intent == "acceptance blocked by"
         out = await call_tool("batch", {"ops": ["claim"], "queries": ["x"], "intent": "mine"})
         assert out.intent == "mine"
+        out = await call_tool("batch", {"ops": ["claim"], "queries": ["x" * 400] * 5})
+        assert len(out.intent) == 500
 
 
 @pytest.mark.asyncio
