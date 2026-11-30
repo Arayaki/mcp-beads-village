@@ -50,6 +50,7 @@ nul
 # Beads runtime data
 .beads/interactions.jsonl
 .beads-village/agents.json
+.beads/.br_history/
 
 # Research reference repos
 Codebeads-go-ref/

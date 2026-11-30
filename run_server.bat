@@ -1,3 +1,4 @@
 @echo off
-cd /d C:\Working\mcp-beads-village
+rem Dev server for this checkout. The workspace is the folder of this file.
+cd /d "%~dp0"
 python -m beads_village.server
