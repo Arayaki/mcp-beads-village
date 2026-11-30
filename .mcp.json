@@ -1,12 +1,10 @@
 {
   "mcpServers": {
     "beads-village": {
-      "command": "python",
-      "args": ["-m", "beads_village.server"],
-      "cwd": "/home/nhatsang/Working/Code/mcp-beads-village",
+      "command": "node",
+      "args": ["bin/beads-village.js"],
       "env": {
-        "BEADS_AGENT": "claude-code",
-        "BEADS_WS": "/home/nhatsang/Working/Code/mcp-beads-village"
+        "BEADS_AGENT": "claude-code"
       }
     }
   }
