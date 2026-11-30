@@ -519,8 +519,9 @@ class TestCreateCannotWedgeTheWorkspace:
         out = call(issues_tools.tool_add, title="child", desc="d", parent=mine)
         assert out["id"] and out["parent"] is None and "not saved" in out["warn"] and mine in out["warn"], out
 
-    def test_r14_a_normal_create_is_exported_at_once(self, synced, agent):
+    def test_r14_a_normal_create_is_exported_at_once(self, synced, agent, monkeypatch):
         ws, _, _ = synced
+        monkeypatch.setattr(st.S, "issue", None)  # `add` takes the session's current issue as parent: no link to make here
         out = call(issues_tools.tool_add, title="plain", desc="d")
         assert out["id"] and "warn" not in out, out.get("warn")
         assert "plain" in self.jsonl(ws)
