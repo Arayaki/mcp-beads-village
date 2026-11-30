@@ -147,6 +147,41 @@ def test_e1_handler_crash_answers_internal_error_and_loop_survives(monkeypatch):
     assert "secret" not in json.dumps(resp)
 
 
+def test_e1_deep_but_parseable_arguments_do_not_kill_server():
+    deep = "[" * 900 + "]" * 900
+    reqs = b"".join(
+        ('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' % (i, n, a)).encode()
+        for i, (n, a) in enumerate([
+            ("batch", '{"ops":%s}' % deep),
+            ("batch", '{"ops":[{"tool":"show","args":{"id":%s}}]}' % deep),
+            ("add", '{"title":%s}' % deep),
+            ("ls", deep),
+            ("find", '{"query":%s}' % deep),
+        ], start=1)
+    )
+    rep, rc, err = _talk(reqs + _ping(99))
+    assert rc == 0, err[-300:]
+    assert [r["id"] for r in rep] == [1, 2, 3, 4, 5, 99]
+
+
+def test_e1_last_line_without_newline_is_still_answered():
+    rep, rc, _ = _talk(b'{"jsonrpc":"2.0","id":1,"method":"ping"}')
+    assert rc == 0 and rep == [{"jsonrpc": "2.0", "id": 1, "result": {}}]
+
+
+def test_e1_client_closing_stdout_ends_the_loop_quietly():
+    rd = __import__("io").BytesIO(_ping(1) + _ping(2))
+
+    class Gone:
+        def write(self, b):
+            raise BrokenPipeError()
+
+        def flush(self):
+            pass
+
+    server.serve(rd, Gone())  # returns, does not raise
+
+
 # ---------------------------------------------------------------- E10
 
 
@@ -272,6 +307,7 @@ import asyncio
 import sqlite3
 
 from beads_village import context_store as cs
+from beads_village import server
 from beads_village import state as st
 
 
@@ -479,12 +515,16 @@ def test_e7_symlinked_mail_dir_is_refused(ws, agent, tmp_path_factory):
 
 def test_e7_symlinked_context_db_is_refused(ws, agent, tmp_path_factory):
     outside = tmp_path_factory.mktemp("outside") / "victim.db"
-    outside.write_bytes(b"precious")
+    victim = sqlite3.connect(outside)  # a REAL sqlite file elsewhere: the old code wrote our tables into it
+    victim.execute("CREATE TABLE precious (x)")
+    victim.commit()
+    victim.close()
     (ws / ".mail").mkdir(mode=0o700)
     os.symlink(outside, ws / ".mail" / "context.db")
     with pytest.raises(Exception):
         cs.store("show", _blob(1, 6000))
-    assert outside.read_bytes() == b"precious"
+    names = [r[0] for r in sqlite3.connect(outside).execute("SELECT name FROM sqlite_master")]
+    assert names == ["precious"]
 
 
 def test_e7_symlinked_wal_sidecar_is_refused(ws, agent, tmp_path_factory):
@@ -623,7 +663,6 @@ def test_c10_batch_answers_come_from_the_callers_own_rows(ws, agent, monkeypatch
 
 # ================================================================ batch / dispatch contract
 
-from beads_village import server
 from beads_village.dispatch import call_tool
 from beads_village.tools import TOOLS
 from beads_village.tools import batch as batch_mod
