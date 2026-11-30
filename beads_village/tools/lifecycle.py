@@ -6,7 +6,7 @@ from typing import Optional, List
 
 from .. import safety
 from .. import state as _state
-from ..cli_backend import INSTALL_HINT
+from ..cli_backend import INSTALL_HINT, error_hint
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
 from ..helpers import j
 from ..agent_registry import get_registry, AgentInfo
@@ -134,7 +134,9 @@ async def _join_workspace() -> dict:
     if result.get("error"):
         err_msg = str(result.get("error", ""))
         if not _ALREADY_INIT_RE.search(err_msg):
-            return {"error": err_msg, "hint": INSTALL_HINT}
+            # The install line only helps when br is missing; a refused workspace has its own fix.
+            fallback = INSTALL_HINT if "br CLI not found" in err_msg else "Run 'doctor' to check the workspace."
+            return {"error": err_msg, "hint": error_hint(result, fallback)}
 
     mail_dir()
     reservation_dir()
@@ -218,7 +220,7 @@ async def tool_claim(_args: dict) -> str:
         return j(
             {
                 "error": issues["error"],
-                "hint": "Run 'init' first to initialize workspace, or 'doctor' to fix issues.",
+                "hint": error_hint(issues, "Run 'init' first to initialize workspace, or 'doctor' to fix issues."),
             }
         )
 
@@ -253,7 +255,7 @@ async def tool_claim(_args: dict) -> str:
             return j(
                 {
                     "error": r["error"],
-                    "hint": "Claim failed. Run 'doctor' to check workspace health.",
+                    "hint": error_hint(r, "Claim failed. Run 'doctor' to check workspace health."),
                 }
             )
         issue = cand
@@ -328,7 +330,7 @@ async def tool_done(args: dict) -> str:
         return j(
             {
                 "error": issue["error"],
-                "hint": f"Failed to read issue '{issue_id}'. Use 'show' to verify issue exists.",
+                "hint": error_hint(issue, f"Failed to read issue '{issue_id}'. Use 'show' to verify issue exists."),
             }
         )
     token = issue.get("updated_at") if isinstance(issue, dict) else None

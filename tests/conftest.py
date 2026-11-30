@@ -41,11 +41,22 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def _beads_above(path: str) -> bool:
+    """True when `path` or any parent holds a `.beads` directory (br would find it)."""
+    d = os.path.realpath(path)
+    while True:
+        if os.path.isdir(os.path.join(d, ".beads")):
+            return True
+        if os.path.dirname(d) == d:
+            return False
+        d = os.path.dirname(d)
+
+
 def _scratch_root() -> str:
-    """A temp root that is not inside $HOME (see module docstring)."""
+    """A temp root that is not inside $HOME and has no `.beads` above it (see module docstring)."""
     home = os.path.expanduser("~")
     for cand in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
-        if os.path.isdir(cand) and not _under(cand, home):
+        if os.path.isdir(cand) and not _under(cand, home) and not _beads_above(cand):
             return cand
     pytest.skip("no temp directory outside $HOME; refusing to run br tests under it")
 
@@ -123,7 +134,7 @@ def br_ws(ws, agent):
 
     if shutil.which("br") is None:
         pytest.skip("br is not installed")
-    r = subprocess.run(["br", "init", "--json"], cwd=str(ws), capture_output=True, timeout=30)
+    r = subprocess.run(["br", "init", "--json", f"--db={ws / '.beads' / 'beads.db'}"], cwd=str(ws), capture_output=True, timeout=30)
     assert r.returncode == 0, r.stderr.decode()[:200]
     assert os.path.realpath(str(ws / ".beads")) == os.path.realpath(os.environ["BEADS_DIR"])
     return ws

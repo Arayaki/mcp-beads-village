@@ -80,7 +80,10 @@ def test_doctor_cmd_is_check_only_unless_repair():
 
 
 def test_do_sync_runs_flush_then_import():
+    import contextlib
+
     b = BeadsBackend("/tmp")
+    b.import_guard = lambda: contextlib.nullcontext(None)  # the import guard has its own tests (test_sec_r8.py)
     with patch("subprocess.run", return_value=_fake(0)) as mock_run:
         result = b.do_sync()
     assert result["ok"] == 1

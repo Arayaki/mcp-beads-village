@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from .. import safety
+from .. import state as _state
+from ..agent_registry import get_registry
 from ..safety import write_atomic
 from ..state import AGENT, S, reservation_dir, mail_db_path, mail_dir
 from ..helpers import MAX_PATH_LEN, j, path_hash, path_key, normalize_path
@@ -33,6 +35,7 @@ MAX_CLEANUP_FILES = 20_000  # release and cleanup look further, so a flood can b
 LOCK_TIMEOUT = 5.0  # seconds to wait for the lock before "try again"
 _MAX_LOCK_BYTES = 32 * 1024  # a written lock is far smaller (<= ~10 KB with 4-byte characters)
 _SLACK = 5  # seconds of clock slack when bounding an expiry
+ORPHAN_AGE = 600  # seconds: in a flooded directory a lock this old whose agent is not alive is dead
 
 # Legacy names are 12 hex (SHA-1 prefix), current ones 32 hex; shared locks add `_<agent hash>`.
 _LOCK_NAME = re.compile(r"[0-9a-f]{12,32}(?:_[0-9a-f]{12,32})?\.json")
@@ -266,11 +269,25 @@ def validate_pattern(pattern: str) -> None:
 
 
 def covers_workspace(p: str) -> bool:
-    """True for a lock on the whole workspace: `.`, or a pattern with no literal character that
-    contains `**` (`**`, `**/*`, `./**`, `*/**`). Such a lock stops every other agent. Only the
-    patterns that can be told apart cheaply are caught: see THREAT-MODEL known limits."""
+    """True for a pattern that is not confined to a directory, so that it can stop every other agent.
+
+    The rule is structural, on the normalized pattern: it must START at a literal directory, or be
+    one top-level name. Refused:
+
+    * `.` (the workspace itself);
+    * a first segment with a wildcard when more follows (`*/x`, `?/**`, `a*/b`, `[a-z]/c`): it
+      reaches into every top-level directory;
+    * `**` in the first segment (`**`, `**/x.py`, `**/*.py`, `**[/]*`, `[!x]**`): `**` crosses
+      directories, so it can start anywhere.
+
+    Allowed: `src`, `src/**`, `src/**/*.py`, `docs/*/x.md`, and a lone top-level name or glob
+    such as `README.md`, `*.md`, `*` (they match top-level names only, never a path below one).
+    A pattern like `**/*.py` needs a directory: `src/**/*.py`."""
     p = p.strip("/") or "."
-    return p == "." or ("**" in p and not set(p) - set("*?/"))
+    if p == ".":
+        return True
+    first, slash, _ = p.partition("/")
+    return _has_glob(first) and (bool(slash) or "**" in first)
 
 
 def _has_glob(p: str) -> bool:
@@ -352,6 +369,8 @@ def _clean_record(raw: object, mtime: float, now: datetime) -> Optional[dict]:
     try:
         validate_pattern(path)
     except ValueError:
+        return None
+    if covers_workspace(path):  # no grant ever had this shape: a forged file that would stop everyone
         return None
     stored = safety.parse_ts(raw.get("expires"))
     if stored is None:
@@ -476,7 +495,7 @@ def _reserve_batch(items: List[Tuple[str, dict]]) -> List[Outcome]:
             # the cleanup and the message.
             everything, _ = _scan(MAX_CLEANUP_FILES)
             gone: set = set()
-            _remove_dead(everything, datetime.now(), gone)
+            _remove_dead(everything, datetime.now(), gone, _live_agents())
             left = [e for e in everything if e.name not in gone]
             if len(left) > MAX_LOCK_FILES:
                 raise TooManyLocks(_flood_message(left))
@@ -522,14 +541,37 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
     return kind == "ok", info
 
 
-def _remove_dead(entries: Iterable[_Entry], now: datetime, gone: Optional[set] = None) -> List[dict]:
+def _live_agents() -> Optional[set]:
+    """Ids of the agents the registry says are alive (any team), or None when it cannot vouch:
+    we are not in it ourselves (not registered, or the registry is unreadable), so an empty answer
+    would mean nothing and no lock may be judged by it."""
+    try:
+        agents = get_registry(_state.WS).all_agents()
+    except Exception:
+        return None
+    if not any(a.agent_id == AGENT for a in agents):
+        return None
+    return {a.agent_id for a in agents if a.is_online} | {AGENT}
+
+
+def _remove_dead(
+    entries: Iterable[_Entry], now: datetime, gone: Optional[set] = None, live: Optional[set] = None
+) -> List[dict]:
     """Delete expired lock files and long-dead unusable ones. The caller holds the lock.
-    Returns the records of the expired locks it removed; `gone` (if given) collects the
-    names of every file removed."""
+    Returns the records of the locks it removed (an orphan is marked `_orphan`); `gone` (if given)
+    collects the names of every file removed.
+
+    `live` is given only for a flooded directory (`_live_agents`): there a lock is also dead when
+    its agent is not alive and the file is older than ORPHAN_AGE. A repo can ship thousands of
+    locks that say they are live for an hour under agent ids that do not exist; nobody can
+    release() those, so they would close the directory for up to an hour (P3-4)."""
     removed: List[dict] = []
     for e in entries:
+        orphan = False
         if e.rec is not None:
             dead = e.rec["_exp"] < now
+            if not dead and live is not None and e.rec["agent"] not in live:
+                dead = orphan = abs(time.time() - e.mtime) > ORPHAN_AGE
         else:
             dead = abs(time.time() - e.mtime) > MAX_TTL + _SLACK  # a future mtime (tar -p, rsync -t) is no excuse
         if not dead:
@@ -541,7 +583,7 @@ def _remove_dead(entries: Iterable[_Entry], now: datetime, gone: Optional[set] =
         if gone is not None:
             gone.add(e.name)
         if e.rec is not None:
-            removed.append(e.rec)
+            removed.append({**e.rec, "_orphan": True} if orphan else e.rec)
     return removed
 
 
@@ -561,7 +603,8 @@ def _flood_message(entries: List[_Entry], top: int = 3) -> str:
     held = ", ".join(f"{who} ({n} files)" for who, n in worst)
     return (
         f"too many lock files in .reservations ({len(entries)}); most are held by {held}. "
-        "The holders can release() them; expired ones are removed automatically."
+        "The holders can release() them. Expired locks, and locks older than 10 minutes of agents that are "
+        "not registered, are removed automatically."
     )
 
 
@@ -599,11 +642,13 @@ def cleanup_expired_reservations():
     removed: List[dict] = []
     try:
         with _reserve_lock():
-            removed = _remove_dead(_scan(MAX_CLEANUP_FILES)[0], datetime.now())
+            entries = _scan(MAX_CLEANUP_FILES)[0]
+            removed = _remove_dead(entries, datetime.now(), None, _live_agents() if len(entries) > MAX_LOCK_FILES else None)
     except (safety.SafetyError, OSError):  # busy lock, or an unusable lock file: skip, readers ignore expired locks
         return 0
     for rec in removed:
-        _notify(f"TTL expired: {rec['agent']}'s lock on {rec['path']}")
+        if not rec.get("_orphan"):  # a flood of forged locks must not become a flood of mail
+            _notify(f"TTL expired: {rec['agent']}'s lock on {rec['path']}")
     return len(removed)
 
 
@@ -677,7 +722,11 @@ async def tool_reserve(args: dict) -> str:
             errors.append({"path": path, "error": str(e) if str(e).startswith("Path") else f"invalid path or pattern: {e}"})
             continue
         if covers_workspace(normalized):
-            errors.append({"path": path, "error": "a lock on the whole workspace is not allowed; reserve the directories you edit"})
+            errors.append({
+                "path": path,
+                "error": "a lock on the whole workspace is not allowed: a pattern must start with a directory name, "
+                "not a wildcard (src/**/*.py, not **/*.py); reserve the directories you edit",
+            })
             continue
         items.append(
             (

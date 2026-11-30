@@ -197,6 +197,10 @@ def _compact_sync(cmd: list, out: str) -> dict:
     return {"step": "import", **{k: d.get(k) for k in keep if d.get(k)}}
 
 
+def _run_sync(backend, cmd: list):
+    return subprocess.run(cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env())
+
+
 async def tool_sync(_args: dict) -> str:
     """Flush DB to JSONL, then import JSONL (br sync)."""
     backend = _get_backend()
@@ -206,13 +210,17 @@ async def tool_sync(_args: dict) -> str:
         return j({"ok": 0, "results": [{"ok": False, "cmd": "sync", "err": bad}]})
     for cmd in backend.sync_cmds():
         try:
-            r = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=backend.timeout,
-                cwd=backend.working_dir,
-                env=trusted_env(),
-            )
+            if "--import-only" in cmd:
+                # The import writes issues without passing the br sink, so the owner rule is applied
+                # to what it would write first (P3-2). The check and the import share one lock.
+                with backend.import_guard() as refused:
+                    if refused:
+                        results.append({"ok": False, "cmd": "sync --import-only", "err": refused["error"],
+                                        "ids": refused.get("ids", [])})
+                        continue
+                    r = _run_sync(backend, cmd)
+            else:
+                r = _run_sync(backend, cmd)
             out = r.stdout.decode().strip() if r.stdout else ""
             err = r.stderr.decode().strip() if r.stderr else ""
             if r.returncode == 0:

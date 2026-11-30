@@ -33,11 +33,14 @@ def run(coro):
 
 
 def sh_br(cwd, *args, beads_dir=None):
-    """Run the real br in `cwd` the way a user would (own BEADS_DIR, no ours)."""
+    """Run the real br in `cwd` the way a user would, always on `<beads_dir or cwd/.beads>/beads.db`.
+
+    The database is pinned with `--db` on every call: without it br walks up from `cwd` to the
+    first `.beads` it finds (a real `~/.beads`) when the scratch directory sits below one (R8 P3-5).
+    """
     env = {k: v for k, v in os.environ.items() if k not in ("BEADS_DIR", "BEADS_DB")}
-    if beads_dir:
-        env["BEADS_DIR"] = beads_dir
-    r = subprocess.run(["br", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+    db = os.path.join(beads_dir or os.path.join(os.path.realpath(cwd), ".beads"), "beads.db")
+    r = subprocess.run(["br", *args, f"--db={db}"], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
     return r
 
 
@@ -425,16 +428,15 @@ class TestWholeWorkspaceLock:
         assert out["granted"] == [] and "whole workspace" in json.dumps(out)
         assert res.get_active_reservations() == []
 
-    @pytest.mark.parametrize("p", ["src", "src/**", "**/*.py", "*", "docs/**/*.md", "a/b/c.py", ".github/**"])
+    @pytest.mark.parametrize("p", ["src", "src/**", "src/**/*.py", "*", "docs/**/*.md", "a/b/c.py", ".github/**"])
     def test_p31_real_work_is_still_lockable(self, ws, agent, p):
         assert reserve([p], ttl=60)["granted"] == [p]
 
 
     @pytest.mark.parametrize("p", ["**|", "[!x]**", "**/[!x]", "*/*/*/*"])
-    def test_p31_known_limit_syntactic_check_only(self, ws, agent, p):
-        """Documented limit (THREAT-MODEL): the refusal is syntactic. These stay granted; the
-        quota (100 per agent), the 1 h ttl and advisory locks bound them."""
-        assert reserve([p], ttl=60)["granted"] == [p]
+    def test_p31_the_round6_known_limit_is_closed_in_round_8(self, ws, agent, p):
+        """Round 6 left these granted (syntactic check). Round 8 refuses them: see test_sec_r8.py."""
+        assert reserve([p], ttl=60)["granted"] == []
 
 
 # ============================================================ P3-2: store disk cap

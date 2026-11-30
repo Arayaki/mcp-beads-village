@@ -18,7 +18,9 @@ here and not at each call site:
 * `--db` is always ours too: `<workspace>/.beads/beads.db` (or `$BEADS_DIR/beads.db`
   when the client set that variable). A repo cannot point br at another database
   with `.beads/redirect`, `config.yaml` `db:` or a symlinked `.beads`: the flag
-  beats the first two and `workspace_error` refuses the third (P2-1).
+  beats the first two and `workspace_error` refuses the third (P2-1). One redirect is
+  followed: to the `.beads` of another worktree of the SAME git repo (`_redirect`, P3-3);
+  the forced `--db` then names that target.
 * `BeadsBackend.run` is the one write sink. A command that changes an existing
   issue (`_OWNED`) first reads it fresh and refuses unless this agent owns it
   (`safety.assert_owner`), so no tool can skip the owner rule (C-02, P2-2). The read and the
@@ -33,6 +35,7 @@ import contextlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
@@ -45,6 +48,21 @@ INSTALL_HINT = (
     "cargo install --git https://github.com/Dicklesworthstone/beads_rust.git "
     "--rev ad4212f562ca59864946b8620c1361f0933ee4a8 --locked"
 )
+
+# What to tell a caller whose workspace was refused (UNSAFE_WORKSPACE). Not the br install line.
+UNSAFE_HINT = (
+    "Fix .beads: no symlinks, and a .beads/redirect may only point at the .beads of another worktree of this "
+    "git repo. Or set BEADS_DIR=<the .beads directory you trust> in the MCP client's environment."
+)
+_SET_BEADS_DIR = " (set BEADS_DIR to the .beads directory you trust)"
+
+
+def error_hint(result: Any, default: str) -> str:
+    """The hint for a failed br result: the real fix for a refused workspace, else `default`."""
+    if isinstance(result, dict) and result.get("code") == "UNSAFE_WORKSPACE":
+        return UNSAFE_HINT
+    return default
+
 
 # Commands that get --json appended for structured output.
 JSON_CMDS = {
@@ -94,7 +112,10 @@ _SNAPSHOT = {"--reservations": True, "--agents": True, "--owner-kind": True}
 # --json is accepted everywhere (see build_cmd); --actor is never accepted.
 _CMDS: Dict[Tuple[str, ...], _Cmd] = {
     ("init",): _Cmd(None, 0, 0, {}),
-    ("list",): _Cmd(None, 0, 0, {"--status": True, "--assignee": True, "--limit": True, "--offset": True, "--label": True}),
+    ("list",): _Cmd(None, 0, 0, {
+        "--status": True, "--assignee": True, "--limit": True, "--offset": True, "--label": True,
+        "--allow-stale": False,  # read the database although the JSONL is newer (the import guard needs it)
+    }),
     ("ready",): _Cmd(None, 0, 0, {"--unassigned": False}),
     ("scheduler",): _Cmd(None, 0, 0, {}),
     ("show",): _Cmd(_ID, 1, 50, {}),
@@ -121,7 +142,8 @@ _CMDS: Dict[Tuple[str, ...], _Cmd] = {
         **_SNAPSHOT, "--expected-assignee": True, "--if-unchanged": True,
     }),
     ("doctor",): _Cmd(None, 0, 0, {"--repair": False}),
-    ("sync",): _Cmd(None, 0, 0, {"--flush-only": False, "--import-only": False}),
+    # --reconcile is only ever sent with --dry-run (the import guard's plan); `_build` insists.
+    ("sync",): _Cmd(None, 0, 0, {"--flush-only": False, "--import-only": False, "--reconcile": False, "--dry-run": False}),
 }
 # Commands that change an existing issue: the positionals (by slice) that must be owned by the
 # caller. `dep add A B` changes A only. `coordination reclaim` is the sanctioned takeover and has
@@ -192,6 +214,75 @@ def _json_error_message(stdout: str) -> str:
     return f"{code}: {message}" if code else str(message)
 
 
+_MAX_REDIRECT_BYTES = 4096
+_MAX_GIT_FILE_BYTES = 4096
+
+
+def _read_small(path: str) -> Optional[str]:
+    """Text of a small regular file (not a symlink), or None."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_GIT_FILE_BYTES:
+            return None
+        with open(path, "rb") as f:
+            return f.read(_MAX_GIT_FILE_BYTES).decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _git_common_dir(root: str) -> Optional[str]:
+    """The git common dir of the checkout at `root`, or None when it cannot be proven (git is not run).
+
+    * `.git` is a directory: this is a main checkout, the common dir is that directory.
+    * `.git` is a file `gitdir: <D>`: a linked worktree. `<D>/commondir` names the common dir C, and
+      the claim must hold from both sides, or a hostile checkout could say it belongs to any repo:
+      `D` is `C/worktrees/<name>`, and `D/gitdir` points back at this very `.git` file.
+    Paths are compared by `realpath`."""
+    g = os.path.join(root, ".git")
+    try:
+        info = os.lstat(g)
+    except OSError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return os.path.realpath(g)
+    text = _read_small(g)
+    if text is None or not text.startswith("gitdir:"):
+        return None
+    d = os.path.realpath(os.path.join(root, text[len("gitdir:"):].strip().split("\n")[0]))
+    common_raw, back = _read_small(os.path.join(d, "commondir")), _read_small(os.path.join(d, "gitdir"))
+    if not common_raw or not back:
+        return None
+    common = os.path.realpath(os.path.join(d, common_raw))
+    if os.path.dirname(d) != os.path.join(common, "worktrees"):
+        return None
+    if os.path.realpath(os.path.join(d, back)) != os.path.realpath(g):
+        return None
+    return common
+
+
+_MAX_JSONL_BYTES = 64 * 1024 * 1024
+
+
+def _read_jsonl(path: str) -> Optional[List[dict]]:
+    """Rows (dicts with a string id) of a JSONL file, or None when it is not a plain file of a sane size."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_JSONL_BYTES:
+            return None
+        rows = []
+        with open(path, "rb") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and isinstance(row.get("id"), str):
+                    rows.append(row)
+        return rows
+    except OSError:
+        return None
+
+
 class BeadsBackend:
     """Runs br commands in one workspace."""
 
@@ -205,17 +296,65 @@ class BeadsBackend:
         # The server's own agent identity. Never taken from a tool argument.
         self.actor = actor
 
-    def beads_dir(self) -> str:
-        """The `.beads` directory br may use. `BEADS_DIR` is set by the client (the same
-        trust as `BEADS_AGENT`), so it is honoured as given. Otherwise it is the
-        workspace's own `.beads`: br's walk up to a parent directory is never used."""
+    def _own_beads_dir(self) -> str:
+        """`$BEADS_DIR` as the client set it (same trust as `BEADS_AGENT`), else the workspace's own
+        `.beads`. br's walk up to a parent directory is never used."""
         env = os.environ.get("BEADS_DIR")
         if env:
             return os.path.realpath(env)
         return os.path.join(os.path.realpath(self.working_dir or "."), ".beads")
 
+    def beads_dir(self) -> str:
+        """The `.beads` directory br is pointed at: the workspace's own, or the target of a redirect
+        that `_redirect` accepts (the `.beads` of a worktree of the same git repo)."""
+        own = self._own_beads_dir()
+        target, _ = self._redirect(own)
+        return target or own
+
     def db_path(self) -> str:
         return os.path.join(self.beads_dir(), "beads.db")
+
+    def _redirect(self, beads: str) -> Tuple[Optional[str], Optional[str]]:
+        """Judge `beads/redirect`. Returns (target, None) for a redirect to follow, (None, None)
+        when there is none (an empty file is none: br ignores it), (None, reason) when it is refused.
+
+        br follows a redirect to another `.beads`, and a repo can ship one, so a redirect is only
+        followed when it leads to the `.beads` of a worktree of the SAME git repository (git's own
+        common dir, proven from both sides: see `_git_common_dir`), by a path without symlinks, in
+        one hop. Anything else is refused: the caller sets BEADS_DIR instead (P3-3)."""
+        path = os.path.join(beads, "redirect")
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None, None
+        except OSError:
+            return None, "unsafe .beads/redirect: not readable"
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_REDIRECT_BYTES:
+            return None, "unsafe .beads/redirect: not a small regular file"
+        try:
+            with open(path, "rb") as f:
+                text = f.read(_MAX_REDIRECT_BYTES + 1).decode("utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None, "unsafe .beads/redirect: not readable text"
+        if not text:
+            return None, None
+        if "\x00" in text or "\n" in text or "\r" in text:
+            return None, "unsafe .beads/redirect: not a single path"
+        # br resolves a relative target against the .beads directory itself.
+        target = os.path.normpath(text if os.path.isabs(text) else os.path.join(beads, text))
+        if target == os.path.normpath(beads):
+            return None, None
+        refuse = "unsafe .beads/redirect: br would use another database"
+        if os.path.realpath(target) != target:  # a symlink (or `..` through one) somewhere on the path
+            return None, refuse + ": the target path has a symlink"
+        if os.path.basename(target) != ".beads" or not os.path.isdir(target):
+            return None, refuse + ": the target is not a .beads directory"
+        if os.path.lexists(os.path.join(target, "redirect")):
+            return None, refuse + ": the target redirects again"
+        mine, theirs = _git_common_dir(os.path.dirname(beads)), _git_common_dir(os.path.dirname(target))
+        if mine is None or mine != theirs:
+            return None, refuse + ": the target is not a worktree of this git repository"
+        return target, None
 
     def workspace_error(self) -> Optional[str]:
         """Why br must not run here, or None.
@@ -227,18 +366,27 @@ class BeadsBackend:
 
         * `.beads` is a symlink (when it is not named by `BEADS_DIR`), or
           `beads.db` is a symlink;
-        * `.beads/redirect` exists (any content, a dangling link too);
+        * `.beads/redirect` exists and is not a redirect to a worktree of this repo (`_redirect`);
         * `.beads/metadata.json` points `database` or `jsonl_export` outside `.beads`.
+
+        The checks on `beads.db` and `metadata.json` apply to the directory br will really use,
+        which is the redirect target when there is one. Every message ends with what to do.
         """
-        beads = self.beads_dir()
+        err = self._unsafe()
+        return err + _SET_BEADS_DIR if err else None
+
+    def _unsafe(self) -> Optional[str]:
+        beads = self._own_beads_dir()
         if not os.environ.get("BEADS_DIR") and os.path.islink(beads):
             return "unsafe .beads: it is a symlink"
         if not os.path.lexists(beads):
             return None  # not initialised yet: init creates it here, never in a parent
+        target, why = self._redirect(beads)
+        if why:
+            return why
+        beads = target or beads
         if os.path.islink(os.path.join(beads, "beads.db")):
             return "unsafe .beads: beads.db is a symlink"
-        if os.path.lexists(os.path.join(beads, "redirect")):
-            return "unsafe .beads/redirect: br would use another database"
         meta = safety.load_json_dict(os.path.join(beads, "metadata.json"))
         root = os.path.realpath(beads)
         for key in ("database", "jsonl_export"):
@@ -260,7 +408,7 @@ class BeadsBackend:
         return self.build_cmd("doctor", *(("--repair",) if repair else ()))
 
     def do_sync(self) -> Dict[str, Any]:
-        """Run flush + import. Never raises."""
+        """Run flush + import. Never raises. The import is refused when it would change a claim."""
         results = []
         bad = self.workspace_error()
         for cmd in self.sync_cmds():
@@ -268,13 +416,14 @@ class BeadsBackend:
                 results.append({"cmd": cmd, "ok": False})
                 continue
             try:
-                r = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=self.timeout,
-                    cwd=self.working_dir,
-                    env=trusted_env(),
-                )
+                if "--import-only" in cmd:
+                    with self.import_guard() as refused:
+                        if refused:
+                            results.append({"cmd": cmd, "ok": False, "err": refused["error"], "ids": refused.get("ids", [])})
+                            continue
+                        r = subprocess.run(cmd, capture_output=True, timeout=self.timeout, cwd=self.working_dir, env=trusted_env())
+                else:
+                    r = subprocess.run(cmd, capture_output=True, timeout=self.timeout, cwd=self.working_dir, env=trusted_env())
                 results.append({"cmd": cmd, "ok": r.returncode == 0})
             except Exception:
                 results.append({"cmd": cmd, "ok": False})
@@ -340,6 +489,8 @@ class BeadsBackend:
                 i += 1
             flags.append(f"{name}={val}")
 
+        if key == ("sync",) and "--reconcile" in flags and "--dry-run" not in flags:
+            raise ArgError("unsupported br argument")  # a reconcile that writes is not ours to send
         if want_json:
             flags.append("--json")
         flags.append("--db=" + self.db_path())  # ours, always; no grammar entry lets a caller set one
@@ -374,7 +525,7 @@ class BeadsBackend:
             key, cmd, pos = self._build(*args)
             bad = self.workspace_error()
             if bad:
-                return {"error": bad, "code": "UNSAFE_WORKSPACE"}
+                return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}
             guarded = _OWNED.get(key)
             if guarded is not None:
                 # Read, check and write as one step among village agents: br has no
@@ -401,15 +552,84 @@ class BeadsBackend:
         except Exception as e:
             return {"error": str(e)[:100]}
 
+    def _owner_lock_path(self) -> str:
+        """One lock per DATABASE: the directory above the `.beads` br uses. Worktrees that share a
+        database through a redirect therefore share the lock."""
+        from . import state
+
+        return os.path.join(state.ws_data_dir(os.path.dirname(self.beads_dir())), "owner.lock")
+
     @contextlib.contextmanager
     def _owner_lock(self, timeout: float = 30.0):
         """One cross-process lock per workspace database, outside the repo (`ws_data_dir`),
         held across an owner read and its write. Same-user `br` run by hand ignores it."""
-        from . import state
-
-        path = os.path.join(state.ws_data_dir(self.working_dir), "owner.lock")
-        with safety.file_lock(path, timeout):
+        with safety.file_lock(self._owner_lock_path(), timeout):
             yield
+
+    @contextlib.contextmanager
+    def import_guard(self, t: Optional[float] = None):
+        """Wrap `br sync --import-only`. Yields None when the import may run, else the refusal
+        (`{"error", "code": "NOT_OWNER", "ids"}`). The owner lock is held for the whole body, so
+        the check and the import are one step among village agents (P3-2)."""
+        t = t if t is not None else self.timeout
+        with self._owner_lock(t):
+            yield self._import_refusal(t)
+
+    def _import_refusal(self, t: float) -> Optional[dict]:
+        """`br sync --import-only` writes issues into the database without passing `run`, so the
+        owner rule has to be applied to what it would write: a JSONL row newer than the database
+        row (br's rule) that changes the assignee or status of an issue somebody holds. Fails
+        closed: a plan that cannot be read refuses the import. br's own `--reconcile --dry-run`
+        names the file and the rows it would update; the file is then read here."""
+        bad = self.workspace_error()
+        if bad:
+            return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}
+        plan = self.run("sync", "--reconcile", "--dry-run", timeout=t, unwrap=False)
+        if isinstance(plan, dict) and "error" in plan:
+            if "JSONL file not found" in str(plan["error"]):
+                return None  # nothing to import
+            return {"error": f"cannot check the import: {plan['error']}", "code": "SYNC_CHECK_FAILED"}
+        try:
+            updated = int(plan["plan"]["updated"])
+            ids = plan["previews"]["updated_ids"]
+            path = os.path.realpath(plan["jsonl_path"])
+        except (KeyError, TypeError, ValueError):
+            return {"error": "cannot check the import: unexpected br plan", "code": "SYNC_CHECK_FAILED"}
+        if updated == 0:
+            return None
+        root = os.path.realpath(self.beads_dir())
+        if not path.startswith(root + os.sep):
+            return {"error": "cannot check the import: the JSONL is outside .beads", "code": "SYNC_CHECK_FAILED"}
+        rows = _read_jsonl(path)
+        db = self.run("list", "--status", "all", "--limit", "0", "--allow-stale", timeout=t)
+        if rows is None or not isinstance(db, list):
+            return {"error": "cannot check the import: JSONL or database unreadable", "code": "SYNC_CHECK_FAILED"}
+        wanted = set(ids) if isinstance(ids, list) and len(ids) >= updated else None  # None: preview was cut
+        have = {r.get("id"): r for r in db if isinstance(r, dict)}
+        changed = []
+        for row in rows:
+            cur = have.get(row.get("id"))
+            if cur is None or (wanted is not None and row["id"] not in wanted):
+                continue
+            if not cur.get("assignee") or cur.get("status") in ("closed", "tombstone"):
+                continue  # nobody holds it
+            newer = safety.parse_ts(row.get("updated_at"))
+            old = safety.parse_ts(cur.get("updated_at"))
+            if newer is None or (old is not None and newer <= old):
+                continue  # br keeps the database row
+            if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status"):
+                if row["id"] not in changed:
+                    changed.append(row["id"])
+        if not changed:
+            return None
+        shown = ", ".join(changed[:20]) + (f" and {len(changed) - 20} more" if len(changed) > 20 else "")
+        return {
+            "error": f"the import would change the owner or status of claimed issues: {shown}. Nothing was imported. "
+            "Review the JSONL (git diff); if it is right run `br sync --import-only` yourself. Until the JSONL is "
+            "imported or reverted, br answers SYNC_CONFLICT.",
+            "code": "NOT_OWNER",
+            "ids": changed[:100],
+        }
 
     def _check_owner(self, key: Tuple[str, ...], ids: List[str], t: float) -> Tuple[Optional[str], Optional[dict]]:
         """Read `ids` fresh and apply the owner rule. Returns (token, None) when the

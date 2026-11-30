@@ -590,7 +590,8 @@ class TestReserveCaps:
         """P3-1 (round 6): `.` and `**` lock the whole workspace and are refused (test_sec_r6.py).
         No leader gate; a wide-but-not-total lock is still bounded by the cap and the ttl."""
         assert reserve(["**"], ttl=60)["granted"] == []
-        assert reserve(["**/*.py"], ttl=60)["granted"] == ["**/*.py"]
+        assert reserve(["**/*.py"], ttl=60)["granted"] == []  # round 8: must start at a directory
+        assert reserve(["src/**/*.py"], ttl=60)["granted"] == ["src/**/*.py"]
 
     def test_a5_schema_bounds_hold_on_the_public_path(self, ws, agent):
         out = run(dispatch.call_tool("reserve", {"paths": ["."], "ttl": 10**9}))
@@ -1305,8 +1306,8 @@ class TestAgentIdFromTheEnvironment:
 
 class TestReviewFindings:
     def test_dir_lock_conflicts_with_a_glob_that_can_match_inside_it(self, ws, agent, monkeypatch):
-        for held, want in [("src", "src/x*/z"), ("src/xy", "src/x*/z"), ("src", "s?c/*.py"),
-                           ("src", "**/x.py"), ("src", "*/x.py"), ("src", "[s]rc/q.py")]:
+        for held, want in [("src", "src/x*/z"), ("src/xy", "src/x*/z"), ("src", "src/?c/*.py"),
+                           ("src", "src/**/x.py"), ("src", "src/*/x.py"), ("src", "src/[a]b/q.py")]:
             for f in (ws / ".reservations").glob("*.json") if (ws / ".reservations").exists() else []:
                 f.unlink()
             as_agent(monkeypatch, "agent-A")
@@ -1314,6 +1315,11 @@ class TestReviewFindings:
             as_agent(monkeypatch, "agent-B")
             out = reserve([want])
             assert out["granted"] == [] and out["conflicts"], (held, want)
+
+    def test_dir_lock_overlaps_a_stored_wildcard_first_pattern(self):
+        """`**/x.py` and `*/x.py` can no longer be reserved (round 8), but a lock file a repo ships
+        may hold them: the overlap test still sees them."""
+        assert all(res.paths_overlap("src", w) for w in ("**/x.py", "*/x.py", "s?c/*.py", "[s]rc/q.py"))
 
     def test_dir_lock_does_not_conflict_with_an_unrelated_glob(self, ws, agent, monkeypatch):
         as_agent(monkeypatch, "agent-A")

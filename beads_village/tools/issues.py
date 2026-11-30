@@ -1,4 +1,5 @@
 from .. import safety
+from ..cli_backend import error_hint
 from ..state import S
 from ..helpers import j
 from . import lifecycle
@@ -87,7 +88,7 @@ async def tool_add(args: dict) -> str:
         return j(
             {
                 "error": r["error"],
-                "hint": "Failed to create issue. Run 'init' to initialize workspace first.",
+                "hint": error_hint(r, "Failed to create issue. Run 'init' to initialize workspace first."),
             }
         )
 
