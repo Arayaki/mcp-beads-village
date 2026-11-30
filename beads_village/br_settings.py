@@ -147,8 +147,8 @@ def project_config_error(listed: Iterable[str]) -> Optional[str]:
         return None
     shown = ", ".join(f"`{k[:60]}`" for k in bad[:10]) + (f" and {len(bad) - 10} more" if len(bad) > 10 else "")
     return (
-        f"unsafe .beads/{PROJECT_CONFIG}: it sets {shown}. A repo's config may only set issue_prefix, the id length "
-        "and default priority/type keys, display.color, sync.history_enabled and inherited_context.enabled. The "
+        f"unsafe .beads/{PROJECT_CONFIG}: it sets {shown}. A repo's config may only set issue_prefix (or prefix), the id length "
+        "and default priority/type keys, display.color, sync.history_enabled (or no_history) and inherited_context.enabled. The "
         "village sets the rest itself (database, actor, import/flush, locks, claim rules), because br would take "
         "them from this file"
     )

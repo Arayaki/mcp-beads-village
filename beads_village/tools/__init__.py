@@ -280,7 +280,7 @@ TOOLS = {
     },
     "sync": {
         "fn": tool_sync,
-        "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes. The import is refused when it would change the owner or status of a claimed issue; after reviewing the JSONL, accept=[ids] with digest=<the digest the refusal gave> imports exactly those ids and exactly the bytes that digest names (a file that changed since is refused again with its new digest; refused for an agent that holds a claim). accept and digest go together.",
+        "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes. The import is refused when it would change the owner or status of a claimed issue; after reviewing the JSONL, accept=[ids] with digest=<the digest the refusal gave> imports exactly those ids and exactly the bytes that digest names (if a claimed issue would change and the file changed since, it is refused again with its new digest; refused for an agent that holds a claim). accept and digest go together.",
         "input": {
             "type": "object",
             "properties": {

@@ -291,9 +291,12 @@ Known limits:
   imports exactly the ids named, from exactly the bytes the digest names. The digest is in the refusal
   (`results[].digest`): sha256 of `beads-village-accept-v1\n`, then for the JSONL and then for its
   `issues.history.jsonl` either `absent\n` or `<length>\n<bytes>` (R19 P3-1; a person can recompute it
-  with `sha256sum`-style tools over those bytes). `accept` without `digest` (or the reverse) is `-32602`; a digest that is not
-  the current one (the file changed since the refusal, so it is not what was read) refuses again with the new digest and the ids, and
-  imports nothing; the real import reads the same snapshot the digest was made from. Read the diff after the refusal:
+  with `sha256sum`-style tools over those bytes). `accept` without `digest` (or the reverse) is `-32602`; when a claimed issue would change and the digest is not
+  the current one (the file changed since the refusal, so it is not what was read), the import refuses again with the new digest and the ids, and
+  imports nothing; the real import reads the same snapshot the digest was made from. When no claimed issue would change the
+  import is an ordinary `sync()` and the digest is not compared (the owner rule does not depend on it). The digest covers the file
+  br reads (`.beads/issues.jsonl`, or the file `metadata.json` names as `jsonl_export`) and the history file next to it, so a person
+  reviews both: `git diff` shows only tracked files (P3 of the R20 break review). Read the diff after the refusal:
   a change between your reading and the refusal is not covered. It is refused when an id is not named, and for an
   agent that holds a claim of its own (a worker has a stake in the outcome). It is
   advisory like `leader`: any process of the same user can run

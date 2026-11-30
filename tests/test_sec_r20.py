@@ -375,3 +375,45 @@ class TestPinnedGuards:
         assert "timed out" in step["err"] and "Nothing was imported" in step["err"], step
         monkeypatch.undo()
         still_held(br_ws, h)
+
+
+# ============================================================ R20 break review (R20-break.md): P3-1..P3-7
+
+
+def flat(*p):
+    return " ".join(doc(*p).split())
+
+
+class TestBreakReviewDocsAndHints:
+    def test_b1_the_sync_conflict_hint_names_the_digest(self):
+        assert "digest" in cb.SYNC_HINT and "accept=[ids]" in cb.SYNC_HINT
+
+    def test_b2_the_docs_say_the_digest_is_compared_when_a_claimed_issue_would_change(self):
+        for f in (("AGENTS.md",), ("docs", "THREAT-MODEL.md")):
+            assert "digest is not compared" in flat(*f), f
+        for text in (flat("AGENTS-LITE.md"), flat("README.md"), TOOLS["sync"]["desc"]):
+            assert "if a claimed issue would change" in text
+        assert "a file that changed since is refused" not in flat("AGENTS-LITE.md") + flat("README.md")
+        assert '"digest":"<64 hex>"' in doc("AGENTS.md")  # the refusal shape
+
+    def test_b3_the_docs_say_which_files_the_digest_covers(self):
+        for f in (("AGENTS.md",), ("docs", "THREAT-MODEL.md")):
+            assert "jsonl_export" in flat(*f) and "history" in flat(*f), f
+
+    def test_b4_a_redirected_worktree_without_a_database_is_told_to_init_in_the_main_checkout(self, ws, agent, monkeypatch):
+        b = backend(ws, "agent-reviewer")
+        monkeypatch.setattr(BeadsBackend, "redirected", lambda self: True)
+        monkeypatch.setattr(BeadsBackend, "has_db", lambda self: False)
+        monkeypatch.setattr(BeadsBackend, "workspace_error", lambda self: None)
+        refusal, proc = b.run_import()
+        assert proc is None and "main checkout" in refusal["error"], refusal
+
+    def test_b5_b6_b7_the_changelog_facts(self):
+        log = flat("CHANGELOG.md")
+        assert "at most 50 rows per call" in log  # ls caps what it returns
+        assert "25-30k" not in log
+        assert "`issue_prefix` or `prefix`" in log and "`sync.history_enabled` or `no_history`" in log
+        from beads_village import br_settings
+
+        msg = br_settings.project_config_error(["lock_timeout"])
+        assert "(or prefix)" in msg and "(or no_history)" in msg

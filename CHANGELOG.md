@@ -16,7 +16,7 @@ its files, its environment and other agents as untrusted input. Read **Breaking 
 - **Python 3.10+** (was 3.8+). `textual` is bounded to `>=0.40.0,<9`.
 - **Strict arguments.** Every tool rejects an unknown argument, a wrong type, a bad id/team/agent/role name or an
   out-of-range value with `-32602` and runs nothing. Nothing is clamped (`ttl` 1-3600, `pri` 0-4, `ls.limit` 1-1000,
-  `days` 0-3650). An unknown tool is `-32602` too. See "Argument rules" in `AGENTS.md`.
+  `days` 0-3650; `ls` then returns at most 50 rows per call). An unknown tool is `-32602` too. See "Argument rules" in `AGENTS.md`.
 - **Lock patterns.** A `reserve` pattern must start at a literal directory (`src/**`, `src/**/*.py`) or be one
   top-level name or glob (`README.md`, `*.md`). `.`, `**`, `**/*.py`, `**/x.py`, `*/x` and every other pattern that can
   match in any top-level directory are refused ("whole workspace"). Limits: 50 paths per call, 100 active locks per
@@ -38,7 +38,8 @@ its files, its environment and other agents as untrusted input. Read **Breaking 
   assignee, status or template flag of a claimed issue (`NOT_OWNER`, with the `ids`). After a person has read
   `git diff .beads/issues.jsonl`, `sync(accept=[ids], digest=<digest>)` imports exactly those ids from exactly the bytes
   the digest names: the refusal carries the digest (sha256 of the JSONL and history bytes it judged), `accept` and
-  `digest` go together (`-32602` if one is missing), and a file that changed since is refused again with its new digest.
+  `digest` go together (`-32602` if one is missing). When a claimed issue would change and the file differs from the
+  one the digest names, the import is refused again with the new digest.
   An agent that holds a claim cannot accept. This is advisory, like `leader`: a process of the same user can run
   `br sync --import-only`.
 - **`init(ws=)`** must be a directory inside the workspace the server started in or a root in `BEADS_ALLOWED_WS`
@@ -46,8 +47,8 @@ its files, its environment and other agents as untrusted input. Read **Breaking 
   server at start. Team names, role names and agent ids are pattern-checked; `all` is not an agent id.
 - **Workspaces `br` could be redirected from are refused (`UNSAFE_WORKSPACE`).** Every `br` call is pinned with
   `--db=<workspace or BEADS_DIR>/.beads/beads.db`. A symlinked `.beads` or `beads.db`, `routes.jsonl`, a `.beads/config.yaml`
-  key other than the few harmless ones (`issue_prefix`, the id-length keys, `default_priority`, `default_type`,
-  `display.color`, `sync.history_enabled`, `inherited_context.enabled`), a `metadata.json` that points outside `.beads`,
+  key other than the few harmless ones (`issue_prefix` or `prefix`, the id-length keys, `default_priority`,
+  `default_type`, `display.color`, `sync.history_enabled` or `no_history`, `inherited_context.enabled`), a `metadata.json` that points outside `.beads`,
   and a `.beads/redirect` to anything but the `.beads` of another worktree of the same git repo make the workspace
   unsafe. Set `BEADS_DIR` to the `.beads` you trust. `br` never sees an inherited `BD_*`, `BR_*`, `BEADS_*` (except
   `BEADS_DIR`) or `FSQLITE_*` setting.
@@ -126,4 +127,4 @@ access controls, and the server does not defend against another process of the s
 
 - `claim()` makes 2 `br` calls instead of 4 and `done()` 2 instead of 3; `doctor()` output went from about 20 KB to 0.3 KB.
   The import check costs a copy of the database and a second import per `sync()` (about twice the time; a database of
-  25-30k issues can pass the 30 s limit, and `sync()` then refuses).
+  tens of thousands of issues can pass the 30 s limit, and `sync()` then refuses).

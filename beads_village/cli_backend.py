@@ -69,7 +69,7 @@ _SET_BEADS_DIR = " (set BEADS_DIR to the .beads directory you trust)"
 # What to tell a caller whose read or write was stopped because the JSONL has changes nobody imported.
 SYNC_HINT = (
     "A JSONL change is waiting. Review `git diff .beads/issues.jsonl`, then call sync(). If sync() refuses "
-    "because claimed issues would change, a person reviews those ids first (sync(accept=[ids])). If sync() cannot "
+    "because claimed issues would change, a person reviews those ids first (sync(accept=[ids], digest=<the digest sync() gave>)). If sync() cannot "
     "clear it either (a pull landed during a write), a person runs `br sync --merge` after reviewing the diff."
 )
 
@@ -1068,7 +1068,8 @@ class BeadsBackend:
         if bad:
             return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}, _NO_REVIEW
         if not self.has_db():  # br would answer with a storage error that says nothing about what to do (R19 P3-2)
-            return {"error": "cannot check the import: there is no database in this workspace yet. Call init() first. Nothing was imported.",
+            first = "Run init() once in the main checkout first" if self.redirected() else "Call init() first"  # a redirected worktree never creates a database
+            return {"error": f"cannot check the import: there is no database in this workspace yet. {first}. Nothing was imported.",
                     "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         # br's own dry-run plan is used for one thing only: which file it will read.
         plan = self.run("sync", "--reconcile", "--dry-run", timeout=t, unwrap=False)
