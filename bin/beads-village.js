@@ -1,77 +1,68 @@
 #!/usr/bin/env node
 /**
  * Beads Village MCP Server - Cross-platform launcher
- * 
+ *
  * Spawns the Python MCP server and forwards stdio.
  * Works on Windows, macOS, and Linux.
+ *
+ * Safety (audit D-02, D-07): the MCP client starts us with the project folder
+ * as CWD, and that folder may be a hostile clone. So Python must never put
+ * the CWD on sys.path (`-m` and `-c` both do), python is resolved to an
+ * absolute path outside the CWD, and PYTHONPATH loses its relative entries.
+ * The CWD is still the default workspace, passed explicitly as BEADS_WS.
  */
 
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const { findPython, safePythonPath } = require('./lib/exec.js');
 
 // Handle --setup flag: run interactive setup wizard instead of MCP server
 if (process.argv.includes('--setup')) {
-    require('./setup.js');
-    process.exitCode = 0;
+    require('./setup.js').main();
     return;
 }
 
-const serverPath = path.join(__dirname, '..', 'beads_village', 'server.py');
+const packageRoot = path.resolve(__dirname, '..');
+const serverPath = path.join(packageRoot, 'beads_village', 'server.py');
 
 if (!fs.existsSync(serverPath)) {
     console.error('Error: server.py not found at', serverPath);
     process.exit(1);
 }
 
-function findPython() {
-    const isWindows = process.platform === 'win32';
-    const pythonCommands = isWindows 
-        ? ['python', 'python3', 'py']
-        : ['python3', 'python'];
-    
-    for (const cmd of pythonCommands) {
-        try {
-            const result = spawnSync(cmd, ['--version'], {
-                stdio: 'pipe',
-                windowsHide: true
-            });
-            if (result.status === 0) {
-                return cmd;
-            }
-        } catch (e) {
-            continue;
-        }
-    }
-    return null;
-}
+const python = findPython({ cwd: packageRoot });
 
-const pythonCmd = findPython();
-
-if (!pythonCmd) {
-    console.error('Error: Python not found. Please install Python 3.10+');
+if (!python) {
+    console.error('Error: Python 3.10+ not found on PATH. Please install it');
     console.error('  Windows: https://www.python.org/downloads/');
     console.error('  macOS:   brew install python3');
     console.error('  Linux:   apt install python3 / yum install python3');
     process.exit(1);
 }
 
-// Add package root to PYTHONPATH so Python can find beads_village module
-const packageRoot = path.join(__dirname, '..');
-const existingPythonPath = process.env.PYTHONPATH || '';
-const pathSeparator = process.platform === 'win32' ? ';' : ':';
-const newPythonPath = existingPythonPath 
-    ? `${packageRoot}${pathSeparator}${existingPythonPath}`
-    : packageRoot;
+// Works on 3.10+ (`-P` needs 3.11). Drops the CWD entry, then puts the package first.
+const BOOTSTRAP = [
+    'import os, sys, runpy',
+    'root = sys.argv[1]',
+    'sys.path[:] = [p for p in sys.path if p not in ("", ".")]',
+    'sys.path.insert(0, root)',
+    'sys.argv = [os.path.join(root, "beads_village", "server.py")]',
+    'runpy.run_module("beads_village.server", run_name="__main__", alter_sys=True)',
+].join('\n');
 
-const server = spawn(pythonCmd, ['-m', 'beads_village.server'], {
+const env = {
+    ...process.env,
+    PYTHONUNBUFFERED: '1',
+    PYTHONIOENCODING: 'utf-8'
+};
+const pythonPath = safePythonPath(process.env.PYTHONPATH);
+if (pythonPath) env.PYTHONPATH = pythonPath; else delete env.PYTHONPATH;
+if (!env.BEADS_WS) env.BEADS_WS = process.cwd();
+
+const server = spawn(python.exe, ['-c', BOOTSTRAP, packageRoot], {
     stdio: ['pipe', 'pipe', 'inherit'],
-    env: {
-        ...process.env,
-        PYTHONPATH: newPythonPath,
-        PYTHONUNBUFFERED: '1',
-        PYTHONIOENCODING: 'utf-8'
-    },
+    env,
     windowsHide: true
 });
 
