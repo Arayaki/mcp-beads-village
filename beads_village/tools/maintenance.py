@@ -213,6 +213,8 @@ async def tool_sync(args: dict) -> str:
     if bad:
         return j({"ok": 0, "results": [{"ok": False, "cmd": "sync", "err": bad}], "hint": UNSAFE_HINT})
     for cmd in backend.sync_cmds():
+        if results and not results[-1]["ok"]:
+            break  # the flush is meaningless (br refuses it) while the import is refused or failed
         try:
             if "--import-only" in cmd:
                 # The import writes issues without passing the br sink, so the owner rule is applied
@@ -257,7 +259,7 @@ async def tool_status(args: dict) -> str:
         open_count = lst["total"]
     else:
         open_count = len(lst) if isinstance(lst, list) else 0
-    unsafe = error_hint(lst, "") and lst  # a refused workspace must not look like an empty one
+    unsafe = isinstance(lst, dict) and lst.get("error") and lst  # a failed read must not look like an empty workspace
 
     reservations = get_active_reservations()
 
@@ -276,7 +278,7 @@ async def tool_status(args: dict) -> str:
         "done": S.done,
     }
     if unsafe:
-        result["error"], result["hint"] = unsafe["error"], UNSAFE_HINT
+        result["error"], result["hint"] = unsafe["error"], error_hint(unsafe, "Run 'doctor' to check the workspace.")
 
     if include_agents:
         all_agents = get_active_agents()

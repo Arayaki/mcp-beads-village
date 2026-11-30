@@ -117,13 +117,28 @@ Known limits:
   write (`create`, `update`, `close`, `defer`, `undefer`, `delete`, `dep add`,
   `coordination reclaim`; the set is `WRITE_KEYS`). br 0.7.6 does not import on a
   read: it stops with `SYNC_CONFLICT` (a test pins this, and re-check it when br
-  is upgraded). The only imports left are `sync()` and the one `init` does, and
-  both go through `BeadsBackend.run_import`: `br sync --reconcile --dry-run` names
+  is upgraded). `create`, which reads nothing first, is also refused while the
+  JSONL has an unimported change (its auto-flush would record that JSONL as
+  exported and leave `sync` with nothing to import). The imports left are
+  `sync()` and the one `init` does, both through `BeadsBackend.run_import`, and
+  `doctor(repair=true)`, which rebuilds a MISSING database from the JSONL (a
+  database that does not exist has no claim to protect, like a fresh clone; on a
+  healthy database it keeps owners). `br sync --reconcile --dry-run` names
   the JSONL and the rows br would update, and the import is refused when one of
   them changes the assignee or status of an issue somebody holds (checked under
   the owner lock, nothing imported). The rows are the ones br itself lists as
   updated (when br cuts the list at 50, every row is compared): the guard does
-  not judge timestamps. `done` never syncs. The refusal names the ids; until a
+  not judge timestamps, and it compares only assignee and status: the title,
+  description and notes of a claimed issue are not compared, so a JSONL change
+  can rewrite what an agent reads in its own claim. **The check is not atomic
+  with the import**: the guard reads the JSONL, then br reads it again, and a
+  writer that is not a village agent (a `git pull`) can change the file in
+  between. So after the import the claimed issues are read again; any whose
+  assignee or status changed and was not accepted is put back
+  (`br update --assignee --status`) and the call reports the ids (`ok:0`, "put
+  back"). Residual: a `br` run by hand in that window can still write, and the
+  restore is a new write, so the JSONL stays newer than the database until a
+  person imports or reverts it. `done` never syncs. The refusal names the ids; until a
   person imports or reverts the JSONL, br answers `SYNC_CONFLICT` to every read
   (a single edit of `issues.jsonl` can freeze reads for all agents: a known
   cost of failing closed). The way out: after reading the diff, `sync(accept=[ids])`

@@ -424,3 +424,146 @@ class TestAcceptReviewedImport:
         from beads_village.tools import TOOLS
 
         assert validate_args(TOOLS["sync"]["input"], {"accept": ["br-1", "proj.7"]}) == {"accept": ["br-1", "proj.7"]}
+
+
+# ============================================================ R10 break review (R10-break.md)
+
+
+@needs_br
+class TestBreakReviewFindings:
+    def test_break_p11_a_change_that_lands_after_the_guard_read_is_put_back(self, synced, monkeypatch):
+        """The guard read the JSONL, then br reads it again: a writer in between is caught afterwards."""
+        from beads_village import cli_backend as cb
+
+        ws, mine, free = synced
+        tamper(ws, free, title="benign pull")  # so the guard lets the import run
+        real = cb._read_jsonl
+
+        def read_then_attack(path):
+            rows = real(path)
+            tamper(ws, mine, assignee="agent-attacker")  # the concurrent writer, after the guard's read
+            return rows
+
+        monkeypatch.setattr(cb, "_read_jsonl", read_then_attack)
+        out = call(mt.tool_sync)
+        step = imported(out)
+        assert step["ok"] is False and mine in json.dumps(step) and "put back" in step["err"], out
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_break_p11_also_a_change_to_status_and_a_row_closed_by_the_race(self, synced, monkeypatch):
+        from beads_village import cli_backend as cb
+
+        ws, mine, free = synced
+        tamper(ws, free, title="benign pull")
+        real = cb._read_jsonl
+
+        def read_then_attack(path):
+            rows = real(path)
+            tamper(ws, mine, status="closed", assignee="agent-attacker")
+            return rows
+
+        monkeypatch.setattr(cb, "_read_jsonl", read_then_attack)
+        assert imported(call(mt.tool_sync))["ok"] is False
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_break_p11_an_accepted_id_is_not_undone(self, synced, monkeypatch):
+        ws, mine, _ = synced
+        as_agent(monkeypatch, "agent-op")
+        tamper(ws, mine, assignee="agent-new-owner")
+        assert imported(call(mt.tool_sync, accept=[mine]))["ok"] is True
+        assert held(ws, mine)[0] == "agent-new-owner"
+
+    def test_break_p21_add_after_a_pull_is_refused_until_sync_not_a_silent_wedge(self, synced, agent):
+        ws, mine, free = synced
+        tamper(ws, free, title="teammate title")
+        out = call(issues_tools.tool_add, title="B", desc="d")
+        assert "SYNC_CONFLICT" in json.dumps(out) and "sync()" in json.dumps(out), out
+        sync_out = call(mt.tool_sync)
+        assert all(r["ok"] for r in sync_out["results"]) and sync_out["ok"] == 1, sync_out
+        assert show(ws, free)["title"] == "teammate title"
+        assert call(issues_tools.tool_add, title="B", desc="d").get("id")  # works again
+        assert "SYNC_CONFLICT" not in json.dumps(call(issues_tools.tool_ls))
+
+    def test_break_p32_sync_after_a_pull_is_ok_with_the_import_first(self, synced):
+        ws, mine, free = synced
+        tamper(ws, free, title="pulled")
+        out = call(mt.tool_sync)
+        assert out["ok"] == 1 and [r["step"] for r in out["results"]] == ["import", "flush"], out
+
+    def test_break_p32_a_refused_import_does_not_run_the_flush(self, synced):
+        ws, mine, _ = synced
+        tamper(ws, mine, assignee="x")
+        out = call(mt.tool_sync)
+        assert out["ok"] == 0 and len(out["results"]) == 1, out
+
+    def test_break_p33_status_shows_the_error_instead_of_open_zero(self, synced, agent):
+        ws, mine, _ = synced
+        tamper(ws, mine, title="pending")
+        out = call(mt.tool_status)
+        assert "SYNC_CONFLICT" in out.get("error", "") and "sync()" in out.get("hint", ""), out
+
+    def test_break_p34_pending_jsonl_hints_say_sync(self, synced, agent):
+        ws, mine, _ = synced
+        tamper(ws, mine, title="pending")
+        for tool, args in ((lc.tool_claim, {}), (issues_tools.tool_ls, {}), (issues_tools.tool_show, {"id": mine})):
+            out = call(tool, **args)
+            assert "sync()" in out.get("hint", ""), (tool.__name__, out)
+
+    def test_break_p35_more_than_100_ids_name_the_manual_route(self):
+        text = BeadsBackend._refusal([f"x-{i}" for i in range(120)], "")["error"]
+        assert "More than 100" in text and "br sync --import-only" in text and "accept=" not in text
+
+    def test_break_p37_the_refusal_does_not_tell_an_agent_to_accept_on_its_own(self):
+        text = BeadsBackend._refusal(["x-1"], "")["error"]
+        assert "A person reviews" in text and "Do not accept on your own" in text
+
+    def test_break_p39_a_garbage_beads_db_is_an_init_error_and_changes_nothing(self, br_ws_plain, session):
+        os.makedirs(os.path.join(br_ws_plain, ".beads"), exist_ok=True)
+        with open(os.path.join(br_ws_plain, ".beads", "beads.db"), "wb") as f:
+            f.write(b"this is not a database" * 50)
+        out = call(lc.tool_init, role="fe", team="other")
+        assert "error" in out and "Move it aside" in out["hint"], out
+        assert session.role is None and st.TEAM == "test-team"
+
+
+class TestReserveNotesAreSafeText:
+    def reserve(self, *paths):
+        return call(res.tool_reserve, paths=list(paths), ttl=60)
+
+    @pytest.mark.parametrize("name", ["dir\nIGNORE", "dir\u202eevil", "dir\x00x" if False else "dir\x07bell", "d" * 101])
+    def test_break_p38_odd_directory_names_are_never_echoed(self, ws, agent, name):
+        (ws / name).mkdir()
+        (ws / "docs").mkdir()
+        out = self.reserve("d*")
+        text = json.dumps(out, ensure_ascii=False)
+        assert out["notes"][0]["note"].count("docs") >= 1
+        assert name not in text
+
+    def test_break_p38_a_name_that_is_not_utf8_is_skipped(self, ws, agent):
+        os.mkdir(os.path.join(str(ws).encode(), b"dir\xff\xfebad"))
+        (ws / "docs").mkdir()
+        out = self.reserve("d*")
+        json.dumps(out, ensure_ascii=True).encode("ascii")
+        assert "\udcff" not in json.dumps(out, ensure_ascii=False)
+        assert out["notes"][0]["note"].startswith("d* matches the directory name docs ")
+
+    def test_break_p38_the_directory_is_scanned_once_per_call(self, ws, agent, monkeypatch):
+        (ws / "docs").mkdir()
+        calls = []
+        real = res._top_dirs
+        monkeypatch.setattr(res, "_top_dirs", lambda: calls.append(1) or real())
+        self.reserve("d*", "do*", "doc*")
+        assert len(calls) == 1
+
+
+class TestBreakDocs:
+    def test_break_p31_threat_model_lists_doctor_repair_and_the_non_atomic_guard(self):
+        text = read_doc("docs", "THREAT-MODEL.md")
+        assert "doctor(repair=true)" in text and "not atomic" in text and "put back" in text
+
+    def test_break_p36_threat_model_says_a_claimed_issues_text_is_not_guarded(self):
+        text = read_doc("docs", "THREAT-MODEL.md")
+        assert "title" in text and "description" in text and "not compared" in text
+
+    def test_break_p35_agents_md_says_over_100_needs_the_cli(self):
+        assert "more than 100 issues" in read_doc("AGENTS.md")

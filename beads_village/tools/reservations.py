@@ -690,29 +690,46 @@ def _notify(subject: str, body: str = "", to: str = "all", thread_id: str = "res
         pass  # Notifications are best-effort
 
 
+def _utf8(s: str) -> bool:
+    try:
+        s.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 _NOTE_SCAN_LIMIT = 2000  # shortcut: only the first N top-level entries are looked at, enough for a hint
 
 
-def _names_dirs(pattern: str) -> List[str]:
-    """Real top-level directories of the workspace whose NAME a one-segment glob matches (at most 3).
+def _top_dirs() -> List[str]:
+    """Names of the real top-level directories of the workspace, scanned once per `reserve` call.
 
-    A glob without `/` matches top-level names only, so `docs*` locks the name `docs` and nothing below
-    it (R9 P3-1). The caller is told, because the lock reads as a directory lock and is not one."""
+    A directory name is repo-controlled text that goes into a reply: only plain printable ones (no control,
+    bidi or lone-surrogate characters, at most 100 long) are kept."""
     found: List[str] = []
     try:
         with os.scandir(_state.WS) as it:
             for n, entry in enumerate(it):
-                if n >= _NOTE_SCAN_LIMIT or len(found) >= 3:
+                if n >= _NOTE_SCAN_LIMIT:
                     break
                 try:
                     is_dir = entry.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
-                if is_dir and glob_match(pattern, entry.name):
-                    found.append(entry.name)
+                name = entry.name
+                if is_dir and name.isprintable() and len(name) <= 100 and _utf8(name):
+                    found.append(name)
     except OSError:
         pass
-    return sorted(found)
+    return found
+
+
+def _names_dirs(pattern: str, dirs: List[str]) -> List[str]:
+    """The directories (at most 3) whose NAME a one-segment glob matches.
+
+    A glob without `/` matches top-level names only, so `docs*` locks the name `docs` and nothing below
+    it (R9 P3-1). The caller is told, because the lock reads as a directory lock and is not one."""
+    return sorted(d for d in dirs if glob_match(pattern, d))[:3]
 
 
 async def tool_reserve(args: dict) -> str:
@@ -840,9 +857,11 @@ async def tool_reserve(args: dict) -> str:
     if errors:
         result["errors"] = errors
     notes = []
+    dirs = None
     for g in grants:
         if "/" not in g and _has_glob(g):
-            names = _names_dirs(g)
+            dirs = _top_dirs() if dirs is None else dirs
+            names = _names_dirs(g, dirs)
             if names:
                 notes.append({
                     "path": g,

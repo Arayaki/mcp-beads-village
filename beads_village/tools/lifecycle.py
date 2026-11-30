@@ -152,6 +152,8 @@ async def _join_workspace() -> dict:
                 return {"error": err_msg, "hint": error_hint(result, fallback)}
 
     pending = _import_pending(backend)
+    if isinstance(pending, dict):  # the database is unusable: init changes nothing
+        return pending
 
     mail_dir()
     reservation_dir()
@@ -191,19 +193,25 @@ async def _join_workspace() -> dict:
     return reply
 
 
-def _import_pending(backend) -> str:
+def _import_pending(backend):
     """Do, behind the owner guard, the import that br used to do before the first write.
 
     Every br write is sent with --no-auto-import (see `cli_backend.WRITE_KEYS`). A database that has never
     been imported (also a new, empty one) has no baseline, and after its first write every read says
     SYNC_CONFLICT. `init` is where a session starts, so it imports once: a clean JSONL change comes in, a
     change to a claimed issue is refused. Returns "" when the import went through (or there was nothing to
-    import), else the reason it did not: a refused import is for a person to review (`sync(accept=...)`)."""
+    import), else the reason it did not: a refused import is for a person to review (`sync(accept=...)`).
+    A database that cannot be read at all (empty, foreign, damaged file) is an init error (a dict)."""
+    if not backend.has_db():
+        return ""
     try:
         refused, proc = backend.run_import()
     except Exception as e:
         return f"the JSONL could not be imported: {str(e)[:100]}"
     if refused:
+        if refused.get("code") == "SYNC_CHECK_FAILED":
+            return {"error": refused["error"],
+                    "hint": "beads.db is not a usable database. Move it aside and run init() again, or run doctor()."}
         return refused["error"]
     if proc.returncode != 0:
         return "the JSONL could not be imported: run sync() or doctor()"

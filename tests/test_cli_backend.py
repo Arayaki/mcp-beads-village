@@ -68,8 +68,8 @@ def test_run_reads_json_error_from_stdout():
 
 def test_sync_cmds():
     assert [_nodb(c) for c in BeadsBackend("/tmp").sync_cmds()] == [
-        ["br", "sync", "--flush-only", "--json"],
         ["br", "sync", "--import-only", "--json"],
+        ["br", "sync", "--flush-only", "--json"],
     ]
 
 
@@ -79,9 +79,9 @@ def test_doctor_cmd_is_check_only_unless_repair():
     assert _nodb(b.doctor_cmd(repair=True)) == ["br", "doctor", "--repair", "--json"]
 
 
-def test_sync_cmds_flush_first_then_import():
+def test_sync_cmds_import_first_then_flush():
     b = BeadsBackend("/tmp")
-    assert [c[2] for c in b.sync_cmds()] == ["--flush-only", "--import-only"]
+    assert [c[2] for c in b.sync_cmds()] == ["--import-only", "--flush-only"]
 
 
 def test_actor_added_to_write_commands_only():

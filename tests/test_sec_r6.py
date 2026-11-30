@@ -351,7 +351,8 @@ class TestSinkUnit:
             b.run("list")
             b.run("show", "x-1")
             b.run("create", "T")
-        assert [c[1] for c in calls] == ["list", "show", "create"]
+        # create reads no owner; it does a plain read first that stops it while a JSONL change is pending (R10 P2-1)
+        assert [c[1] for c in calls] == ["list", "show", "list", "create"]
 
 
 @needs_br

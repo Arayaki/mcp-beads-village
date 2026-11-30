@@ -57,10 +57,20 @@ UNSAFE_HINT = (
 _SET_BEADS_DIR = " (set BEADS_DIR to the .beads directory you trust)"
 
 
+# What to tell a caller whose read or write was stopped because the JSONL has changes nobody imported.
+SYNC_HINT = (
+    "A JSONL change is waiting. Review `git diff .beads/issues.jsonl`, then call sync(). If sync() refuses "
+    "because claimed issues would change, a person reviews those ids first (sync(accept=[ids]))."
+)
+
+
 def error_hint(result: Any, default: str) -> str:
-    """The hint for a failed br result: the real fix for a refused workspace, else `default`."""
-    if isinstance(result, dict) and result.get("code") == "UNSAFE_WORKSPACE":
-        return UNSAFE_HINT
+    """The hint for a failed br result: the real fix for a refused workspace or a pending JSONL, else `default`."""
+    if isinstance(result, dict):
+        if result.get("code") == "UNSAFE_WORKSPACE":
+            return UNSAFE_HINT
+        if result.get("code") == "SYNC_CONFLICT":
+            return SYNC_HINT
     return default
 
 
@@ -103,7 +113,9 @@ WRITE_KEYS = frozenset({
 })
 
 # br sync needs an explicit mode; bare `br sync` fails.
-SYNC_MODES = ("--flush-only", "--import-only")  # DB -> JSONL, JSONL -> DB
+# The import goes first and is guarded; the flush only runs after it: br refuses to export over a JSONL it
+# has not imported, so flushing first made every sync after a pull report a failure (R10 break P3-2).
+SYNC_MODES = ("--import-only", "--flush-only")  # JSONL -> DB, DB -> JSONL
 
 
 _ID, _TEXT = "id", "text"
@@ -169,6 +181,7 @@ _OWNED: Dict[Tuple[str, ...], slice] = {
     ("dep", "add"): slice(0, 1),
 }
 _UNOWNED_OK = {("delete",): frozenset({"closed", "tombstone"})}
+_NEEDS_CLEAN_JSONL = {("create",)}  # a write with no owner read before it
 _CONDITIONAL = {("update",), ("close",)}  # take --if-unchanged: the sink adds it from its own read
 _GROUPS = {"dep", "coordination"}  # commands whose 2nd token is a subcommand
 _MAX_TEXT = 4096
@@ -523,6 +536,13 @@ class BeadsBackend:
             bad = self.workspace_error()
             if bad:
                 return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}
+            if key in _NEEDS_CLEAN_JSONL:
+                # `create` does not read first, and its auto-flush would record a JSONL nobody imported
+                # as exported, after which `sync` imports nothing and every read answers SYNC_CONFLICT
+                # (R10 break P2-1). The owned writes read first (`show`), so they already stop here.
+                probe = self._exec(self._build("list", "--limit", "1")[1], t, False, False)
+                if isinstance(probe, dict) and probe.get("code") == "SYNC_CONFLICT":
+                    return {**probe, "hint": SYNC_HINT}
             guarded = _OWNED.get(key)
             if guarded is not None:
                 # Read, check and write as one step among village agents: br has no
@@ -581,7 +601,62 @@ class BeadsBackend:
         with self.import_guard(t, accept) as refused:
             if refused:
                 return refused, None
-            return None, subprocess.run(cmd, capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env())
+            before = self._claims(t)
+            proc = subprocess.run(cmd, capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env())
+            # The guard read the JSONL, then br read it again: a writer that is not a village agent (a
+            # `git pull`) can change the file in between. So what br did is checked against what was held
+            # before, and an unapproved change is put back (R10 break P1-1).
+            if before is not None:
+                broken = self._undo_unapproved(before, set(accept or ()), t)
+                if broken:
+                    return broken, proc
+            return None, proc
+
+    def _claims(self, t: float) -> Optional[Dict[str, Tuple[str, str]]]:
+        """{id: (assignee, status)} of every issue somebody holds, read from the database as it is
+        (`--allow-stale`: the JSONL may be newer). None when it cannot be read."""
+        db = self.run("list", "--status", "all", "--limit", "0", "--allow-stale", timeout=t)
+        if not isinstance(db, list):
+            return None
+        return {
+            r["id"]: (r.get("assignee") or "", r.get("status") or "")
+            for r in db
+            if isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("assignee")
+            and r.get("status") not in ("closed", "tombstone")
+        }
+
+    def _undo_unapproved(self, before: Dict[str, Tuple[str, str]], accepted: set, t: float) -> Optional[dict]:
+        """After an import: every issue that was held and is not in `accepted` must still have its
+        assignee and status. Puts back what changed. Returns an error naming the ids when something
+        changed (also when it was put back), else None."""
+        now = self.run("list", "--status", "all", "--limit", "0", "--allow-stale", timeout=t)
+        if not isinstance(now, list):
+            return {"error": "the import ran, but the claimed issues could not be checked afterwards: run doctor()",
+                    "code": "SYNC_CHECK_FAILED"}
+        cur = {r["id"]: (r.get("assignee") or "", r.get("status") or "")
+               for r in now if isinstance(r, dict) and isinstance(r.get("id"), str)}
+        changed = [i for i, held in before.items() if i not in accepted and cur.get(i) != held]
+        if not changed:
+            return None
+        failed = []
+        for iid in changed:
+            assignee, status = before[iid]
+            # Not in the grammar on purpose (`update --status` can close or reopen): added here, after the
+            # validated argv, for this one undo and nothing a caller can reach.
+            cmd = self._build("update", iid)[1]
+            cmd[cmd.index("--"):cmd.index("--")] = [f"--assignee={assignee}", f"--status={status}"]
+            out = self._exec(cmd, t, True, False)
+            if isinstance(out, dict) and out.get("error"):
+                failed.append(iid)
+        shown = ", ".join(changed[:20])
+        return {
+            "error": f"the JSONL changed while the import ran and changed claimed issues: {shown}. "
+            + ("They could not all be put back (" + ", ".join(failed[:20]) + "): check them with show(). "
+               if failed else "The owner and status were put back. ")
+            + "Review `git diff .beads/issues.jsonl`; br answers SYNC_CONFLICT until the JSONL is imported or reverted.",
+            "code": "NOT_OWNER",
+            "ids": changed[:100],
+        }
 
     def _import_refusal(self, t: float, accept: Optional[List[str]] = None) -> Optional[dict]:
         """`br sync --import-only` writes issues into the database without passing `run`, so the
@@ -655,11 +730,15 @@ class BeadsBackend:
     def _refusal(changed: List[str], note: str) -> dict:
         shown = ", ".join(changed[:20]) + (f" and {len(changed) - 20} more" if len(changed) > 20 else "")
         why = f" ({note})" if note else ""
+        how = (
+            "More than 100 issues: a person runs `br sync --import-only` after reviewing the diff."
+            if len(changed) > 100
+            else "A person reviews the JSONL (`git diff`); only then sync(accept=[those ids]) from an agent that "
+            "holds no claim imports it, or the person runs `br sync --import-only`. Do not accept on your own."
+        )
         return {
             "error": f"the import would change the owner or status of claimed issues: {shown}{why}. Nothing was imported. "
-            "Review the JSONL (git diff). If it is right, import it with sync(accept=[those ids]) from an agent that "
-            "holds no claim, or run `br sync --import-only` yourself. Until the JSONL is imported or reverted, br "
-            "answers SYNC_CONFLICT.",
+            f"{how} Until the JSONL is imported or reverted, br answers SYNC_CONFLICT.",
             "code": "NOT_OWNER",
             "ids": changed[:100],
         }
