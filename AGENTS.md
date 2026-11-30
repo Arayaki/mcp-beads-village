@@ -96,7 +96,7 @@ Task done?
 - `claim()` → `{id, t, p, s, score}` or `{ok:0, msg}` — Atomically claim the best-ranked ready task (auto-filters by role, never double-assigns)
 - `reclaim(id?)` → `{claims, reclaimable}` or `{ok, id, from}` — List stale claims; with `id`, take over an abandoned one (owner dead, no live lock)
 - `update(id?, plan?, note?, check?, ac?)` → `{ok, id, ac_left}` — Write the plan before coding, log notes, tick acceptance items. Owner only: refused if the issue is assigned to another agent (unassigned issues are open). If the issue changed between the read and the write, you get an error: retry
-- `done(id, msg?, force?)` → `{ok, done, hint}` — Complete task, auto-releases your files. Owner only (unassigned issues are open). Refuses while acceptance items are unticked; `force=true` skips only that check, never the owner check. If the issue changed after it was read, run `show` and call `done` again
+- `done(id, msg?, force?)` → `{ok, done, hint}` — Complete task, auto-releases your files. Owner only (unassigned issues are open). Refuses while acceptance items are unticked; `force=true` skips only that check, never the owner check. If the issue changed after it was read, run `show` and call `done` again. If the issue closed but your locks could not be released right then, you still get `ok:1` with a hint: call `release()` later or let them expire
 - `batch(ops, queries?, stop_on_error?, max_chars?)` → `{ok, ran, results}` — Run several tools in one call, e.g. `batch(ops=[{tool:"init"},{tool:"claim"},{tool:"reserve",args:{paths:["src/**"]}}])`
   - 1-20 ops. Not allowed inside a batch: `batch`, `village_tui`, `cleanup`, `doctor`, `reclaim` (each op fails with `tool not allowed in batch`)
   - At most 10 write ops (any tool that is not read-only, e.g. `add`, `update`, `msg`, `claim`, `reserve`, `done`). More than 10 and the whole batch is refused before any op runs
@@ -112,7 +112,8 @@ Task done?
 - `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing. `paths` may be files, dirs, or globs (`src/auth/**`)
   - Limits: 1-50 paths per call, each at most 1024 characters, at most 8 wildcards per pattern; `ttl` 1-3600 seconds (default 600); at most 100 active locks per agent. Out of range is an error, not a clamp
   - Paths must stay inside the workspace. A symlink is resolved first, so a link and its target are one lock; a link that leaves the workspace is refused
-  - Locks are advisory, and a lock file cannot last longer than 1 hour whatever it says
+  - A directory lock (`src`) also conflicts with a glob that can match inside it (`**/x.py`). `*` stays within one directory level
+  - Locks are advisory, and a lock file cannot last longer than 1 hour whatever it says. A directory holding more than 1000 lock files fails closed with an error (`cleanup` recovers it)
   - A busy lock file gives `lock busy, try again`: retry
   - `mode`: `"exclusive"` (default) or `"shared"` (concurrent access with region hints)
   - `region`: edit scope hint (e.g., `"auth middleware lines 50-120"`)
@@ -250,7 +251,7 @@ A team is a separate **namespace** for team mail and the agent registry. It is *
 └── default/               # All unassigned agents
 ```
 
-**Scoping**: Workspace mail (`~/.beads-village/.workspaces/<hash>/mail.db`) = this workspace only. Team mail (`~/.beads-village/{team}/mail/`) = all agents in team. Directories are created 0700 and files 0600; a symlink in place of one of these directories is refused.
+**Scoping**: Workspace mail (`~/.beads-village/.workspaces/<hash>/mail.db`) = this workspace only. Team mail (`~/.beads-village/{team}/mail/`) = all agents in team. Directories are created 0700 and files 0600; a symlink in place of one of these directories is refused. Older workspace mail kept in `<workspace>/.mail/*.db` is not read or migrated.
 
 Files that come from the repo (`.mail/*.json`, `.reservations/*.json`, `.beads-village/agents.json`) are treated as untrusted. Liveness data read from them is advisory and never decides who owns an issue. Stored tool output (`find`) still lives in `<workspace>/.mail/context.db`.
 

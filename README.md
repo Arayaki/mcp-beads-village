@@ -413,10 +413,10 @@ npx beads-village@<version> --help
 **Security hardening** (see [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)):
 - Strict tool schemas: unknown arguments, wrong types and out-of-range values fail with `-32602`; ids, team, agent and role names are pattern-checked; `intent` and `full` are declared on every tool except `find`/`resume`
 - `br`/`bv` calls go through one argv builder (`--` before user values, `--actor` always the server's agent id)
-- `init(ws=)` stays inside the start workspace or `BEADS_ALLOWED_WS` (`BEADS_ALLOW_ANY_WS=1` restores the old behaviour); `init` changes nothing when it fails
+- `init(ws=)` stays inside the start workspace or `BEADS_ALLOWED_WS` (`BEADS_ALLOW_ANY_WS=1` restores the old behaviour); `init` changes nothing when it fails; an invalid `BEADS_AGENT` stops the server at start
 - `done` and `update` are owner-only and use `--if-unchanged`; `done` releases only your own locks
 - Locks: linear-time glob matching, symlinks resolved, `ttl` 1-3600, max 50 paths per call and 100 locks per agent, forged lock files bounded; one cross-platform lock primitive
-- Messaging: read/ack state per agent, `search_messages` only returns messages you may read, `ack_message(global=)` removes cross-mailbox ambiguity, replies only for `ack_required`; workspace `mail.db` moved to `~/.beads-village/.workspaces/<hash>/`; agent registry moved to `~/.beads-village/<team>/agents/registry/`
+- Messaging: read/ack state per agent, `search_messages` only returns messages you may read, `ack_message(global=)` removes cross-mailbox ambiguity, replies only for `ack_required`; workspace `mail.db` moved to `~/.beads-village/.workspaces/<hash>/` (old local mail in `<workspace>/.mail/*.db` is not migrated); agent registry moved to `~/.beads-village/<team>/agents/registry/`
 - Dashboard: no markup injection, agents come from the registry only, `br show` gets a validated id
 - `doctor()` is check-only (`repair=true` repairs); `cleanup(days)` prunes stored output and expired locks, closed issues only with `issues=true`; `defer(until=)` works
 - `batch` refuses `cleanup`, `doctor`, `reclaim`, and more than 10 writes
