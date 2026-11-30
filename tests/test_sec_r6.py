@@ -282,7 +282,8 @@ class TestOwnerAtTheSink:
         with patch("beads_village.cli_backend.subprocess.run") as sp:
             sp.return_value = MagicMock(returncode=0, stdout=b"{}", stderr=b"")
             cmd.run("coordination", "reclaim", mine, "--expected-assignee", "agent-victim")
-        assert sp.call_count == 1  # no `br show` read first
+        cmds = [c.args[0][1:3] for c in sp.call_args_list]
+        assert cmds == [["coordination", "reclaim"], ["sync", "--flush-only"]]  # no `br show` read first; then the export (R14)
 
     def test_p22_unknown_issue_fails_closed(self, br_ws):
         out = backend(br_ws, "a").run("defer", "nope-1")
@@ -403,7 +404,7 @@ class TestOwnerCheckAndWriteAreOneStep:
                 time.sleep(0.4)
                 assert calls == []  # we did not even read
             t.join(5)
-        assert calls == ["show", "defer"]
+        assert calls == ["show", "defer", "sync"]  # the export of the write (R14)
 
     def test_r6b_reads_do_not_take_the_owner_lock(self, ws):
         b = BeadsBackend(str(ws), actor="me")

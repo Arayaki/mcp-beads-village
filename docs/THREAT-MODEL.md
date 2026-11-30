@@ -158,6 +158,11 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    `br`, `bv` and the terminal launcher the same `PATH` (`trusted_env()` filters again).
    `tests/trusted_dirs_table.json` is the one table both sides are tested against
    (Linux and Windows spellings); change one side and the other fails.
+   A link named like the program in a trusted directory is followed: if it leads into
+   the repo it is skipped. A deleted CWD does not stop the lookup (the other roots
+   apply). On Windows a UNC share is not trusted at all, `\\\\?\\C:\\x` is read as
+   `C:\\x`, trailing dots and spaces of a segment are dropped, and an entry with a `:`
+   after the drive (alternate data stream) is refused.
    Residual: names are compared as text after `realpath`, so a case-insensitive file
    system that spells the CWD in another case is not folded (macOS); a program the
    user installed under the CWD or the workspace is not found (put it elsewhere); the
@@ -183,19 +188,20 @@ Known limits:
   read: it stops with `SYNC_CONFLICT` (a test pins this, and re-check it when br
   is upgraded). `create`, which reads nothing first, is also refused while the
   JSONL has an unimported change, and a pull that lands after that probe cannot
-  wedge the workspace (R14): `create` is sent with `--no-auto-flush` (br's own
-  auto-flush appends a new row to a JSONL it did not import and records the file as
-  exported, so `sync` imports nothing and br refuses every export: reverify-r11
-  `r11i`), and the village exports with br's guarded `sync --flush-only` under the
-  same owner lock. br refuses that export while the JSONL holds a change the database
+  wedge the workspace (R14): every write is sent with `--no-auto-flush` (br's own
+  auto-flush exports every dirty row, and a row br has no earlier line for, a new
+  issue or one whose first export failed, is appended to a JSONL it did not import and
+  the file is recorded as exported, so `sync` imports nothing and br refuses every
+  export: reverify-r11 `r11i`; the R14 break review reached it through an owned write
+  after a failed export), and the village exports with br's guarded `sync --flush-only`
+  under the same owner lock (`BeadsBackend._written`, `_export`). br refuses that export while the JSONL holds a change the database
   lacks, leaving everything as it was: the reply of `add` carries a `warn` ("Saved in
   the database, not yet in .beads/issues.jsonl ... Call sync()"), and the next
-  `sync()` imports the pull (guarded) and then exports the new issue. The owned writes
-  (`update`, `close`, ...) keep br's auto-flush: with br 0.7.6 it refuses over a pulled
-  JSONL (`AUTO_FLUSH_FAILED`, nothing recorded as exported; a test pins that `sync()`
-  recovers), and only a new row, which br has no earlier line for, was appended to
-  it. Re-check this when br is upgraded. Cost: one `br sync
-  --flush-only` per `add`. **An id renamed in the JSONL is a limit, not a bug:** the
+  `sync()` imports the pull (guarded) and then exports the new issue. A failed or timed-out export
+  is a `warn` on a dict reply (`add`: saved, do not retry); a list reply (`update`)
+  cannot carry one, and the next read says `SYNC_CONFLICT`. Cost: one `br sync
+  --flush-only` per write (it exports the whole database; fine for the <200 open issues
+  the docs recommend). **An id renamed in the JSONL is a limit, not a bug:** the
   import does not create the renamed row, the database lacks it, and br refuses to
   export over it (`Export would lose 1 issue(s): <id>`). Both ways out lose something
   the village will not decide: `--force` deletes the peer's row, `br sync --merge` is
@@ -204,7 +210,11 @@ Known limits:
   `git diff .beads/issues.jsonl`, then `br sync --merge` or revert the rename); the
   database, the owners and the JSONL stay as they were, and every read keeps working
   (a test pins that the JSONL is not touched and that `--force`, `--merge` and
-  `--rebuild` are not in the grammar). The village never
+  `--rebuild` are not in the grammar). A mass rename (a prefix migration) of more
+  than about 150 rows is beyond the import check's read budget (`_SHOW_CALLS_MAX`, 300
+  `show` calls): the import is refused as `SYNC_CHECK_FAILED` with the first 20 ids and
+  a hint to read `git diff`, `init` says the same, and nothing is imported until a
+  person acts. The village never
   passes `--force`. The imports left are
   `sync()` and the one `init` does, both through `BeadsBackend.run_import`, and
   `doctor(repair=true)`, which rebuilds a missing or damaged database from the JSONL

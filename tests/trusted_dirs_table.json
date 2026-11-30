@@ -259,14 +259,13 @@
    ]
   },
   {
-   "name": "a UNC share is absolute",
+   "name": "a UNC share is a network place, not trusted",
    "platform": "win32",
    "path": "\\\\srv\\share\\bin;C:\\Windows",
    "cwd": "C:\\repo",
    "home": "C:\\Users\\u",
    "roots": [],
    "keep": [
-    "\\\\srv\\share\\bin",
     "C:\\Windows"
    ]
   },
@@ -350,6 +349,86 @@
    "keep": [
     "C:\\Windows",
     "C:\\Tools"
+   ]
+  },
+  {
+   "name": "verbatim prefix is the drive path",
+   "platform": "win32",
+   "path": "\\\\?\\C:\\repo\\tools;\\\\?\\C:\\Windows;\\\\.\\C:\\Windows\\System32;\\\\?\\UNC\\srv\\share\\bin",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "\\\\?\\C:\\Windows",
+    "\\\\.\\C:\\Windows\\System32"
+   ]
+  },
+  {
+   "name": "trailing dots and spaces of a segment",
+   "platform": "win32",
+   "path": "C:\\repo.\\tools;C:\\repo \\tools;C:\\repo\\tools.;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "alternate data stream spellings",
+   "platform": "win32",
+   "path": "C:\\x\\y::$DATA;C:\\repo\\tools::$DATA;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "a verbatim cwd and mixed spellings of the same dir",
+   "platform": "win32",
+   "path": "C:\\repo\\tools;C:/Repo/../repo/tools;C:\\Windows",
+   "cwd": "\\\\?\\C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "leading // is one slash (home spelled with //)",
+   "platform": "linux",
+   "path": "/home/u/bin:/usr/bin",
+   "cwd": "/home/u",
+   "home": "//home/u",
+   "roots": [],
+   "keep": [
+    "/home/u/bin",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "a // entry inside the cwd",
+   "platform": "linux",
+   "path": "//work/repo/tools:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "a trailing backslash is not a separator on POSIX",
+   "platform": "linux",
+   "path": "/opt/x\\:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/opt/x\\",
+    "/usr/bin"
    ]
   }
  ]

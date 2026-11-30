@@ -43,6 +43,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
 from . import br_settings, programs, safety
@@ -212,15 +213,17 @@ _OWNED: Dict[Tuple[str, ...], slice] = {
 _UNOWNED_OK = {("delete",): frozenset({"closed", "tombstone"})}
 _LOCKED_WRITES = {("coordination", "reclaim")}
 _NEEDS_CLEAN_JSONL = {("create",)}  # a write with no owner read before it
-# Writes whose JSONL export the village does, not br's auto-flush. `create` adds a row br has no earlier
-# line to compare with, so its auto-flush appends it to a JSONL that a `git pull` changed a moment ago and
-# records that file as exported: `sync` then imports nothing and br refuses every export (reverify-r11 r11i).
-# `sync --flush-only` is br's own guarded export: it refuses a JSONL it has not imported and leaves the
-# state as it was, so the next `sync()` imports the pull and then exports the new issue (R14).
-_EXPORTED_BY_US = {("create",)}
+# Writes whose JSONL export the village does, not br's auto-flush: all of them (R14). br's auto-flush exports
+# every dirty row, and a row br has no earlier line for (a new issue, one whose first export failed) is appended
+# to a JSONL that a `git pull` changed a moment ago, and the file is recorded as exported: `sync` then imports
+# nothing and br refuses every export (reverify-r11 r11i; R14 break P2-2 reached it through an owned write).
+# `sync --flush-only` is br's own guarded export: it refuses a JSONL it has not imported and leaves the state as
+# it was, so the next `sync()` imports the pull and then exports the new issue.
+_EXPORTED_BY_US = WRITE_KEYS
 _CONDITIONAL = {("update",), ("close",)}  # take --if-unchanged: the sink adds it from its own read
 _GROUPS = {"dep", "coordination"}  # commands whose 2nd token is a subcommand
 _MAX_TEXT = 4096
+_SHOW_CALLS_MAX = 300  # `show` calls the import check may spend on rows br has never heard of
 
 def trusted_path(environ: Dict[str, str] = os.environ, workspace: Optional[str] = None) -> str:
     """PATH reduced by the one rule of `programs.py`: no relative entry, no `node_modules/.bin`, nothing
@@ -263,17 +266,47 @@ def br_version_warning(workspace: Optional[str] = None) -> str:
     _br_version_noted = True
     want = f"br {br_settings.REVIEWED_BR_VERSION}"
     try:
-        proc = subprocess.run(
-            [require_br(workspace), "--version"], capture_output=True, text=True, timeout=10,
+        proc = subprocess.Popen(
+            [require_br(workspace), "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             cwd=os.path.abspath(os.sep), env=trusted_env(workspace=workspace),
+            start_new_session=(os.name != "nt"),  # so a hung br and its children can be killed together
         )
-        got = proc.stdout.strip()[:80] if isinstance(proc.stdout, str) else ""
+        got_bytes: List[bytes] = []
+        reader = threading.Thread(target=lambda: got_bytes.append(proc.stdout.read(256)), daemon=True)  # 256 bytes at most
+        reader.start()
+        reader.join(5)  # a br that hangs costs 5 s, once
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, 9) if os.name != "nt" else proc.kill()
+            except OSError:
+                proc.kill()
+            proc.wait(timeout=5)
+        reader.join(2)
+        out = got_bytes[0] if got_bytes else b""
+        got = out.decode("utf-8", "replace").splitlines()[0].strip() if out.strip() else ""
+        ok = proc.returncode == 0
     except Exception:
         return ""
-    if not got or got == want:
+    if ok and got == want:
         return ""
-    return (f"the installed br is `{got}`, the village was reviewed against `{want}`: a newer br may read a setting or a "
-            f"repo file the village does not check. Install {want} (npx beads-village --setup) or have the settings table re-read.")
+    if ok and re.fullmatch(r"br \d+\.\d+\.\d+", got):
+        # a text of ours, never br's output (R14 break P3-7)
+        return (f"the installed br is `{got}`, the village was reviewed against `{want}`: a newer br may read a setting or a "
+                f"repo file the village does not check. Install {want} (npx beads-village --setup) or have the settings table re-read.")
+    return (f"the installed br did not report a version the village knows (reviewed against `{want}`): a different br may read a "
+            f"setting or a repo file the village does not check. Install {want} (npx beads-village --setup).")
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _plain(message: Any, limit: int = 300) -> str:
+    """br's text with no advice that names a br command, no control character, at most `limit` characters.
+    It may repeat a value a peer controls (an id in a JSONL row), so it is never shown whole (R14 break P3-8)."""
+    text = _CONTROL.sub(" ", _without_br_advice(str(message)))
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 def _json_error(stdout: str) -> Optional[dict]:
@@ -650,7 +683,7 @@ class BeadsBackend:
         if key in WRITE_KEYS:
             flags.append("--no-auto-import")  # only the guarded sync imports (R9 P2-1)
         if key in _EXPORTED_BY_US:
-            flags.append("--no-auto-flush")  # `_export` does it, and br refuses it over a pulled JSONL (R14)
+            flags.append("--no-auto-flush")  # `_written` exports, and br refuses that over a pulled JSONL (R14)
         flags.append("--db=" + self.db_path())  # ours, always; no grammar entry lets a caller set one
         if self.actor and key[0] in ACTOR_CMDS:
             flags.append("--actor=" + safety.check_text(self.actor, "actor", 256, 1))
@@ -688,7 +721,7 @@ class BeadsBackend:
                 # reclaim has its own policy (not `_OWNED`) but must not interleave with the guarded import,
                 # whose post-check would take a legitimate takeover for a JSONL change.
                 with self._owner_lock(t):
-                    return self._exec(cmd, t, unwrap, report_nonzero)
+                    return self._written(key, cmd, t, unwrap, report_nonzero)
             if key in _NEEDS_CLEAN_JSONL:
                 # `create` does not read first, so a JSONL nobody imported is refused up front (R10 break P2-1;
                 # the owned writes read first with `show`, which stops there). A pull that lands after the probe
@@ -698,7 +731,7 @@ class BeadsBackend:
                     probe = self._exec(self._build("list", "--limit", "1")[1], t, False, False)
                     if isinstance(probe, dict) and probe.get("code") == "SYNC_CONFLICT":
                         return {**probe, "hint": SYNC_HINT}
-                    return self._export(self._exec(cmd, t, unwrap, report_nonzero), t)
+                    return self._written(key, cmd, t, unwrap, report_nonzero)
             guarded = _OWNED.get(key)
             if guarded is not None:
                 # Read, check and write as one step among village agents: br has no
@@ -712,7 +745,7 @@ class BeadsBackend:
                     # refuses it if the issue changed since (a caller's own token is kept).
                     if key in _CONDITIONAL and token and not _has_flag(cmd, "--if-unchanged="):
                         cmd = self._build(*args, "--if-unchanged", token)[1]
-                    return self._exec(cmd, t, unwrap, report_nonzero)
+                    return self._written(key, cmd, t, unwrap, report_nonzero)
             return self._exec(cmd, t, unwrap, report_nonzero)
         except safety.LockTimeout:
             return {"error": "lock busy, try again", "code": "LOCK_BUSY"}
@@ -725,14 +758,23 @@ class BeadsBackend:
         except Exception as e:
             return {"error": str(e)[:100]}
 
+    def _written(self, key: Tuple[str, ...], cmd: List[str], t: float, unwrap: bool, report_nonzero: bool) -> Any:
+        """Run a write, then export it (`_export`) when the write was sent with `--no-auto-flush`."""
+        out = self._exec(cmd, t, unwrap, report_nonzero)
+        return self._export(out, t) if key in _EXPORTED_BY_US else out
+
     def _export(self, written: Any, t: float) -> Any:
         """After a write sent with `--no-auto-flush`: export the database to the JSONL with br's guarded
-        `sync --flush-only`. A refusal (the JSONL holds changes this database has not imported) does not undo the
-        write: the reply gets a `warn` and the next `sync()` imports first, then exports."""
-        if not isinstance(written, dict) or written.get("error"):
+        `sync --flush-only`. A refusal or a failure (the JSONL holds changes this database has not imported, a
+        timeout, a full disk) does not undo the write: a dict reply gets a `warn` and the next `sync()` imports
+        first, then exports. A list reply (update) cannot carry one: the next read says SYNC_CONFLICT."""
+        if isinstance(written, dict) and written.get("error"):
             return written
-        out = self._exec(self._build("sync", "--flush-only")[1], t, False, False)
-        if isinstance(out, dict) and out.get("error"):
+        try:
+            out = self._exec(self._build("sync", "--flush-only")[1], t, False, False)
+        except Exception as e:  # the write is saved: a timeout here must not read as a failed write
+            out = {"error": f"the export failed: {type(e).__name__}"}
+        if isinstance(out, dict) and out.get("error") and isinstance(written, dict):
             why = _without_br_advice(str(out["error"]).split("\nHint:")[0]).splitlines()
             return {**written, "warn": (f"Saved in the database, not yet in .beads/issues.jsonl: {why[0][:200] if why else 'the export failed'}. "
                                         "Call sync() to import the JSONL and export.")}
@@ -777,7 +819,13 @@ class BeadsBackend:
                 # that changed an owner through (reverify-r13 r13_claims_none.py).
                 return {"error": "cannot check the import: the claimed issues could not be read. Nothing was imported.",
                         "code": "SYNC_CHECK_FAILED"}, None
-            proc = subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor, self.working_dir))
+            try:
+                proc = subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor, self.working_dir))
+            except subprocess.TimeoutExpired:
+                # br may have committed before it was killed: what it did is checked all the same (R14 break P3-1).
+                broken = self._undo_unapproved(before, set(accept or ()), review, t)
+                return broken or {"error": "the import timed out; what it wrote was checked, no claimed issue changed. Call sync() again.",
+                                  "code": "SYNC_CHECK_FAILED"}, None
             # The guard read the JSONL, then br read it again: a writer that is not a village agent (a
             # `git pull`) can change the file in between. So what br did is checked against what was held
             # before, and an unapproved change is put back (R10 break P1-1).
@@ -870,7 +918,7 @@ class BeadsBackend:
                 # left as it is, so the person can see what was written to it.
                 cmd = self._build("update", iid)[1]
                 cut = cmd.index("--")
-                cmd[cut:cut] = [f"--assignee={assignee}", f"--status={status}", "--no-auto-flush"]
+                cmd[cut:cut] = [f"--assignee={assignee}", f"--status={status}"]  # `update` is already --no-auto-flush
                 out = self._exec(cmd, t, True, False)
                 if isinstance(out, dict) and out.get("error"):
                     failed.append(iid)
@@ -900,7 +948,7 @@ class BeadsBackend:
         if isinstance(plan, dict) and "error" in plan:
             if "JSONL file not found" in str(plan["error"]):
                 return None, _NO_REVIEW  # nothing to import
-            return {"error": f"cannot check the import: {plan['error']}", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
+            return {"error": f"cannot check the import: {_plain(plan['error'])}", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         try:
             updated = int(plan["plan"]["updated"])
             ids = plan["previews"]["updated_ids"]
@@ -923,9 +971,19 @@ class BeadsBackend:
         # are read with `show`, which does (R10 break 2 P1-1).
         missing = [r["id"] for r in rows if r["id"] not in have and (wanted is None or r["id"] in wanted)]
         if missing:
-            found = self._show_existing(missing, t)
+            # about two `show` calls per row br has never heard of (it fails the whole call for one), so the budget grows
+            # with the rows and stops at 300 calls (R14 break P2-3)
+            found = self._show_existing(missing, t, [min(max(60, 2 * len(missing) + 20), _SHOW_CALLS_MAX)])
             if found is None:
-                return {"error": "cannot check the import: some rows could not be read", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
+                shown = [i for i in missing if _valid_id(i)][:20]
+                return {
+                    "error": f"cannot check the import: {len(missing)} rows of the JSONL are not in the database and could not all be "
+                    f"read (an id renamed in bulk, e.g. a prefix migration?){': ' + ', '.join(shown) if shown else ''}"
+                    f"{' and more' if len(missing) > len(shown) else ''}. Nothing was imported.",
+                    "code": "SYNC_CHECK_FAILED", "ids": shown,
+                    "hint": "A person reads `git diff .beads/issues.jsonl`, then reverts the rename or, after that review, runs "
+                    "`br sync --import-only` (or `br sync --merge`) by hand. The database and the owners are as they were.",
+                }, _NO_REVIEW
             have.update({r["id"]: r for r in found if isinstance(r, dict) and isinstance(r.get("id"), str)})
         changed = []
         approved, hidden_ok = {}, set()

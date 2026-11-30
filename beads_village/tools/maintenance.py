@@ -245,7 +245,7 @@ async def tool_sync(args: dict) -> str:
                 refused, r = backend.run_import(accept)
                 if refused:
                     results.append({"ok": False, "cmd": "sync --import-only", "err": refused["error"],
-                                    "ids": refused.get("ids", [])})
+                                    "ids": refused.get("ids", []), **({"hint": refused["hint"]} if refused.get("hint") else {})})
                     continue
             else:
                 r = _run_sync(backend, cmd)

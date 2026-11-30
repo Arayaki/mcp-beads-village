@@ -103,8 +103,11 @@ async def tool_add(args: dict) -> str:
             }
         )
 
+    link_lost = ""
     if parent and new_id and not deps:
-        await br("dep", "add", new_id, parent, "--type", "discovered-from")
+        linked = await br("dep", "add", new_id, parent, "--type", "discovered-from")
+        if isinstance(linked, dict) and linked.get("error"):  # e.g. a pull is waiting: SYNC_CONFLICT
+            link_lost = f"The link to {parent} was not saved: call sync(), then add the dependency again."
 
     reply = {
         "id": new_id,
@@ -115,12 +118,13 @@ async def tool_add(args: dict) -> str:
         "desc": description[:100] + "..."
         if len(description) > 100
         else description,
-        "parent": parent if not deps else None,
+        "parent": parent if not deps and not link_lost else None,
         "deps": deps,
         "hint": f"Issue created. Use 'show {new_id}' to see details.",
     }
-    if r.get("warn"):  # the export of the JSONL was refused (a pull during the write): the issue is saved
-        reply["warn"] = r["warn"]
+    warn = " ".join(w for w in (r.get("warn"), link_lost) if w)  # the export was refused (a pull during the write): the issue is saved
+    if warn:
+        reply["warn"] = warn
     return j(reply)
 
 

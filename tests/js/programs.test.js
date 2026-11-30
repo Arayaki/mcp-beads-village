@@ -9,7 +9,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const root = path.join(__dirname, '..', '..');
-const { findExecutable, trustedDirs, trustedEnv } = require(path.join(root, 'bin', 'lib', 'exec.js'));
+const { findExecutable, trustedDirs, trustedEnv, runArgv } = require(path.join(root, 'bin', 'lib', 'exec.js'));
 const { cases } = require(path.join(root, 'tests', 'trusted_dirs_table.json'));
 
 function tmp() { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r14-js-'))); }
@@ -78,4 +78,51 @@ test('the launcher starts python with the filtered PATH (a shim records what it 
   assert.strictEqual(r.status, 0, String(r.stderr));
   const seen = fs.readFileSync(out, 'utf8').split(':');
   assert.deepStrictEqual(seen, [path.dirname(shim), '/usr/bin']);
+});
+
+test('break P3-2: <symlink>/../dir leads where the OS leads, into the repo', { skip: process.platform === 'win32' }, () => {
+  const cwd = tmp();
+  fs.mkdirSync(path.join(cwd, 'tools'));
+  fs.mkdirSync(path.join(cwd, 'bin'));
+  const lnk = path.join(tmp(), 'lnk');
+  fs.symlinkSync(path.join(cwd, 'tools'), lnk); // <lnk>/.. is <cwd>
+  assert.deepStrictEqual(trustedDirs(`${lnk}/../bin`, 'linux', { cwd, home: '/nope' }), []);
+});
+
+test('break P3-4: a link named like the program that leads into the repo is not found', { skip: process.platform === 'win32' }, () => {
+  const cwd = tmp();
+  const evil = exe(path.join(cwd, 'evil'), 'br');
+  const sys = tmp();
+  fs.symlinkSync(evil, path.join(sys, 'br'));
+  assert.strictEqual(findExecutable('br', { PATH: sys }, 'linux', { cwd, home: '/nope' }), null);
+  const fine = exe(tmp(), 'real');
+  const sys2 = tmp();
+  fs.symlinkSync(fine, path.join(sys2, 'br'));
+  assert.strictEqual(findExecutable('br', { PATH: sys2 }, 'linux', { cwd, home: '/nope' }), path.join(sys2, 'br'));
+});
+
+test('break P3-5: a deleted CWD does not throw', { skip: process.platform === 'win32' }, () => {
+  const r = spawnSync(process.execPath, ['-e', `
+    const fs = require('fs'), os = require('os'), path = require('path');
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'gone-'));
+    process.chdir(d); fs.rmdirSync(d);
+    const { trustedDirs } = require(${JSON.stringify(path.join(root, 'bin', 'lib', 'exec.js'))});
+    console.log(JSON.stringify(trustedDirs('/usr/bin:rel', 'linux', {})));
+  `], { encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(r.stdout.trim(), '["/usr/bin"]');
+});
+
+test('break P2-1: runArgv children get the filtered PATH (setup.js runs cargo, bash, br this way)', { skip: process.platform === 'win32' }, () => {
+  const cwd = tmp();
+  const planted = path.join(cwd, 'node_modules', '.bin');
+  fs.mkdirSync(planted, { recursive: true });
+  const old = process.cwd();
+  process.chdir(cwd);
+  try {
+    const r = runArgv('/bin/sh', ['-c', 'printf %s "$PATH"'], { encoding: 'utf8', env: { PATH: `${planted}:.:/usr/bin` } });
+    assert.strictEqual(r.stdout, '/usr/bin');
+    const r2 = runArgv('/bin/sh', ['-c', 'printf %s "$PATH"'], { encoding: 'utf8', env: { PATH: `${planted}:/usr/bin` }, roots: ['/usr'] });
+    assert.strictEqual(r2.stdout, ''); // the workspace root is honoured too
+  } finally { process.chdir(old); }
 });

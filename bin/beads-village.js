@@ -65,7 +65,7 @@ const env = trustedEnv({
 }, process.platform, { roots: [process.env.BEADS_WS] });
 const pythonPath = safePythonPath(process.env.PYTHONPATH);
 if (pythonPath) env.PYTHONPATH = pythonPath; else delete env.PYTHONPATH;
-if (!env.BEADS_WS) env.BEADS_WS = process.cwd();
+if (!env.BEADS_WS) { try { env.BEADS_WS = process.cwd(); } catch (e) { /* deleted CWD: the server falls back to its own */ } }
 
 const server = spawn(python.exe, ['-c', BOOTSTRAP, packageRoot], {
     stdio: ['pipe', 'pipe', 'inherit'],

@@ -31,29 +31,49 @@ function pathValue(env, platform) {
 //
 // shortcut: names are compared as text after realpath; a case-insensitive file system that spells a
 // directory in another case than the CWD (macOS) is not folded. Upgrade when someone hits it.
-const WIN_ABS = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
+const WIN_ABS = /^[A-Za-z]:[\\/]/; // a drive path; a UNC share is a network place, not a trusted one
+const WIN_VERBATIM = /^[\\/]{2}[?.][\\/]/; // \\?\C:\x and \\.\C:\x are C:\x
 const NODE_BIN = /(^|[\\/])node_modules[\\/]\.bin$/i;
+
+function safeCwd() { try { return process.cwd(); } catch (e) { return ''; } } // the CWD may have been deleted
 
 function flavor(platform) { return platform === 'win32' ? path.win32 : path.posix; }
 
 function isAbsolutePath(d, platform) {
-  return platform === 'win32' ? WIN_ABS.test(d) : d.startsWith('/');
+  return platform === 'win32' ? WIN_ABS.test(d.replace(WIN_VERBATIM, '')) : d.startsWith('/');
 }
 
 /** `p` as one comparable spelling: separators folded, `..` resolved, no trailing separator, lower case on Windows. */
 function norm(p, platform) {
   const fl = flavor(platform);
-  let n = fl.normalize(p);
-  while (/[\\/]$/.test(n) && fl.dirname(n) !== n) n = n.slice(0, -1);
-  return platform === 'win32' ? n.toLowerCase() : n;
+  let n;
+  if (platform === 'win32') {
+    // Windows drops trailing dots and spaces of a segment (`C:\repo.\tools` is `C:\repo\tools`)
+    n = fl.normalize(p.replace(WIN_VERBATIM, '').split(/[\\/]/).map((x) => (x === '.' || x === '..' ? x : x.replace(/[. ]+$/, ''))).join('\\')).toLowerCase();
+  } else {
+    n = fl.normalize(p).replace(/^\/+/, '/');
+  }
+  const sep = platform === 'win32' ? /\\$/ : /\/$/;
+  while (sep.test(n) && fl.dirname(n) !== n) n = n.slice(0, -1);
+  return n;
 }
 
-/** realpath when the file system is the one this process runs on, else the same as norm(). */
+/**
+ * realpath, one component at a time like the OS does it: a `..` after a symlink leads out of the link's target,
+ * not out of the link's parent (R14 break P3-2). Same as norm() when the file system is not this process's.
+ */
 function real(p, platform) {
-  if (platform === process.platform) {
-    try { return norm(fs.realpathSync(p), platform); } catch (e) { /* missing: nothing to find there */ }
+  if (platform !== process.platform) return norm(p, platform);
+  const fl = flavor(platform);
+  const { root } = fl.parse(p);
+  let cur = root;
+  for (const comp of p.slice(root.length).split(/[\\/]+/)) {
+    if (!comp || comp === '.') continue;
+    if (comp === '..') { cur = fl.dirname(cur); continue; }
+    const cand = fl.join(cur, comp);
+    try { cur = fs.realpathSync.native(cand); } catch (e) { cur = cand; }
   }
-  return norm(p, platform);
+  return norm(cur, platform);
 }
 
 function inside(child, parent, platform) {
@@ -80,7 +100,7 @@ function repoRoots(roots, home, platform) {
  * opts: cwd (default process.cwd()), roots (the workspace and other repo directories), home (default os.homedir()).
  */
 function trustedDirs(pathValue, platform = process.platform, opts = {}) {
-  const cwd = opts.cwd === undefined ? process.cwd() : opts.cwd;
+  const cwd = opts.cwd === undefined ? safeCwd() : opts.cwd;
   const home = opts.home === undefined ? os.homedir() : opts.home;
   const repo = repoRoots([cwd, ...(opts.roots || [])], home, platform);
   const delim = platform === 'win32' ? ';' : ':';
@@ -88,6 +108,7 @@ function trustedDirs(pathValue, platform = process.platform, opts = {}) {
   for (const raw of pathValue.split(delim)) {
     const d = platform === 'win32' ? raw.replace(/^"(.*)"$/, '$1') : raw;
     if (!d || d.includes('\0') || !isAbsolutePath(d, platform)) continue;
+    if (platform === 'win32' && d.replace(WIN_VERBATIM, '').slice(2).includes(':')) continue; // an alternate data stream
     const lexical = norm(d, platform);
     const r = real(d, platform);
     if (NODE_BIN.test(lexical) || NODE_BIN.test(r)) continue;
@@ -123,6 +144,8 @@ function findExecutable(name, env = process.env, platform = process.platform, op
       try {
         if (!fs.statSync(candidate).isFile()) continue;
         if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+        // a link in a trusted directory that leads into the repo is the repo's program (R14 break P3-4)
+        if (fs.lstatSync(candidate).isSymbolicLink() && trustedDirs(winPath.dirname(fs.realpathSync.native(candidate)), platform, opts).length === 0) continue;
         return candidate;
       } catch (e) { /* not here */ }
     }
@@ -137,7 +160,9 @@ function needsShell(file, platform = process.platform) {
 
 /** Run `file` with argv; returns the spawnSync result (status null on failure). */
 function runArgv(file, args, opts = {}) {
-  return spawnSync(file, args, { shell: false, windowsHide: true, ...opts });
+  // the child gets the PATH of trustedEnv, so a program it looks up by name is not the repo's (R14 break P2-1)
+  const { roots, env, ...rest } = opts;
+  return spawnSync(file, args, { shell: false, windowsHide: true, ...rest, env: trustedEnv(env || process.env, process.platform, { roots }) });
 }
 
 const PROBE = 'import sys; print(sys.version_info[0], sys.version_info[1])';

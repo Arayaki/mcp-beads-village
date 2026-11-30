@@ -87,7 +87,7 @@ def test_sync_cmds_import_first_then_flush():
 def test_actor_added_to_write_commands_only():
     b = BeadsBackend("/tmp", actor="agent-7")
     assert _nodb(b.build_cmd("update", "x-1", "--claim")) == [
-        "br", "update", "--claim", "--json", "--no-auto-import", "--actor=agent-7", "--", "x-1",
+        "br", "update", "--claim", "--json", "--no-auto-import", "--no-auto-flush", "--actor=agent-7", "--", "x-1",
     ]
     assert _nodb(b.build_cmd("list")) == ["br", "list", "--json"]
 

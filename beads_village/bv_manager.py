@@ -212,7 +212,7 @@ class BvManager:
                 capture_output=True,
                 text=True,
                 timeout=5,
-                cwd=str(self.workspace),
+                cwd=os.path.abspath(os.sep),  # never the workspace: `--version` needs nothing from it (R14 break P3-6)
                 env=trusted_env(workspace=str(self.workspace)),
             )
             if result.returncode == 0:

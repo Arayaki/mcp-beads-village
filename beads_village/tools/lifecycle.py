@@ -212,7 +212,7 @@ def _import_pending(backend):
     if refused:
         if refused.get("code") == "SYNC_CHECK_FAILED":
             return {"error": refused["error"],
-                    "hint": "The pending import cannot be checked. If beads.db is damaged run doctor(); if .beads/issues.jsonl "
+                    "hint": refused.get("hint") or "The pending import cannot be checked. If beads.db is damaged run doctor(); if .beads/issues.jsonl "
                     "is broken (conflict markers, bad lines) fix or revert it (git diff, git checkout); if br is too old "
                     "upgrade it; if BEADS_DIR is wrong fix it. Do not delete beads.db first: it can hold claims the JSONL lacks."}
         return refused["error"]

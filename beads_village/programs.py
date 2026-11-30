@@ -19,6 +19,11 @@ the table both sides are tested against: change one side, change the table, and 
 
 shortcut: names are compared as text after `realpath`; a case-insensitive file system that spells a directory
 in another case than the CWD (macOS, Windows through a symlink) is not folded, upgrade when someone hits it.
+Windows: a UNC share is not trusted at all; `\\\\?\\C:\\x` is read as `C:\\x`; trailing dots and spaces of a segment are
+dropped; an entry with a `:` after the drive is refused; 8.3 names (`REPO~1`) are only resolved where `realpath` can
+(on Windows itself), the table tests the lexical part.
+A link named like the program that leads into the repo is skipped (a developer whose `~/.cargo/bin/br` links into
+the project being served does not get that br; install it elsewhere).
 """
 
 import ntpath
@@ -27,8 +32,9 @@ import posixpath
 import re
 from typing import Iterable, List, Optional
 
-_WIN_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)")
-_NODE_BIN = re.compile(r"(^|[\\/])node_modules[\\/]\.bin$", re.IGNORECASE)
+_WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]")  # a drive path; a UNC share is a network place, not a trusted one
+_WIN_VERBATIM = re.compile(r"^[\\/]{2}[?.][\\/]")  # \\?\C:\x and \\.\C:\x are C:\x
+_NODE_BIN = re.compile(r"(^|[\\/])node_modules[\\/]\.bin\Z", re.IGNORECASE)
 
 
 def _is_windows(windows: Optional[bool]) -> bool:
@@ -38,8 +44,10 @@ def _is_windows(windows: Optional[bool]) -> bool:
 def _norm(p: str, windows: bool) -> str:
     """Absolute `p` as one comparable spelling: separators folded, `..` resolved, no trailing separator."""
     if windows:
-        return ntpath.normcase(ntpath.normpath(p))
-    return posixpath.normpath(p)
+        # Windows drops trailing dots and spaces of a segment (`C:\\repo.\\tools` is `C:\\repo\\tools`)
+        segs = [x if x in (".", "..") else x.rstrip(". ") for x in re.split(r"[\\/]", _WIN_VERBATIM.sub("", p))]
+        return ntpath.normcase(ntpath.normpath("\\".join(segs)))
+    return re.sub(r"^/+", "/", posixpath.normpath(p))
 
 
 def _real(p: str, windows: bool) -> str:
@@ -58,7 +66,7 @@ def _inside(child: str, parent: str, windows: bool) -> bool:
 
 
 def _is_absolute(d: str, windows: bool) -> bool:
-    return bool(_WIN_ABS.match(d)) if windows else d.startswith("/")
+    return bool(_WIN_ABS.match(_WIN_VERBATIM.sub("", d))) if windows else d.startswith("/")
 
 
 def _repo_roots(roots: Iterable[str], home: str, windows: bool) -> List[str]:
@@ -80,6 +88,8 @@ def _repo_roots(roots: Iterable[str], home: str, windows: bool) -> List[str]:
 def _trusted(d: str, repo: List[str], windows: bool) -> bool:
     if not d or "\0" in d or not _is_absolute(d, windows):
         return False
+    if windows and ":" in _WIN_VERBATIM.sub("", d)[2:]:
+        return False  # an alternate data stream (`C:\\x::$DATA`) or a device spelling
     lexical = _norm(d, windows)
     real = _real(d, windows)
     if _NODE_BIN.search(lexical) or _NODE_BIN.search(real):
@@ -103,7 +113,11 @@ def repo_roots_now(extra: Iterable[Optional[str]] = ()) -> List[str]:
     """The CWD, the workspace the server serves (`state.WS`, `BEADS_WS`) and `extra`."""
     from . import state
 
-    roots = [os.getcwd(), os.environ.get("BEADS_WS", ""), getattr(state, "WS", ""), *extra]
+    try:
+        cwd = os.getcwd()
+    except OSError:  # the CWD was deleted: the other roots still apply
+        cwd = ""
+    roots = [cwd, os.environ.get("BEADS_WS", ""), getattr(state, "WS", ""), *extra]
     return [r for r in roots if r]
 
 
@@ -136,13 +150,18 @@ def find_all(name: str, environ=None, workspace: Optional[str] = None, dirs: Opt
     windows = os.name == "nt"
     if dirs is None:
         dirs = trusted_dirs(environ.get("PATH", ""), repo_roots_now([workspace]), _home())
+    repo = _repo_roots(repo_roots_now([workspace]), _home(), windows)
     found: List[str] = []
     for d in dirs:
         for c in _candidates(name, windows, environ):
             p = os.path.join(d, c)
-            if os.path.isfile(p) and (windows or os.access(p, os.X_OK)):
-                found.append(p)
-                break
+            if not (os.path.isfile(p) and (windows or os.access(p, os.X_OK))):
+                continue
+            # a link in a trusted directory that leads into the repo is the repo's program (R14 break P3-4)
+            if os.path.islink(p) and not _trusted(os.path.dirname(os.path.realpath(p)), repo, windows):
+                continue
+            found.append(p)
+            break
     return found
 
 

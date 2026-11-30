@@ -105,7 +105,7 @@ Task done?
   - Ops cannot carry `intent` or `full`
 
 ### Issues
-- `add(title, desc?, typ?, pri?, tags?, parent?, deps?, ac?)` → `{id, t, p, typ, tags, warn?}` — Create issue; `ac` = acceptance checklist. `warn` = "Saved in the database, not yet in .beads/issues.jsonl": a `git pull` changed the JSONL while the issue was written, br refused to export over it, nothing was lost; call `sync()` (imports the pull, then exports)
+- `add(title, desc?, typ?, pri?, tags?, parent?, deps?, ac?)` → `{id, t, p, typ, tags, warn?}` — Create issue; `ac` = acceptance checklist. `warn` = "Saved in the database, not yet in .beads/issues.jsonl": a `git pull` changed the JSONL while the issue was written (or the export failed or timed out), br refused to export over it, nothing was lost and the issue is saved, so do not add it again; call `sync()` (imports the pull, then exports). `warn` also says when the link to `parent` was not saved
 - `assign(id, role, notify?)` → `{ok, id, role}` — Add a role label to an issue and notify the team. Leader only by convention (`init(leader=true)`; self-granted, not a security boundary). Refused with `NOT_OWNER` if the issue is claimed by another agent (use `reclaim`). Returns `error` if `br` fails
 - `ls(status?, limit?, offset?)` → issue list — Filter: open/closed/ready/in_progress/all
 - `show(id)` → full issue object — Get details
