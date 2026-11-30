@@ -228,7 +228,18 @@ Known limits:
   database", and halves the chunk; any other conflict fails closed; br previews at most 50 ids of
   a plan, so the check reads every row itself only above 50 renamed rows): the import is refused as `SYNC_CHECK_FAILED` with the first 20 ids and
   a hint to read `git diff`, `init` says the same, and nothing is imported until a
-  person acts. The village never
+  person acts. **br matches a JSONL row to a database row by `external_ref` as well as
+  by id** and names the database id as updated, so a row with a new id could change a held
+  issue (a template or tombstone is not listed, and the post-import undo cannot put it back:
+  R16 break P1-1). The import check therefore pairs every row with the database rows it can
+  mean: the row's id, and any row sharing its `external_ref`; the ids br's plan names are read
+  too (a held template is not in `br list`). A held id the plan names that no row explains
+  (br also matches a row whose content equals the issue's, e.g. a renamed id) is compared with
+  every row the database does not know: one that changes owner or status is a change to review,
+  and with no such row at all the import is refused. Limit: when br's plan preview is cut (more
+  than 50 updated rows) the plan names no ids, so a content-equal alias of a held row, without an
+  `external_ref`, is only caught by the post-import check (which puts a listed row back, not a
+  template). The village never
   passes `--force`. A pull that carries a newer edit of an issue that was closed (or changed) only locally
   reopens it on the next `sync()`: br's import takes the newer row, as it did before R14. `done` therefore
   says to call `sync()` before the session ends, so the close is in the JSONL before a pull can overwrite it. The imports left are

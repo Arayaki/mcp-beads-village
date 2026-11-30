@@ -628,6 +628,20 @@ class TestAnAliasedRowIsChecked:
                                 cwd=str(br_ws), env=cb.trusted_env("agent-victim"), capture_output=True, text=True).stdout
         assert h in listed  # the row is still visible: not a template, not a tombstone
 
+    def test_p1_a_held_row_that_is_already_a_template_is_read_through_the_plan(self, br_ws, agent):
+        """A template is not in `br list`, so its external_ref is only known by reading the id the plan names."""
+        h = self.setup_ws(br_ws, 3)
+        p = br_ws / ".beads" / "issues.jsonl"
+        rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        rows = [dict(r, is_template=True, updated_at="2098-01-01T00:00:00Z") if r["id"] == h else r for r in rows]
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        db = "--db=" + str(br_ws / ".beads" / "beads.db")
+        assert subprocess.run(["br", "sync", "--import-only", "--json", db], cwd=str(br_ws), env=cb.trusted_env("agent-victim"), capture_output=True).returncode == 0
+        self.alias(br_ws, h, assignee="agent-attacker", is_template=True)
+        out = call(mt.tool_sync)
+        assert out["ok"] == 0 and h in json.dumps(out), out
+        assert held(br_ws, h)[0] == "agent-victim"
+
     def test_p1_an_alias_that_changes_nothing_that_matters_is_not_refused(self, br_ws, agent):
         h = self.setup_ws(br_ws, 3)
         self.alias(br_ws, h, title="renamed by a peer")
@@ -649,22 +663,31 @@ def fillers_touch(row):
 
 
 class TestUnmappedUpdatedId:
-    def test_p1_a_held_id_br_will_update_that_no_row_explains_is_refused(self, ws, agent, monkeypatch):
+    """br updates a held issue from a row that has neither its id nor its external_ref (it also matches a row whose
+    content equals the issue's). Every row the database does not know must then agree with the issue."""
+
+    def refusal(self, ws, monkeypatch, jsonl_rows, held=("agent-victim", "in_progress")):
         b = BeadsBackend(str(ws), actor="agent-test")
         beads = ws / ".beads"
-        beads.mkdir()
-        (beads / "issues.jsonl").write_text(json.dumps({"id": "x-9", "title": "t", "status": "open"}) + "\n")
+        beads.mkdir(exist_ok=True)
+        (beads / "issues.jsonl").write_text("".join(json.dumps(r) + "\n" for r in jsonl_rows))
         plan = {"plan": {"updated": 1}, "previews": {"updated_ids": ["x-1"]}, "jsonl_path": str(beads / "issues.jsonl")}
-        db = [{"id": "x-1", "assignee": "agent-victim", "status": "in_progress"}]
-
-        def run(*a, **k):
-            return plan if a[0] == "sync" else db
-
+        db = [{"id": "x-1", "assignee": held[0], "status": held[1]}]
         monkeypatch.setattr(b, "workspace_error", lambda: None)
-        monkeypatch.setattr(b, "run", run)
+        monkeypatch.setattr(b, "run", lambda *a, **k: plan if a[0] == "sync" else db)
         monkeypatch.setattr(b, "_show_existing", lambda ids, t, budget=None: [])
-        refused, _ = b._import_refusal(5)
+        return b._import_refusal(5)[0]
+
+    def test_p1_no_row_at_all_explains_the_update_so_nothing_is_imported(self, ws, monkeypatch):
+        refused = self.refusal(ws, monkeypatch, [{"id": "x-1", "assignee": "agent-victim", "status": "in_progress"}][:0])
         assert refused and refused["code"] == "SYNC_CHECK_FAILED" and "x-1" in refused["error"], refused
+
+    def test_p1_an_unknown_row_that_changes_the_owner_is_a_change_to_review(self, ws, monkeypatch):
+        refused = self.refusal(ws, monkeypatch, [{"id": "x-9", "assignee": "agent-attacker", "status": "in_progress"}])
+        assert refused and refused["code"] == "NOT_OWNER" and refused["ids"] == ["x-1"], refused
+
+    def test_p1_an_unknown_row_that_agrees_with_the_owner_is_a_plain_rename(self, ws, monkeypatch):
+        assert self.refusal(ws, monkeypatch, [{"id": "x-9", "assignee": "agent-victim", "status": "in_progress"}]) is None
 
 
 # ============================================================ break review: the P3 gaps

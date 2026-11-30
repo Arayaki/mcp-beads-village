@@ -1074,13 +1074,25 @@ class BeadsBackend:
         unexplained = [i for i in sorted(wanted or ()) if i not in mapped and isinstance(have.get(i), dict)
                        and have[i].get("assignee") and have[i].get("status") not in ("closed", "tombstone")]
         if unexplained:
-            # br will update a held issue and no row of the JSONL can be matched to it (id or external_ref): what it
-            # will write is unknown, so nothing is imported
-            shown = [i for i in unexplained if _valid_id(i)][:20]
-            return {"error": f"cannot check the import: br would update claimed issues that no JSONL row explains ({', '.join(shown)}). "
-                    "Nothing was imported.", "code": "SYNC_CHECK_FAILED", "ids": shown,
-                    "hint": "A person reads `git diff .beads/issues.jsonl` (an `external_ref` shared by two rows?), then reverts it. "
-                    "The database and the owners are as they were."}, _NO_REVIEW
+            # br will update a held issue from a row that has neither its id nor its external_ref (br also matches a row
+            # whose content equals the issue's: a renamed id). Which row that is, is br's business, so every row the
+            # database does not know must agree with the held issue on owner and status, else it is a change to review.
+            orphans = [r for r in rows if r["id"] not in have]
+            if not orphans:
+                shown = [i for i in unexplained if _valid_id(i)][:20]
+                return {"error": f"cannot check the import: br would update claimed issues that no JSONL row explains ({', '.join(shown)}). "
+                        "Nothing was imported.", "code": "SYNC_CHECK_FAILED", "ids": shown,
+                        "hint": "A person reads `git diff .beads/issues.jsonl` (an `external_ref` shared by two rows?), then reverts it. "
+                        "The database and the owners are as they were."}, _NO_REVIEW
+            for tid in unexplained:
+                cur = have[tid]
+                for row in orphans:
+                    if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status") or row.get("is_template"):
+                        if tid not in changed:
+                            changed.append(tid)
+                        approved[tid] = (row.get("assignee") or "", row.get("status") or "")
+                        if row.get("is_template"):
+                            hidden_ok.add(tid)
         review = _Review(approved, frozenset(hidden_ok))  # what an `accept` vouches for, per id: `run_import` checks the result against it
         if not changed:
             return None, review
