@@ -348,6 +348,14 @@ def _live_bytes(conn: sqlite3.Connection) -> int:
     return pages * conn.execute("PRAGMA page_size").fetchone()[0]
 
 
+def _merge_index(conn: sqlite3.Connection) -> None:
+    """Merge the FTS segments (drops tombstones of evicted rows) and free the pages."""
+    if _fts_ok.get(_db_path()):
+        with conn:
+            conn.execute("INSERT INTO fts_chunks(fts_chunks) VALUES('optimize')")
+    conn.execute("PRAGMA incremental_vacuum").fetchall()
+
+
 def _enforce_caps(conn: sqlite3.Connection, keep: int) -> None:
     """Evict the oldest outputs (never `keep`) until there are at most
     MAX_OUTPUTS of them, their indexed size is within MAX_TOTAL_BYTES and the db
@@ -360,6 +368,11 @@ def _enforce_caps(conn: sqlite3.Connection, keep: int) -> None:
     ).fetchone()
     text_cap = MAX_TOTAL_BYTES
     live = _live_bytes(conn)
+    if live > MAX_DB_BYTES:
+        # Evicted rows stay in the FTS index as tombstones until segments merge, so `live`
+        # overstates what the outputs need. Merge first, then judge by the real ratio.
+        _merge_index(conn)
+        live = _live_bytes(conn)
     if live > MAX_DB_BYTES and total:
         text_cap = min(text_cap, int(total * MAX_DB_BYTES / live * 0.8))
     if total <= text_cap and count <= MAX_OUTPUTS:

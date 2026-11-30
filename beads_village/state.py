@@ -158,16 +158,16 @@ def agent_registry_dir() -> str:
     return safety.private_dir(_get_team_registry_dir(TEAM), under=base)
 
 
-def ws_data_dir() -> str:
+def ws_data_dir(ws: Optional[str] = None) -> str:
     """Private per-workspace runtime data (mail.db, context.db), kept OUTSIDE the repo.
 
     `<base>/.workspaces/<sha256(realpath WS)[:32]>/`. Runtime databases must not
     live in the working tree: a hostile repo could ship one (a pre-made schema
     with triggers) and the server would open it. The leading dot keeps the name
-    out of the team namespace (team names cannot start with `.`).
+    out of the team namespace (team names cannot start with `.`). `ws` defaults to the current workspace.
     """
     base = _base()
-    key = hashlib.sha256(os.path.realpath(WS).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    key = hashlib.sha256(os.path.realpath(ws or WS).encode("utf-8", "surrogatepass")).hexdigest()[:32]
     return safety.private_dir(os.path.join(base, ".workspaces", key), under=base)
 
 

@@ -290,6 +290,7 @@ def _may_match(pattern: str, plain: str) -> bool:
     the pattern's literal prefix and `plain/` must agree as far as the shorter goes. False means
     no match is possible, so the NFA is not run. (A hostile lock that starts with a wildcard has an
     empty prefix and still costs one NFA run: see THREAT-MODEL known limits.)"""
+    _compile(pattern)  # an invalid pattern raises here: the caller treats it as overlapping
     prefix, under = _literal_prefix(pattern), plain + "/"
     return under.startswith(prefix) or prefix.startswith(under)
 
@@ -471,11 +472,15 @@ def _reserve_batch(items: List[Tuple[str, dict]]) -> List[Outcome]:
         entries, truncated = _scan()
         if truncated:
             # Dead files count toward the limit too: remove them (we hold the lock) and look again.
-            # Only a directory that is full of LIVE locks stays closed.
-            _remove_dead(_scan(MAX_CLEANUP_FILES)[0], datetime.now())
-            entries, truncated = _scan()
-            if truncated:
-                raise TooManyLocks(_flood_message())
+            # Only a directory that is full of LIVE locks stays closed. One full read serves both
+            # the cleanup and the message.
+            everything, _ = _scan(MAX_CLEANUP_FILES)
+            gone: set = set()
+            _remove_dead(everything, datetime.now(), gone)
+            left = [e for e in everything if e.name not in gone]
+            if len(left) > MAX_LOCK_FILES:
+                raise TooManyLocks(_flood_message(left))
+            entries, _ = _scan()
         now = datetime.now()
         active = _active(entries, now)
         out: List[Outcome] = []
@@ -517,31 +522,33 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
     return kind == "ok", info
 
 
-def _remove_dead(entries: Iterable[_Entry], now: datetime) -> List[dict]:
+def _remove_dead(entries: Iterable[_Entry], now: datetime, gone: Optional[set] = None) -> List[dict]:
     """Delete expired lock files and long-dead unusable ones. The caller holds the lock.
-    Returns the records of the expired locks it removed."""
+    Returns the records of the expired locks it removed; `gone` (if given) collects the
+    names of every file removed."""
     removed: List[dict] = []
     for e in entries:
         if e.rec is not None:
             dead = e.rec["_exp"] < now
         else:
-            dead = time.time() - e.mtime > MAX_TTL + _SLACK
+            dead = abs(time.time() - e.mtime) > MAX_TTL + _SLACK  # a future mtime (tar -p, rsync -t) is no excuse
         if not dead:
             continue
         try:
             os.remove(e.path)
         except OSError:
             continue
+        if gone is not None:
+            gone.add(e.name)
         if e.rec is not None:
             removed.append(e.rec)
     return removed
 
 
-def _flood_message(top: int = 3) -> str:
+def _flood_message(entries: List[_Entry], top: int = 3) -> str:
     """Why the directory is closed, naming who holds the most lock files. Agent ids come from
     files a repo can ship, so only a valid id is shown (anything else is counted as one group)."""
     counts: Dict[str, int] = {}
-    entries, _ = _scan(MAX_CLEANUP_FILES)
     for e in entries:
         who = "(unreadable)"
         if e.rec is not None:

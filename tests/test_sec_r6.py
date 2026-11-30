@@ -351,6 +351,59 @@ class TestSinkUnit:
         assert [c[1] for c in calls] == ["list", "show", "create"]
 
 
+@needs_br
+class TestOwnerCheckAndWriteAreOneStep:
+    """Break-report P2-A: for defer/undefer/delete/dep add br has no --if-unchanged, so the
+    sink serialises show + write across village agents with one cross-process lock."""
+
+    def test_r6b_a_second_agent_waits_for_the_first_write_instead_of_reading_around_it(self, claimed):
+        import sqlite3
+        import threading
+
+        ws, _, _ = claimed
+        a, b = backend(ws, "agent-A"), backend(ws, "agent-B")
+        iid = make_issue(b, "race")
+        con = sqlite3.connect(str(ws / ".beads" / "beads.db"), timeout=0, isolation_level=None)
+        con.execute("BEGIN IMMEDIATE")  # a third party holds br's write lock for a while
+        out = {}
+        ta = threading.Thread(target=lambda: out.update(a=a.run("update", iid, "--claim")))
+        tb = threading.Thread(target=lambda: (time.sleep(0.4), out.update(b=b.run("defer", iid))))
+        ta.start(); tb.start()
+        time.sleep(1.5)
+        con.execute("COMMIT")
+        con.close()
+        ta.join(); tb.join()
+        after = show(ws, iid)
+        assert "error" not in out["a"], out["a"]
+        assert out["b"].get("code") == "NOT_OWNER", out["b"]
+        assert after["status"] == "in_progress" and after["assignee"] == "agent-A"
+
+    def test_r6b_the_owner_lock_is_held_around_show_and_write(self, ws):
+        import threading
+
+        calls = []
+        b = BeadsBackend(str(ws), actor="me")
+
+        def fake(cmd, **kw):
+            calls.append(cmd[1])
+            return MagicMock(returncode=0, stderr=b"", stdout=json.dumps([{"id": "x-1", "updated_at": "T"}]).encode())
+
+        with patch("subprocess.run", side_effect=fake):
+            with b._owner_lock():  # another village agent is between its show and its write
+                t = threading.Thread(target=lambda: b.run("defer", "x-1"))
+                t.start()
+                time.sleep(0.4)
+                assert calls == []  # we did not even read
+            t.join(5)
+        assert calls == ["show", "defer"]
+
+    def test_r6b_reads_do_not_take_the_owner_lock(self, ws):
+        b = BeadsBackend(str(ws), actor="me")
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stderr=b"", stdout=b"[]")):
+            with b._owner_lock():
+                assert b.run("list") == []
+
+
 # ============================================================ P3-1: whole-workspace lock
 
 
@@ -377,6 +430,13 @@ class TestWholeWorkspaceLock:
         assert reserve([p], ttl=60)["granted"] == [p]
 
 
+    @pytest.mark.parametrize("p", ["**|", "[!x]**", "**/[!x]", "*/*/*/*"])
+    def test_p31_known_limit_syntactic_check_only(self, ws, agent, p):
+        """Documented limit (THREAT-MODEL): the refusal is syntactic. These stay granted; the
+        quota (100 per agent), the 1 h ttl and advisory locks bound them."""
+        assert reserve([p], ttl=60)["granted"] == [p]
+
+
 # ============================================================ P3-2: store disk cap
 
 
@@ -397,6 +457,24 @@ class TestStoreDiskCap:
         on_disk = os.path.getsize(path) + (os.path.getsize(path + "-wal") if os.path.exists(path + "-wal") else 0)
         assert on_disk <= 6_000_000 + 2 * 500_000, on_disk  # the documented worst case
         assert cs._db().execute("SELECT COUNT(*) FROM outputs").fetchone()[0] > 3  # recent outputs stay
+
+    def test_p32_history_is_not_lost_to_fts_tombstones(self, ws, agent, monkeypatch):
+        """Break-report P2-B: evicted rows stay in the FTS index until a merge, so `live` looks
+        full. The store must merge (optimize) before it shrinks the text cap."""
+        import random
+
+        monkeypatch.setattr(cs, "MAX_TOTAL_BYTES", 3_000_000)
+        monkeypatch.setattr(cs, "MAX_DB_BYTES", 8_000_000)
+        monkeypatch.setattr(cs, "MAX_WAL_BYTES", 500_000)
+        monkeypatch.setattr(cs, "MAX_STORE_BYTES", 300_000)
+        rnd = random.Random(7)
+        words = ["".join(rnd.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(rnd.randint(3, 9))) for _ in range(4000)]
+        for i in range(90):
+            cs.store("x", "\n".join(" ".join(rnd.choice(words) for _ in range(12)) for _ in range(2200)))
+            if i > 30:  # steady state: the newest outputs fill about the text cap
+                n = cs._db().execute("SELECT COUNT(*) FROM outputs").fetchone()[0]
+                assert n >= 5, (i, n)
+        assert cs._live_bytes(cs._db()) <= 8_000_000 * 1.1
 
     def test_p32_the_wal_file_is_limited(self, ws, agent, monkeypatch):
         monkeypatch.setattr(cs, "MAX_TOTAL_BYTES", 4_000_000)
@@ -457,6 +535,30 @@ class TestLockFlood:
         assert len(list((ws / ".reservations").glob("*.json"))) == 30  # live locks are never removed
 
 
+    def test_r6b_unusable_files_with_a_future_mtime_do_not_lock_the_directory_for_good(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(res, "MAX_LOCK_FILES", 20)
+        d = ws / ".reservations"
+        d.mkdir()
+        from beads_village.helpers import path_hash
+
+        future = time.time() + 10 * 365 * 86400
+        for i in range(30):
+            f = d / f"{path_hash(f'junk{i}')}.json"
+            f.write_text("not json")
+            os.utime(f, (future, future))
+        assert reserve(["a.py"])["granted"] == ["a.py"]
+
+    def test_r6b_a_flooded_reserve_scans_the_directory_once(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(res, "MAX_LOCK_FILES", 20)
+        for i in range(30):
+            forge(ws, i, "agent-live")
+        calls = []
+        real = res._scan
+        monkeypatch.setattr(res, "_scan", lambda *a, **k: calls.append(a) or real(*a, **k))
+        reserve_text(["a.py"])
+        assert len(calls) == 2  # the first (truncated) look, then one full read for cleanup and the message
+
+
 # ============================================================ P3-4: scan cost
 
 
@@ -478,6 +580,11 @@ class TestScanCost:
     def test_p34_prefix_skip_never_changes_the_answer(self, plain, pattern, want):
         assert res.paths_overlap(plain, pattern) is want
         assert res.paths_overlap(pattern, plain) is want
+
+    def test_r6b_an_invalid_pattern_still_counts_as_overlapping(self):
+        """The prefix skip must not hide a pattern that cannot be compiled (cannot rule it out)."""
+        assert res.paths_overlap("aba", "b[!a-*/]") is True
+        assert res.paths_overlap("zzz", "b[z-a]") is True
 
     def test_p34_compiled_patterns_stay_cached_across_a_full_directory(self):
         assert res._compile.cache_info().maxsize >= 2 * res.MAX_LOCK_FILES

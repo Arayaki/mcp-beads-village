@@ -21,12 +21,15 @@ here and not at each call site:
   beats the first two and `workspace_error` refuses the third (P2-1).
 * `BeadsBackend.run` is the one write sink. A command that changes an existing
   issue (`_OWNED`) first reads it fresh and refuses unless this agent owns it
-  (`safety.assert_owner`), so no tool can skip the owner rule (C-02, P2-2).
+  (`safety.assert_owner`), so no tool can skip the owner rule (C-02, P2-2). The read and the
+  write run under one cross-process lock (`_owner_lock`), and update/close also carry
+  `--if-unchanged`.
 
 Callers keep passing a flat token list (`run("update", id, "--claim")`):
 leading non-dash tokens after the command are its positionals.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -374,14 +377,21 @@ class BeadsBackend:
                 return {"error": bad, "code": "UNSAFE_WORKSPACE"}
             guarded = _OWNED.get(key)
             if guarded is not None:
-                token, err = self._check_owner(key, pos[guarded], t)
-                if err:
-                    return err
-                # The write must hit the issue we just checked: br refuses it if the
-                # issue changed since (a caller's own --if-unchanged is kept).
-                if key in _CONDITIONAL and token and not _has_flag(cmd, "--if-unchanged="):
-                    cmd = self._build(*args, "--if-unchanged", token)[1]
+                # Read, check and write as one step among village agents: br has no
+                # --if-unchanged for defer, undefer, delete and dep add, so without this lock
+                # another agent's claim could land while our write waits for br's own DB lock.
+                with self._owner_lock(t):
+                    token, err = self._check_owner(key, pos[guarded], t)
+                    if err:
+                        return err
+                    # For update/close the write is also tied to the issue we just checked: br
+                    # refuses it if the issue changed since (a caller's own token is kept).
+                    if key in _CONDITIONAL and token and not _has_flag(cmd, "--if-unchanged="):
+                        cmd = self._build(*args, "--if-unchanged", token)[1]
+                    return self._exec(cmd, t, unwrap, report_nonzero)
             return self._exec(cmd, t, unwrap, report_nonzero)
+        except safety.LockTimeout:
+            return {"error": "lock busy, try again", "code": "LOCK_BUSY"}
         except ArgError as e:
             return {"error": str(e), "code": "INVALID_ARGUMENT"}
         except subprocess.TimeoutExpired:
@@ -390,6 +400,16 @@ class BeadsBackend:
             return {"error": f"br CLI not found. {INSTALL_HINT}"}
         except Exception as e:
             return {"error": str(e)[:100]}
+
+    @contextlib.contextmanager
+    def _owner_lock(self, timeout: float = 30.0):
+        """One cross-process lock per workspace database, outside the repo (`ws_data_dir`),
+        held across an owner read and its write. Same-user `br` run by hand ignores it."""
+        from . import state
+
+        path = os.path.join(state.ws_data_dir(self.working_dir), "owner.lock")
+        with safety.file_lock(path, timeout):
+            yield
 
     def _check_owner(self, key: Tuple[str, ...], ids: List[str], t: float) -> Tuple[Optional[str], Optional[dict]]:
         """Read `ids` fresh and apply the owner rule. Returns (token, None) when the
