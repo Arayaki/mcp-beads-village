@@ -68,3 +68,30 @@ def test_registry_dirs_come_from_team_dir(ws, agent, monkeypatch):
     assert lc.register_agent() is True
     assert seen == ["test-team"]
     assert stat.S_IMODE(os.stat(os.path.join(st.BEADS_VILLAGE_BASE, "test-team")).st_mode) == 0o700
+
+
+@pytest.mark.asyncio
+async def test_dashboard_shows_the_locks_the_server_writes(ws, agent, monkeypatch):
+    """L1 writes `expires` as an ISO string, the dashboard (L3) used to read only numbers:
+    every lock was skipped (before L3's hardening the panel showed an error)."""
+    from textual.widgets import Static
+
+    from beads_village.dashboard import app as dash
+    from beads_village.tools.reservations import tool_reserve
+
+    r = json.loads(await tool_reserve({"paths": ["src/a.py"], "ttl": 300}))
+    assert r["granted"]
+    (ws / ".reservations" / "old-style.json").write_text(
+        json.dumps({"path": "src/b.py", "agent": "agent-b", "expires": __import__("time").time() + 200})
+    )
+    (ws / ".reservations" / "gone.json").write_text(
+        json.dumps({"path": "src/c.py", "agent": "agent-c", "expires": "2001-01-01T00:00:00"})
+    )
+    app = dash.BeadsVillageDashboard(workspace=str(ws))
+    monkeypatch.setattr(dash.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no br")))
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause()
+        await app.load_locks()
+        text = app.query_one("#locks-content", Static).render().plain
+    assert "a.py" in text and "agent-test" in text and "b.py" in text  # ISO and epoch both
+    assert "c.py" not in text  # expired

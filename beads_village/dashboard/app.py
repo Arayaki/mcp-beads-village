@@ -1116,16 +1116,17 @@ class BeadsVillageDashboard(App):
                 return
             
             content = []
-            now = datetime.now().timestamp()
+            now = datetime.now()
             
             for lock_file in sorted(locks_dir.glob('*.json'))[:200]:
                 lock = safety.load_json_dict(str(lock_file), _MAX_LEGACY_BYTES)
                 if lock is None:
                     continue
-                expires = lock.get('expires', 0)
-                if isinstance(expires, bool) or not isinstance(expires, (int, float)) or not math.isfinite(expires):
+                # The server writes an ISO string (reservations.py); old/other writers an epoch.
+                expires = safety.parse_ts(lock.get('expires'))
+                if expires is None:
                     continue
-                ttl = int(max(min(expires - now, 10**9), -1))
+                ttl = int(max(min((expires - now).total_seconds(), 10**9), -1))
                 if ttl < 0:
                     continue  # Expired
                 
