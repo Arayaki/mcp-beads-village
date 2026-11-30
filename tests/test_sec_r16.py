@@ -311,7 +311,7 @@ class TestDocsListEveryWarnTool:
         assert "`done`" in text and "`assign`" in text and "`reclaim`" in text and "before the session ends" in text
 
     def test_p32_agents_lite_says_every_write_tool(self):
-        assert "done" in doc("AGENTS-LITE.md").split("sync(accept?)")[1].split("\n")[0]
+        assert "done" in doc("AGENTS-LITE.md").split("sync(accept?, digest?)")[1].split("\n")[0]
 
 
 # ============================================================ P3-3: JSONL-only id, the threshold is true

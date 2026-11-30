@@ -224,7 +224,7 @@ class TestRefusalsSayWhy:
         out = call(mt.tool_sync)
         step = out["results"][0]
         assert out["ok"] == 0 and step["ok"] is False, out
-        assert "git diff" in step["hint"] and "doctor()" in step["hint"], step
+        assert step["hint"] == cb._CONFIG_HINT and "git diff" in step["hint"] and "doctor()" in step["hint"], step  # the file or the database
         assert "CONFIG_ERROR" in step["err"] and len(step["err"]) > len("cannot check the import: CONFIG_ERROR"), step
         assert "EXT-9" not in json.dumps(step)  # never br's own text: it can quote a peer's row
         still_held(br_ws, h)
@@ -247,7 +247,7 @@ class TestRefusalsSayWhy:
         p, rows = rows_of(br_ws)
         write_lines(br_ws, [json.dumps(r) for r in rows] + [json.dumps(rows[0])])  # duplicate id
         step = call(mt.tool_sync)["results"][0]
-        assert "line" in step["err"] and "git diff" in step["hint"], step
+        assert "line" in step["err"] and step["hint"] == cb._READ_THE_DIFF, step  # a line number: the file is at fault
 
 
 # ============================================================ P3-3: the six guards that no test pinned
