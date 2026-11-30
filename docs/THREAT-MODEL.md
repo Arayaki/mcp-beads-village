@@ -90,7 +90,11 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    common dir, that gitdir sits in `<common>/worktrees/`, and its `gitdir` file
    points back at this `.git`. A hostile checkout cannot forge the other side. The
    forced `--db` then names the target, and the owner lock is keyed by that
-   database. Everything else is refused with a hint to set `BEADS_DIR`.
+   database. Everything else is refused with a hint to set `BEADS_DIR`. Residual: a
+   worktree that was deleted without `git worktree remove` leaves its record in the
+   common dir, and a new checkout at the same path passes the proof (it is the same
+   repository by git's own definition); a main checkout made with
+   `--separate-git-dir` is refused (set `BEADS_DIR`).
 10. **Never run what the repo ships.** No binary under the workspace is
    executed (`bv` comes from PATH or an explicit env var set by the client), and the launcher must not put
    the workspace first on `sys.path`.
@@ -110,7 +114,8 @@ Known limits:
   flow do guard the import: `br sync --reconcile --dry-run` names the JSONL and
   the rows br would update, and the import is refused when a newer row changes
   the assignee or status of an issue somebody holds (checked under the owner lock,
-  nothing imported). The refusal names the ids; until a person imports or reverts
+  nothing imported). The rows are the ones br itself lists as updated (when br cuts
+  the list at 50, every row is compared): the guard does not judge timestamps. The refusal names the ids; until a person imports or reverts
   the JSONL, br answers `SYNC_CONFLICT` to every read.
   `create --deps blocks:<id>` adds a dependency to an issue another agent owns and
   is not guarded.
@@ -122,17 +127,22 @@ Known limits:
   refused, and so is `.`. That closes `**/[a-z]*`, `**/*.*`, `**[/]*`, `**` + U+200B and the
   rest of their family, at the cost of `**/*.py` (use `src/**/*.py`). Lock files
   read from disk go through the same rule. What stays: a lock on a big literal
-  directory (`src`), and a one-segment glob such as `*` still conflicts with other
-  globs (the glob-glob test compares literal prefixes only). Bounded by 100 per
+  directory (`src`), and a one-segment glob (`*`, `*.md`) names top-level entries only, so it
+  conflicts with other one-segment globs and plain top-level names, not with
+  patterns below a directory. Locks granted before round 8 with a refused shape
+  (`**/*.py`) are no longer enforced after the upgrade: re-reserve them as
+  `src/**/*.py`. Bounded by 100 per
   agent, ttl 1 hour, advisory.
 - **More than 1000 live lock files** (about 11 agent ids at the quota of 100, or a
   hostile repo) close `reserve` until files expire (at most 1 hour). Expired files
   (and unusable ones older than an hour by mtime, past or future) are removed
-  first, and so are locks older than 10 minutes whose agent is not alive in the
-  registry (a forged id nobody can `release()`); the rule applies only to a
-  flooded directory, and only when this agent is in the registry itself. The error
-  names the agent ids holding the most. A real agent that has not been seen for 5
-  minutes loses locks older than 10 minutes in that case. Reads work. A rejected
+  first, and so are unusable files and locks older than 10 minutes whose agent the
+  registry has not seen within the last hour (a forged id nobody can `release()`;
+  no lock outlives an hour, so a quiet real agent keeps its locks). The rule applies
+  only to a flooded directory, and only when this agent is in the registry itself.
+  Residual: forged locks under the id of a real agent that is registered stay until
+  they expire, and only that agent can `release()` them. The error names the agent
+  ids holding the most. Reads work. A rejected
   `reserve` reads the directory once (20 000 files: about 0.8 s under the lock).
 - **Lock scan cost.** A lock whose literal prefix matches the requested path (or
   that starts with a wildcard) is matched by a small automaton, with a lazy

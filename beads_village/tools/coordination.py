@@ -13,6 +13,7 @@ from typing import Optional
 
 from .. import state as _state
 from ..agent_registry import get_registry
+from ..cli_backend import error_hint
 from ..helpers import j
 from ..state import AGENT, S
 from .lifecycle import br
@@ -120,7 +121,7 @@ async def tool_reclaim(args: dict) -> str:
 
         r = await br("coordination", "status", *snap, *policy)
         if isinstance(r, dict) and r.get("error"):
-            return j({"error": r["error"], "hint": "Run 'doctor' to check workspace health."})
+            return j({"error": r["error"], "hint": error_hint(r, "Run 'doctor' to check workspace health.")})
 
         claims = r.get("claims", []) if isinstance(r, dict) else []
 
@@ -168,7 +169,7 @@ async def tool_reclaim(args: dict) -> str:
             {
                 "ok": 0,
                 "error": r["error"],
-                "hint": "The claim changed or became active again. Run reclaim() to refresh.",
+                "hint": error_hint(r, "The claim changed or became active again. Run reclaim() to refresh."),
             }
         )
 

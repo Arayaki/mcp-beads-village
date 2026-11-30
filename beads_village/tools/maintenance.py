@@ -10,7 +10,7 @@ from .. import state as _state
 from ..state import AGENT, S
 from ..agent_registry import get_registry, safe_heartbeat
 from ..helpers import j
-from ..cli_backend import _json_error_message, trusted_env
+from ..cli_backend import UNSAFE_HINT, _json_error_message, error_hint, trusted_env
 from .lifecycle import _get_backend, br
 from .reservations import cleanup_expired_reservations, get_active_reservations
 
@@ -175,7 +175,7 @@ async def tool_doctor(args: dict) -> str:
         timeout=REPAIR_TIMEOUT if repair else 30.0, unwrap=False, report_nonzero=True,
     )
     if isinstance(r, dict) and r.get("error"):
-        return j({"ok": 0, "error": r["error"]})
+        return j({"ok": 0, "error": r["error"], **({"hint": UNSAFE_HINT} if error_hint(r, "") else {})})
     if verbose or (isinstance(r, dict) and "output" in r):
         return j(r)
     out = _compact_doctor(r)
@@ -207,7 +207,7 @@ async def tool_sync(_args: dict) -> str:
     results = []
     bad = backend.workspace_error()
     if bad:
-        return j({"ok": 0, "results": [{"ok": False, "cmd": "sync", "err": bad}]})
+        return j({"ok": 0, "results": [{"ok": False, "cmd": "sync", "err": bad}], "hint": UNSAFE_HINT})
     for cmd in backend.sync_cmds():
         try:
             if "--import-only" in cmd:
@@ -254,6 +254,7 @@ async def tool_status(args: dict) -> str:
         open_count = lst["total"]
     else:
         open_count = len(lst) if isinstance(lst, list) else 0
+    unsafe = error_hint(lst, "") and lst  # a refused workspace must not look like an empty one
 
     reservations = get_active_reservations()
 
@@ -271,6 +272,8 @@ async def tool_status(args: dict) -> str:
         "min": round(mins, 1),
         "done": S.done,
     }
+    if unsafe:
+        result["error"], result["hint"] = unsafe["error"], UNSAFE_HINT
 
     if include_agents:
         all_agents = get_active_agents()

@@ -336,6 +336,10 @@ def paths_overlap(a: str, b: str) -> bool:
             return _may_match(b, a) and glob_overlaps_plain(b, a)
     except ValueError:
         return True
+    # A one-segment glob (`*`, `*.md`, `s*`) names top-level entries only, as against a plain path (it never
+    # matches `src/a.py`), so it cannot touch a pattern that goes below a directory.
+    if ("/" in a) != ("/" in b):
+        return False
     pa, pb = _literal_prefix(a), _literal_prefix(b)
     return pa.startswith(pb) or pb.startswith(pa)
 
@@ -542,7 +546,8 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
 
 
 def _live_agents() -> Optional[set]:
-    """Ids of the agents the registry says are alive (any team), or None when it cannot vouch:
+    """Ids of the agents the registry has seen within MAX_TTL (any team: no lock outlives that, so a
+    quiet agent keeps its locks), or None when it cannot vouch:
     we are not in it ourselves (not registered, or the registry is unreadable), so an empty answer
     would mean nothing and no lock may be judged by it."""
     try:
@@ -551,7 +556,7 @@ def _live_agents() -> Optional[set]:
         return None
     if not any(a.agent_id == AGENT for a in agents):
         return None
-    return {a.agent_id for a in agents if a.is_online} | {AGENT}
+    return {a.agent_id for a in agents if 0 <= time.time() - a.last_seen < MAX_TTL} | {AGENT}
 
 
 def _remove_dead(
@@ -562,7 +567,8 @@ def _remove_dead(
     collects the names of every file removed.
 
     `live` is given only for a flooded directory (`_live_agents`): there a lock is also dead when
-    its agent is not alive and the file is older than ORPHAN_AGE. A repo can ship thousands of
+    its agent has not been seen by the registry within MAX_TTL and the file is older than ORPHAN_AGE
+    (an unusable file has no agent: it is dead at that age too). A repo can ship thousands of
     locks that say they are live for an hour under agent ids that do not exist; nobody can
     release() those, so they would close the directory for up to an hour (P3-4)."""
     removed: List[dict] = []
@@ -573,7 +579,8 @@ def _remove_dead(
             if not dead and live is not None and e.rec["agent"] not in live:
                 dead = orphan = abs(time.time() - e.mtime) > ORPHAN_AGE
         else:
-            dead = abs(time.time() - e.mtime) > MAX_TTL + _SLACK  # a future mtime (tar -p, rsync -t) is no excuse
+            # a future mtime (tar -p, rsync -t) is no excuse; in a flooded directory nobody owns an unusable file
+            dead = abs(time.time() - e.mtime) > (ORPHAN_AGE if live is not None else MAX_TTL + _SLACK)
         if not dead:
             continue
         try:
@@ -603,8 +610,8 @@ def _flood_message(entries: List[_Entry], top: int = 3) -> str:
     held = ", ".join(f"{who} ({n} files)" for who, n in worst)
     return (
         f"too many lock files in .reservations ({len(entries)}); most are held by {held}. "
-        "The holders can release() them. Expired locks, and locks older than 10 minutes of agents that are "
-        "not registered, are removed automatically."
+        "The holders can release() them. Expired locks, and locks older than 10 minutes of agents the "
+        "registry has not seen for an hour, are removed automatically."
     )
 
 

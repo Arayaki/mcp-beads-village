@@ -164,7 +164,7 @@ async def tool_assign(args: dict) -> str:
         return j(
             {
                 "error": issue["error"],
-                "hint": f"Issue '{issue_id}' not found. Use 'ls' to see available issues.",
+                "hint": error_hint(issue, f"Issue '{issue_id}' not found. Use 'ls' to see available issues."),
             }
         )
 
@@ -174,7 +174,7 @@ async def tool_assign(args: dict) -> str:
             {
                 "ok": 0,
                 "error": r["error"],
-                "hint": f"Could not label '{issue_id}' with role '{role}'. Nothing was assigned.",
+                "hint": error_hint(r, f"Could not label '{issue_id}' with role '{role}'. Nothing was assigned."),
             }
         )
 
@@ -215,7 +215,7 @@ async def tool_ls(args: dict) -> str:
             return j(
                 {
                     "error": r["error"],
-                    "hint": "Try running 'sync' to fetch latest state, or 'doctor' to fix issues",
+                    "hint": error_hint(r, "Try running 'sync' to fetch latest state, or 'doctor' to fix issues"),
                 }
             )
 
@@ -265,7 +265,7 @@ async def tool_ls(args: dict) -> str:
         return j(
             {
                 "error": r["error"],
-                "hint": "Try running 'doctor' to fix database issues, or 'init' to initialize workspace",
+                "hint": error_hint(r, "Try running 'doctor' to fix database issues, or 'init' to initialize workspace"),
             }
         )
 
@@ -320,7 +320,7 @@ async def tool_show(args: dict) -> str:
         return j(
             {
                 "error": r["error"],
-                "hint": f"Issue '{issue_id}' not found. Use 'ls' to list available issues.",
+                "hint": error_hint(r, f"Issue '{issue_id}' not found. Use 'ls' to list available issues."),
             }
         )
 
@@ -378,10 +378,10 @@ async def tool_update(args: dict) -> str:
             return j(
                 {
                     "error": r["error"],
-                    "hint": "Use reclaim() if the owner is gone. After a restart set BEADS_AGENT to keep your id.",
+                    "hint": error_hint(r, "Use reclaim() if the owner is gone. After a restart set BEADS_AGENT to keep your id."),
                 }
             )
-        return j({"error": r["error"], "hint": f"Use 'show {issue_id}' to check the task."})
+        return j({"error": r["error"], "hint": error_hint(r, f"Use 'show {issue_id}' to check the task.")})
 
     shown = await br("show", issue_id)
     issue = shown[0] if isinstance(shown, list) and shown else shown

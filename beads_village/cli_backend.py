@@ -580,7 +580,7 @@ class BeadsBackend:
         owner rule has to be applied to what it would write: a JSONL row newer than the database
         row (br's rule) that changes the assignee or status of an issue somebody holds. Fails
         closed: a plan that cannot be read refuses the import. br's own `--reconcile --dry-run`
-        names the file and the rows it would update; the file is then read here."""
+        names the file and the rows it would update; the file is then read here for the assignee and status."""
         bad = self.workspace_error()
         if bad:
             return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}
@@ -613,10 +613,9 @@ class BeadsBackend:
                 continue
             if not cur.get("assignee") or cur.get("status") in ("closed", "tombstone"):
                 continue  # nobody holds it
-            newer = safety.parse_ts(row.get("updated_at"))
-            old = safety.parse_ts(cur.get("updated_at"))
-            if newer is None or (old is not None and newer <= old):
-                continue  # br keeps the database row
+            # br's own plan (`wanted`) says which rows it will write. "Newer than the database row" is not
+            # re-derived here: br and Python read timestamps differently (nanoseconds, >64 characters, `UTC`,
+            # `:60`). Only when the preview was cut (wanted is None) is every row compared, whatever its age.
             if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status"):
                 if row["id"] not in changed:
                     changed.append(row["id"])

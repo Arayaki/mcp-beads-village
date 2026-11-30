@@ -85,6 +85,23 @@ class TestWholeWorkspaceStructural:
                 assert not res.paths_overlap(n, probe), (p, n, probe)
         assert allowed > 200  # the generator does reach the allowed side
 
+    @pytest.mark.parametrize("held", ["*", "*.md", "?", "[a-z]", "s*"])
+    def test_p31_break_review_a_one_segment_glob_does_not_block_other_globs(self, ws, agent, monkeypatch, held):
+        """R8 break P2-2: the glob-vs-glob test compared literal prefixes, and `*` has none."""
+        assert reserve([held], ttl=60)["granted"] == [held]
+        monkeypatch.setattr(res, "AGENT", "agent-bob")
+        out = reserve(["src/**", "docs/**/*.md", "lib/*/x.py", "src/a.py"], ttl=60)
+        assert out["conflicts"] == [] and len(out["granted"]) == 4
+
+    def test_p31_break_review_two_one_segment_globs_still_conflict(self, ws, agent, monkeypatch):
+        assert reserve(["*.md"], ttl=60)["granted"] == ["*.md"]
+        monkeypatch.setattr(res, "AGENT", "agent-bob")
+        assert reserve(["*.md"], ttl=60)["conflicts"]
+        assert reserve(["src/*/x.py"], ttl=60)["granted"] == ["src/*/x.py"]
+        assert reserve(["src/**"], ttl=60)["conflicts"] == []
+        monkeypatch.setattr(res, "AGENT", "agent-carol")
+        assert reserve(["src/a/*"], ttl=60)["conflicts"]  # two multi-segment globs: prefixes still compared
+
     @pytest.mark.parametrize("p", ["**", "**/*.py", "*/x", ".", "**/[a-z]*"])
     def test_p31_a_forged_lock_file_with_such_a_pattern_blocks_nobody(self, ws, agent, p):
         forge(ws, 0, "agent-mallory", path=p)
@@ -186,6 +203,42 @@ class TestSyncImportOwnerRule:
         tamper(ws, mine, assignee="agent-attacker", updated_at="2000-01-01T00:00:00Z")
         assert imported(sync())["ok"] is True
         assert show(ws, mine)["assignee"] == "agent-victim"
+
+    @pytest.mark.parametrize("how", ["long_fraction", "padded", "zone_name", "leap_second", "one_ns_more"])
+    def test_p32_break_review_odd_timestamps_cannot_hide_a_change(self, synced, how):
+        """R8 break P1-1: br reads these timestamps as newer, Python's parser did not. The guard
+        now trusts br's own plan for which rows it writes."""
+        ws, mine, _ = synced
+        p = ws / ".beads" / "issues.jsonl"
+        row = next(json.loads(line) for line in p.read_text().splitlines() if json.loads(line)["id"] == mine)
+        stamp = {
+            "long_fraction": "2099-01-01T00:00:00." + "0" * 70 + "Z",
+            "padded": " " * 60 + "2099-01-01T00:00:00Z",
+            "zone_name": "2099-01-01T00:00:00 UTC",
+            "leap_second": "2099-01-01T23:59:60Z",
+            "one_ns_more": row["updated_at"][:-2] + str((int(row["updated_at"][-2]) + 1) % 10) + "Z",
+        }[how]
+        tamper(ws, mine, assignee="agent-attacker", updated_at=stamp)
+        out = sync()
+        assert held(ws, mine)[0] == "agent-victim", (how, out)
+
+    def test_p32_when_the_plan_preview_is_cut_every_row_is_compared(self, synced, monkeypatch):
+        """More than 50 updated rows: br lists 50 ids, so the guard compares every row."""
+        ws, mine, _ = synced
+        v = backend(ws, "agent-victim")
+        for i in range(55):
+            make_issue(v, f"bulk {i}")
+        flush(ws)
+        p = ws / ".beads" / "issues.jsonl"
+        rows = [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+        for r in rows:
+            r["updated_at"] = "2099-01-01T00:00:00Z"
+            if r["id"] == mine:
+                r["assignee"] = "agent-attacker"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        out = sync()
+        assert imported(out)["ok"] is False and mine in json.dumps(out)
+        assert held(ws, mine)[0] == "agent-victim"
 
     def test_p32_the_other_import_path_is_guarded_too(self, synced):
         ws, mine, _ = synced
@@ -413,6 +466,38 @@ class TestForgedLiveFlood:
         age(ws, 30 * 60)
         assert "zz0 (30 files)" in reserve_text(["a.py"])
 
+    def test_p34_break_review_unusable_files_are_cleared_in_a_flood_too(self, ws, agent):
+        register(agent)
+        d = ws / ".reservations"
+        d.mkdir()
+        for i in range(30):
+            (d / f"{helpers.path_hash(f'junk{i}')}.json").write_text("{}")
+        age(ws, 11 * 60)
+        assert reserve(["a.py"])["granted"] == ["a.py"]
+
+    def test_p34_break_review_a_flood_of_forged_whole_workspace_locks_is_cleared(self, ws, agent):
+        register(agent)
+        for i in range(30):
+            forge(ws, i, "zz0", ttl=3000, path="**")
+        age(ws, 11 * 60)
+        assert reserve(["a.py"])["granted"] == ["a.py"]
+
+    def test_p34_break_review_a_quiet_but_known_agent_keeps_its_lock_in_a_flood(self, ws, agent):
+        """Seen 10 minutes ago, lock 11 minutes old: not online, but no lock outlives an hour."""
+        from beads_village.agent_registry import get_registry
+
+        register(agent)
+        register("agent-quiet")
+        f = get_registry(st.WS)._dir() + "/agent-quiet.json"
+        t = time.time() - 600
+        os.utime(f, (t, t))
+        forge(ws, 99, "agent-quiet", ttl=3000, path="keep.py")
+        for i in range(30):
+            forge(ws, i, "zz0", ttl=3000)
+        age(ws, 11 * 60)
+        assert reserve(["a.py"])["granted"] == ["a.py"]
+        assert [r["path"] for r in res.get_active_reservations() if r["agent"] == "agent-quiet"] == ["keep.py"]
+
     def test_p34_cleanup_also_clears_it(self, ws, agent):
         register(agent)
         for i in range(30):
@@ -433,7 +518,7 @@ class TestForgedLiveFlood:
         register(agent)
         for i in range(30):
             forge(ws, i, "zz0", ttl=3000)
-        assert "not registered" in reserve_text(["a.py"]) or "10 minutes" in reserve_text(["a.py"])
+        assert "10 minutes" in reserve_text(["a.py"])
 
 
 # ============================================================ P3-5: the br test helper never walks up
@@ -485,6 +570,17 @@ class TestUnsafeWorkspaceHint:
                            (lc.tool_done, {"id": "p-1"})):
             out = json.loads(run(tool(args)))
             assert "BEADS_DIR" in out.get("hint", ""), (tool.__name__, out)
+
+    def test_p36_break_review_every_tool_names_beads_dir(self, hostile, agent):
+        from beads_village.tools import coordination as co
+
+        calls = [(issues_tools.tool_ls, {}), (issues_tools.tool_ls, {"status": "ready"}),
+                 (issues_tools.tool_show, {"id": "p-1"}), (issues_tools.tool_update, {"id": "p-1", "note": "x"}),
+                 (co.tool_reclaim, {}), (co.tool_reclaim, {"id": "p-1"}), (mt.tool_doctor, {}), (mt.tool_sync, {}),
+                 (mt.tool_status, {})]
+        for tool, args in calls:
+            out = json.loads(run(tool(args)))
+            assert "BEADS_DIR" in out.get("hint", ""), (tool.__name__, args, out)
 
     def test_p36_a_missing_br_still_gets_the_install_hint(self, ws, agent):
         with patch("beads_village.tools.lifecycle.br", new=AsyncMock(return_value={"error": "br CLI not found. x"})):
