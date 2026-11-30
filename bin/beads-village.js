@@ -15,7 +15,7 @@
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
-const { findPython, safePythonPath } = require('./lib/exec.js');
+const { findPython, safePythonPath, trustedEnv } = require('./lib/exec.js');
 
 // Handle --setup flag: run interactive setup wizard instead of MCP server
 if (process.argv.includes('--setup')) {
@@ -55,11 +55,14 @@ const BOOTSTRAP = [
     'runpy.run_module("beads_village.server", run_name="__main__", alter_sys=True)',
 ].join('\n');
 
-const env = {
+// PATH loses every directory the repo controls (relative entries, node_modules/.bin, anything under the CWD
+// or BEADS_WS) before Python starts, so no child of the server finds a repo-planted br, bv or xterm (R14).
+// Python applies the same rule again (beads_village/programs.py) for a server started without this launcher.
+const env = trustedEnv({
     ...process.env,
     PYTHONUNBUFFERED: '1',
     PYTHONIOENCODING: 'utf-8'
-};
+}, process.platform, { roots: [process.env.BEADS_WS] });
 const pythonPath = safePythonPath(process.env.PYTHONPATH);
 if (pythonPath) env.PYTHONPATH = pythonPath; else delete env.PYTHONPATH;
 if (!env.BEADS_WS) env.BEADS_WS = process.cwd();

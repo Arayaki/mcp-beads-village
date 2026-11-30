@@ -240,7 +240,7 @@ go install github.com/Dicklesworthstone/beads_viewer/cmd/bv@latest
 # https://github.com/Dicklesworthstone/beads_viewer/releases
 ```
 
-Beads Village finds `bv` on `PATH` (absolute entries only) or at `BEADS_BV=/abs/path/to/bv`. It never downloads `bv` and never runs one from inside the workspace.
+Beads Village finds `bv` on `PATH` (trusted directories only: no relative entry, no `node_modules/.bin`, nothing inside the project folder) or at `BEADS_BV=/abs/path/to/bv`. It never downloads `bv` and never runs one from inside the workspace.
 
 ### New Tools (when bv available)
 
@@ -367,7 +367,7 @@ What this means in practice:
 - `init(ws=...)` cannot leave the start workspace unless you allow it (`BEADS_ALLOWED_WS`, `BEADS_ALLOW_ANY_WS=1`).
 - `done` and `update` act only on your own issues (or unassigned ones); take over abandoned work with `reclaim`.
 - Mail databases and the agent registry live in `~/.beads-village/`, not in the repo. Mail databases, the stored-output index (`context.db`, per workspace in `~/.beads-village/.workspaces/<hash>/`) and the agent registry live there; only file locks (`.reservations/`) stay in the workspace. All of it is private (directories 0700, files 0600), and a symlink in one of these places is refused.
-- Nothing from the repo is executed: no `bv` from the workspace, relative `PATH` entries are ignored when looking for `br`, `bv` and terminals, and the launcher keeps the current directory off Python's import path.
+- Nothing from the repo is executed: no `bv` from the workspace, `br`, `bv`, Python and terminals are only taken from `PATH` directories outside the project folder and every `node_modules/.bin` (one rule, `beads_village/programs.py` and `bin/lib/exec.js`), and the launcher keeps the current directory off Python's import path.
 - Install steps are pinned and verified (see Quick Start). The setup wizard asks before it installs or writes anything.
 - Teams are separate namespaces, not an access boundary. Do not put secrets in messages.
 

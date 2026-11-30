@@ -489,8 +489,8 @@ class TestPendingJsonlSaysTheVillageWay:
 @needs_br
 class TestRefusedFlushHasAWayOut:
     def test_p32_a_pull_between_the_create_probe_and_the_create(self, synced, agent, monkeypatch):
-        """reverify-r11 r11i. `create` is the one write with no owner read before it, so a pull can land after the
-        probe. The owner lock cannot stop a non-village writer, so the answer is a hint a person can act on."""
+        """reverify-r11 r11i. R12 left this wedge with a hint for a person; R14 removed it (create is exported by
+        the village's guarded flush, see tests/test_sec_r14.py): the same race now ends with a plain `sync()`."""
         ws, mine, _ = synced
         orig = BeadsBackend._exec
         state = {"done": False}
@@ -505,12 +505,10 @@ class TestRefusedFlushHasAWayOut:
         monkeypatch.setattr(BeadsBackend, "_exec", hook)
         call(issues_tools.tool_add, title="new", desc="d")
         monkeypatch.setattr(BeadsBackend, "_exec", orig)
-        out = call(mt.tool_sync)
-        flush_step = [r for r in out["results"] if "flush" in str(r)][-1]
-        assert out["ok"] == 0 and flush_step["ok"] is False, out
-        assert "br sync --merge" in flush_step["hint"] and "--force" not in json.dumps(out)
         ls = call(issues_tools.tool_ls)
-        assert "br sync --merge" in json.dumps(ls)  # the same way out where the agent first hits the wall
+        assert "call sync()" in json.dumps(ls)  # the wall says the village way
+        out = call(mt.tool_sync)
+        assert out["ok"] == 1 and "--force" not in json.dumps(out), out
 
     def test_p35_a_renamed_id_in_the_jsonl(self, synced, agent):
         """reverify-r11 P3-5 (r2_3c): the import is fine, br refuses to export over a row the database lacks."""

@@ -199,13 +199,30 @@ def _compact_sync(cmd: list, out: str) -> dict:
     return {"step": "import", **{k: d.get(k) for k in keep if d.get(k)}}
 
 
+_WOULD_LOSE = re.compile(r"Export would lose \d+ issue\(s\): ([^\n]+)")
+
+
+def _rows_only_in_the_jsonl(msg: str) -> list:
+    """The ids br says an export would lose (rows the JSONL has and the database lacks, e.g. an id renamed in
+    the JSONL), so a person knows which lines of `git diff` to read. Only valid issue ids, at most 20."""
+    m = _WOULD_LOSE.search(msg)
+    ids = [i.strip() for i in m.group(1).split(",")] if m else []
+    out = []
+    for i in ids:
+        try:
+            out.append(safety.validate_issue_id(i))
+        except safety.SafetyError:
+            continue
+    return out[:20]
+
+
 def _flush_refused(msg: str) -> bool:
     """br refuses an export that would overwrite a JSONL holding rows the database lacks."""
     return bool(re.search(r"(?i)refus\w*\b.*\b(export|flush)", msg))
 
 
 def _run_sync(backend, cmd: list):
-    return subprocess.run(cmd, executable=require_br(), capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env(backend.actor))
+    return subprocess.run(cmd, executable=require_br(backend.working_dir), capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env(backend.actor, backend.working_dir))
 
 
 async def tool_sync(args: dict) -> str:
@@ -242,6 +259,8 @@ async def tool_sync(args: dict) -> str:
                 if "--flush-only" in cmd and _flush_refused(msg):
                     # br's own advice is `--force` or an unguarded import: say what a person does instead (R12 P3-2, P3-5).
                     step["err"], step["hint"] = _without_br_advice(msg.split("\nHint:")[0]), FLUSH_HINT
+                    if _rows_only_in_the_jsonl(msg):
+                        step["ids"] = _rows_only_in_the_jsonl(msg)
                 results.append(step)
         except Exception as e:
             results.append({"ok": False, "cmd": " ".join(cmd[1:3]), "err": str(e)[:100]})

@@ -109,10 +109,10 @@ _ANNOTATION_DEFAULTS = {
 
 def _visible_tools() -> list:
     """Tool names to advertise: hide tools whose optional binary is missing."""
-    import shutil
+    from . import programs
 
     return [
-        k for k, v in TOOLS.items() if not v.get("requires") or shutil.which(v["requires"])
+        k for k, v in TOOLS.items() if not v.get("requires") or programs.find(v["requires"])
     ]
 
 

@@ -45,7 +45,7 @@ import subprocess
 import tempfile
 from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
-from . import br_settings, safety
+from . import br_settings, programs, safety
 from .safety import ArgError
 
 BINARY = "br"
@@ -212,22 +212,27 @@ _OWNED: Dict[Tuple[str, ...], slice] = {
 _UNOWNED_OK = {("delete",): frozenset({"closed", "tombstone"})}
 _LOCKED_WRITES = {("coordination", "reclaim")}
 _NEEDS_CLEAN_JSONL = {("create",)}  # a write with no owner read before it
+# Writes whose JSONL export the village does, not br's auto-flush. `create` adds a row br has no earlier
+# line to compare with, so its auto-flush appends it to a JSONL that a `git pull` changed a moment ago and
+# records that file as exported: `sync` then imports nothing and br refuses every export (reverify-r11 r11i).
+# `sync --flush-only` is br's own guarded export: it refuses a JSONL it has not imported and leaves the
+# state as it was, so the next `sync()` imports the pull and then exports the new issue (R14).
+_EXPORTED_BY_US = {("create",)}
 _CONDITIONAL = {("update",), ("close",)}  # take --if-unchanged: the sink adds it from its own read
 _GROUPS = {"dep", "coordination"}  # commands whose 2nd token is a subcommand
 _MAX_TEXT = 4096
 
-def trusted_path(environ: Dict[str, str] = os.environ) -> str:
-    """PATH without relative entries. "" and "." mean the current directory,
-    which for a child started with `cwd=<workspace>` is the repo, so a file
-    named `br` or `xterm` there would run instead of the real one."""
-    return os.pathsep.join(d for d in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d))
+def trusted_path(environ: Dict[str, str] = os.environ, workspace: Optional[str] = None) -> str:
+    """PATH reduced by the one rule of `programs.py`: no relative entry, no `node_modules/.bin`, nothing
+    inside the CWD or the workspace. A repo-planted `br` is never found."""
+    return programs.trusted_path(environ, workspace)
 
 
-def trusted_env(actor: Optional[str] = None) -> Dict[str, str]:
+def trusted_env(actor: Optional[str] = None, workspace: Optional[str] = None) -> Dict[str, str]:
     """Environment for child processes: ours with `trusted_path()`, no variable br takes a setting from
     (`BD_*`, `BR_*`, `BEADS_*` but `BEADS_DIR`, `FSQLITE_*`), and the pins of `br_settings.PINNED_ENV`.
     `actor` is the agent id br records (R12)."""
-    return br_settings.scrub_env({**os.environ, "PATH": trusted_path()}, actor)
+    return br_settings.scrub_env({**os.environ, "PATH": trusted_path(os.environ, workspace)}, actor)
 
 
 def _has_flag(cmd: List[str], prefix: str) -> bool:
@@ -237,12 +242,38 @@ def _has_flag(cmd: List[str], prefix: str) -> bool:
     return any(t.startswith(prefix) for t in cmd[:end])
 
 
-def require_br() -> str:
-    """Return the br path, or raise FileNotFoundError with an install hint."""
-    path = shutil.which(BINARY, path=trusted_path())
+def require_br(workspace: Optional[str] = None) -> str:
+    """Return the br path (found by `programs.find`), or raise FileNotFoundError with an install hint."""
+    path = programs.find(BINARY, workspace=workspace)
     if not path:
         raise FileNotFoundError(f"br CLI not found. {INSTALL_HINT}")
     return path
+
+
+_br_version_noted = False
+
+
+def br_version_warning(workspace: Optional[str] = None) -> str:
+    """"" when the installed br is the one the settings table was reviewed against (`REVIEWED_BR_VERSION`), else
+    one sentence for `init`'s `warn`. A newer br can read a setting or a repo file the village does not know
+    (R13 P3-3). Asked once per process; a br that cannot be run is not this check's business (the next call says so)."""
+    global _br_version_noted
+    if _br_version_noted:
+        return ""
+    _br_version_noted = True
+    want = f"br {br_settings.REVIEWED_BR_VERSION}"
+    try:
+        proc = subprocess.run(
+            [require_br(workspace), "--version"], capture_output=True, text=True, timeout=10,
+            cwd=os.path.abspath(os.sep), env=trusted_env(workspace=workspace),
+        )
+        got = proc.stdout.strip()[:80] if isinstance(proc.stdout, str) else ""
+    except Exception:
+        return ""
+    if not got or got == want:
+        return ""
+    return (f"the installed br is `{got}`, the village was reviewed against `{want}`: a newer br may read a setting or a "
+            f"repo file the village does not check. Install {want} (npx beads-village --setup) or have the settings table re-read.")
 
 
 def _json_error(stdout: str) -> Optional[dict]:
@@ -526,8 +557,8 @@ class BeadsBackend:
                 f.write(data)
             try:
                 proc = subprocess.run(
-                    [require_br(), "config", "list", "--project", "--json", "--db=" + os.path.join(fake, "beads.db")],
-                    capture_output=True, timeout=min(self.timeout, 15.0), cwd=tmp, env=trusted_env(self.actor),
+                    [require_br(self.working_dir), "config", "list", "--project", "--json", "--db=" + os.path.join(fake, "beads.db")],
+                    capture_output=True, timeout=min(self.timeout, 15.0), cwd=tmp, env=trusted_env(self.actor, self.working_dir),
                 )
             except FileNotFoundError:
                 return None  # no br: the real command says so
@@ -618,6 +649,8 @@ class BeadsBackend:
             flags.append("--json")
         if key in WRITE_KEYS:
             flags.append("--no-auto-import")  # only the guarded sync imports (R9 P2-1)
+        if key in _EXPORTED_BY_US:
+            flags.append("--no-auto-flush")  # `_export` does it, and br refuses it over a pulled JSONL (R14)
         flags.append("--db=" + self.db_path())  # ours, always; no grammar entry lets a caller set one
         if self.actor and key[0] in ACTOR_CMDS:
             flags.append("--actor=" + safety.check_text(self.actor, "actor", 256, 1))
@@ -657,12 +690,15 @@ class BeadsBackend:
                 with self._owner_lock(t):
                     return self._exec(cmd, t, unwrap, report_nonzero)
             if key in _NEEDS_CLEAN_JSONL:
-                # `create` does not read first, and its auto-flush would record a JSONL nobody imported
-                # as exported, after which `sync` imports nothing and every read answers SYNC_CONFLICT
-                # (R10 break P2-1). The owned writes read first (`show`), so they already stop here.
-                probe = self._exec(self._build("list", "--limit", "1")[1], t, False, False)
-                if isinstance(probe, dict) and probe.get("code") == "SYNC_CONFLICT":
-                    return {**probe, "hint": SYNC_HINT}
+                # `create` does not read first, so a JSONL nobody imported is refused up front (R10 break P2-1;
+                # the owned writes read first with `show`, which stops there). A pull that lands after the probe
+                # is handled by the export: see `_EXPORTED_BY_US` (R14). Probe, create and export are one step
+                # among village agents.
+                with self._owner_lock(t):
+                    probe = self._exec(self._build("list", "--limit", "1")[1], t, False, False)
+                    if isinstance(probe, dict) and probe.get("code") == "SYNC_CONFLICT":
+                        return {**probe, "hint": SYNC_HINT}
+                    return self._export(self._exec(cmd, t, unwrap, report_nonzero), t)
             guarded = _OWNED.get(key)
             if guarded is not None:
                 # Read, check and write as one step among village agents: br has no
@@ -688,6 +724,19 @@ class BeadsBackend:
             return {"error": f"br CLI not found. {INSTALL_HINT}"}
         except Exception as e:
             return {"error": str(e)[:100]}
+
+    def _export(self, written: Any, t: float) -> Any:
+        """After a write sent with `--no-auto-flush`: export the database to the JSONL with br's guarded
+        `sync --flush-only`. A refusal (the JSONL holds changes this database has not imported) does not undo the
+        write: the reply gets a `warn` and the next `sync()` imports first, then exports."""
+        if not isinstance(written, dict) or written.get("error"):
+            return written
+        out = self._exec(self._build("sync", "--flush-only")[1], t, False, False)
+        if isinstance(out, dict) and out.get("error"):
+            why = _without_br_advice(str(out["error"]).split("\nHint:")[0]).splitlines()
+            return {**written, "warn": (f"Saved in the database, not yet in .beads/issues.jsonl: {why[0][:200] if why else 'the export failed'}. "
+                                        "Call sync() to import the JSONL and export.")}
+        return written
 
     def _owner_lock_path(self) -> str:
         """One lock per DATABASE: the directory above the `.beads` br uses. Worktrees that share a
@@ -722,14 +771,19 @@ class BeadsBackend:
             if refused:
                 return refused, None
             before = self._claims(t)
-            proc = subprocess.run(cmd, executable=require_br(), capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor))
+            if before is None:
+                # No baseline, no post-import check, so no import: `_claims` fails when the workspace turned
+                # unsafe or br was busy after the guard read the JSONL (R13 P3-1). Failing open here let a pull
+                # that changed an owner through (reverify-r13 r13_claims_none.py).
+                return {"error": "cannot check the import: the claimed issues could not be read. Nothing was imported.",
+                        "code": "SYNC_CHECK_FAILED"}, None
+            proc = subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor, self.working_dir))
             # The guard read the JSONL, then br read it again: a writer that is not a village agent (a
             # `git pull`) can change the file in between. So what br did is checked against what was held
             # before, and an unapproved change is put back (R10 break P1-1).
-            if before is not None:
-                broken = self._undo_unapproved(before, set(accept or ()), review, t)
-                if broken:
-                    return broken, proc
+            broken = self._undo_unapproved(before, set(accept or ()), review, t)
+            if broken:
+                return broken, proc
             return None, proc
 
     def _show_existing(self, ids: List[str], t: float, budget: Optional[List[int]] = None) -> Optional[List[dict]]:
@@ -961,11 +1015,11 @@ class BeadsBackend:
         """Run an argv that `_build` made and parse the answer. May raise."""
         result = subprocess.run(
             cmd,
-            executable=require_br(),  # an absolute path from the trusted PATH: never a lookup that can end in the repo
+            executable=require_br(self.working_dir),  # an absolute path from the trusted PATH: never a lookup that can end in the repo
             capture_output=True,
             timeout=t,
             cwd=self.working_dir,
-            env=trusted_env(self.actor),
+            env=trusted_env(self.actor, self.working_dir),
         )
 
         stdout = result.stdout.decode().strip() if result.stdout else ""

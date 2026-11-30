@@ -1,0 +1,356 @@
+{
+ "_comment": "One table for beads_village/programs.py (tests/test_programs.py) and bin/lib/exec.js (tests/js/programs.test.js). keep = the PATH entries (quotes stripped) that survive, in order.",
+ "cases": [
+  {
+   "name": "system dirs are kept",
+   "platform": "linux",
+   "path": "/usr/local/bin:/usr/bin:/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin"
+   ]
+  },
+  {
+   "name": "empty, dot and relative entries are dropped",
+   "platform": "linux",
+   "path": "/usr/bin::.:rel:./x:../y:/opt/x:",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin",
+    "/opt/x"
+   ]
+  },
+  {
+   "name": "node_modules/.bin in the cwd",
+   "platform": "linux",
+   "path": "/work/repo/node_modules/.bin:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "node_modules/.bin of a parent (npx puts them all first)",
+   "platform": "linux",
+   "path": "/work/node_modules/.bin:/node_modules/.bin:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "node_modules/.bin elsewhere, with a trailing slash and upper case",
+   "platform": "linux",
+   "path": "/opt/p/node_modules/.bin/:/opt/q/Node_Modules/.BIN:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "a global npm bin dir that is not node_modules/.bin stays",
+   "platform": "linux",
+   "path": "/usr/lib/node_modules/.bin2:/usr/lib/node_modules:/opt/node_modules/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/lib/node_modules/.bin2",
+    "/usr/lib/node_modules",
+    "/opt/node_modules/bin"
+   ]
+  },
+  {
+   "name": "a directory inside the cwd",
+   "platform": "linux",
+   "path": "/work/repo/tools:/work/repo/a/b/c:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "the cwd itself",
+   "platform": "linux",
+   "path": "/work/repo:/work/repo/:/work/repo/.:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "a sibling that only shares the prefix, and the parent",
+   "platform": "linux",
+   "path": "/work/repo2:/work/repo-x/bin:/work:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/work/repo2",
+    "/work/repo-x/bin",
+    "/work",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "a dot-dot spelling that leads into the cwd",
+   "platform": "linux",
+   "path": "/usr/bin/../../work/repo/tools:/work/other/../repo/bin:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "a dot-dot spelling that leaves the cwd",
+   "platform": "linux",
+   "path": "/work/repo/../elsewhere:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/work/repo/../elsewhere",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "the workspace is a root too",
+   "platform": "linux",
+   "path": "/ws/proj/bin:/ws/proj:/ws/other:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [
+    "/ws/proj"
+   ],
+   "keep": [
+    "/ws/other",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "an empty or relative extra root is ignored",
+   "platform": "linux",
+   "path": "/ws/proj/bin:/usr/bin",
+   "cwd": "/work/repo",
+   "home": "/home/u",
+   "roots": [
+    "",
+    "ws/proj"
+   ],
+   "keep": [
+    "/ws/proj/bin",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "cwd is the home: user dirs stay",
+   "platform": "linux",
+   "path": "/home/u/.local/bin:/home/u/bin:/usr/bin",
+   "cwd": "/home/u",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/home/u/.local/bin",
+    "/home/u/bin",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "cwd is the home: node_modules/.bin is still dropped",
+   "platform": "linux",
+   "path": "/home/u/node_modules/.bin:/home/u/.local/bin",
+   "cwd": "/home/u",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/home/u/.local/bin"
+   ]
+  },
+  {
+   "name": "cwd contains the home: user dirs stay",
+   "platform": "linux",
+   "path": "/home/u/.local/bin:/home/v/bin:/usr/bin",
+   "cwd": "/home",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/home/u/.local/bin",
+    "/home/v/bin",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "cwd is the filesystem root: nothing is repo",
+   "platform": "linux",
+   "path": "/usr/bin:/opt/x",
+   "cwd": "/",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/usr/bin",
+    "/opt/x"
+   ]
+  },
+  {
+   "name": "workspace is the home: user dirs stay",
+   "platform": "linux",
+   "path": "/home/u/.local/bin:/usr/bin",
+   "cwd": "/home/u/proj",
+   "home": "/home/u",
+   "roots": [
+    "/home/u"
+   ],
+   "keep": [
+    "/home/u/.local/bin",
+    "/usr/bin"
+   ]
+  },
+  {
+   "name": "a project below the home is a repo",
+   "platform": "linux",
+   "path": "/home/u/proj/bin:/home/u/.local/bin",
+   "cwd": "/home/u/proj",
+   "home": "/home/u",
+   "roots": [],
+   "keep": [
+    "/home/u/.local/bin"
+   ]
+  },
+  {
+   "name": "system dirs are kept, quotes are stripped",
+   "platform": "win32",
+   "path": "C:\\Windows\\System32;\"C:\\Program Files\\Git\\cmd\";C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows\\System32",
+    "C:\\Program Files\\Git\\cmd",
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "empty, relative, rooted-without-drive and drive-relative entries",
+   "platform": "win32",
+   "path": ".;;rel;..\\x;\\x;C:x;%PATH%;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "a UNC share is absolute",
+   "platform": "win32",
+   "path": "\\\\srv\\share\\bin;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "\\\\srv\\share\\bin",
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "node_modules\\.bin of the cwd, a parent, and in other case",
+   "platform": "win32",
+   "path": "C:\\repo\\node_modules\\.bin;C:\\node_modules\\.bin;D:\\x\\Node_Modules\\.BIN\\;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "a directory inside the cwd, any case, any slash",
+   "platform": "win32",
+   "path": "C:\\repo\\tools;c:\\REPO\\Tools;C:/repo/tools;C:\\repo\\tools\\;C:\\repo;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "a sibling that only shares the prefix",
+   "platform": "win32",
+   "path": "C:\\repo2\\bin;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\repo2\\bin",
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "a dot-dot spelling that leads into the cwd",
+   "platform": "win32",
+   "path": "C:\\Windows\\..\\repo\\tools;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "the workspace is a root too",
+   "platform": "win32",
+   "path": "D:\\ws\\bin;C:\\Windows",
+   "cwd": "C:\\repo",
+   "home": "C:\\Users\\u",
+   "roots": [
+    "D:\\ws"
+   ],
+   "keep": [
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "cwd is the home: user dirs stay",
+   "platform": "win32",
+   "path": "C:\\Users\\u\\bin;C:\\Users\\u\\node_modules\\.bin;C:\\Windows",
+   "cwd": "C:\\Users\\u",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Users\\u\\bin",
+    "C:\\Windows"
+   ]
+  },
+  {
+   "name": "cwd is a drive root: nothing is repo",
+   "platform": "win32",
+   "path": "C:\\Windows;C:\\Tools",
+   "cwd": "C:\\",
+   "home": "C:\\Users\\u",
+   "roots": [],
+   "keep": [
+    "C:\\Windows",
+    "C:\\Tools"
+   ]
+  }
+ ]
+}

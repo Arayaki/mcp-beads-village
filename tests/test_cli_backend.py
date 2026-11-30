@@ -20,12 +20,12 @@ def _fake(rc, stdout=b"", stderr=b""):
 
 
 def test_require_br_found():
-    with patch("shutil.which", return_value="/usr/bin/br"):
+    with patch("beads_village.programs.find", return_value="/usr/bin/br"):
         assert require_br() == "/usr/bin/br"
 
 
 def test_require_br_missing_has_install_hint():
-    with patch("shutil.which", return_value=None):
+    with patch("beads_village.programs.find", return_value=None):
         with pytest.raises(FileNotFoundError, match="cargo install"):
             require_br()
 

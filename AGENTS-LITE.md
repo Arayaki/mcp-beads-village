@@ -40,7 +40,7 @@
 
 ### Status & Maintenance
 - `status(include_agents?, include_bv?)` — Workspace overview + teammate discovery
-- `sync(accept?)` — Flush DB to JSONL and import JSONL. A JSONL change to a claimed issue is refused (`ids` named); after review `accept=[ids]` imports it (not for an agent that holds a claim)
+- `sync(accept?)` — Flush DB to JSONL and import JSONL. `add` answers `warn` ("not yet in .beads/issues.jsonl") when a pull blocked the export: call `sync()`. A JSONL change to a claimed issue is refused (`ids` named); after review `accept=[ids]` imports it (not for an agent that holds a claim)
 - `cleanup(days?, issues?)` — Prune stored output and expired locks; `issues=true` also deletes old closed issues
 - `doctor(verbose?, repair?)` — Check database; `repair=true` rebuilds it
 

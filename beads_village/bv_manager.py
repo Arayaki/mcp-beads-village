@@ -15,14 +15,14 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from . import safety
-from .cli_backend import trusted_env, trusted_path
+from . import programs
+from .cli_backend import UNSAFE_HINT, BeadsBackend, trusted_env
 from .safety import ArgError
 
 BV_ENV = "BEADS_BV"  # absolute path to a bv binary outside the workspace
@@ -87,7 +87,7 @@ def launch_terminal(argv: List[str], cwd: str) -> bool:
     argv = [safety.check_text(a, "argument", 4096, 1) for a in argv]
     if any(_CONTROL.search(a) for a in argv):
         raise ArgError("invalid argument")
-    env = trusted_env()
+    env = trusted_env(workspace=cwd)
     if sys.platform == "win32":
         flag = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)
         subprocess.Popen(argv, cwd=cwd, creationflags=flag, env=env)
@@ -105,14 +105,15 @@ def launch_terminal(argv: List[str], cwd: str) -> bool:
         subprocess.Popen(cmd + [cwd, " ".join(shlex.quote(a) for a in argv)], env=env)
         return True
     for term in ("gnome-terminal", "konsole", "alacritty", "kitty", "xfce4-terminal", "xterm"):
-        if not shutil.which(term, path=trusted_path()):
+        found = programs.find(term, workspace=cwd)
+        if not found:
             continue
         if term == "gnome-terminal":
-            cmd = [term, f"--working-directory={cwd}", "--", *argv]
+            cmd = [found, f"--working-directory={cwd}", "--", *argv]
         elif term == "xfce4-terminal":
-            cmd = [term, "-x", *argv]
+            cmd = [found, "-x", *argv]
         else:
-            cmd = [term, "-e", *argv]
+            cmd = [found, "-e", *argv]
         subprocess.Popen(cmd, cwd=cwd, start_new_session=True, env=env)
         return True
     return False
@@ -146,7 +147,7 @@ class BvManager:
                 text=True,
                 timeout=5,
                 cwd=os.path.abspath(os.sep),  # never the workspace
-                env=trusted_env(),
+                env=trusted_env(workspace=str(self.workspace)),
             )
             output = result.stdout.strip()
             return result.returncode == 0 and bool(
@@ -156,8 +157,10 @@ class BvManager:
             return False
 
     def _trusted(self, path: str) -> bool:
-        """Absolute, and not inside the workspace (after resolving symlinks)."""
-        return os.path.isabs(path) and not _inside(path, str(self.workspace))
+        """Absolute, and in a directory the one rule of programs.py allows (not in the workspace or the CWD,
+        not a node_modules/.bin, after resolving symlinks)."""
+        return os.path.isabs(path) and not _inside(path, str(self.workspace)) and programs.trusted_dir(
+            os.path.dirname(path), str(self.workspace))
 
     def _candidates(self) -> List[str]:
         """Places a bv binary may come from, best first. None is in the repo."""
@@ -169,13 +172,9 @@ class BvManager:
         if configured:
             found.append(configured)  # must be absolute, checked below
 
-        # PATH, minus relative entries ("" and "." mean the current directory,
-        # which can be the repo). One dir at a time, so a workspace dir that
-        # comes first on PATH does not hide the real bv behind it.
-        for d in trusted_path(env).split(os.pathsep):
-            on_path = shutil.which("bv", path=d) if d else None
-            if on_path:
-                found.append(on_path)
+        # PATH by the one rule of programs.py (no relative entry, no node_modules/.bin, nothing in the CWD or the
+        # workspace). One hit per directory, so a bad bv in front does not hide the real one behind it.
+        found.extend(programs.find_all("bv", env, str(self.workspace)))
 
         gopath = env.get("GOPATH", "")
         home = env.get("HOME", env.get("USERPROFILE", ""))
@@ -214,13 +213,19 @@ class BvManager:
                 text=True,
                 timeout=5,
                 cwd=str(self.workspace),
-                env=trusted_env(),
+                env=trusted_env(workspace=str(self.workspace)),
             )
             if result.returncode == 0:
                 return result.stdout.strip()
         except Exception:
             pass
         return None
+
+    def workspace_error(self) -> Optional[Dict[str, Any]]:
+        """The refusal `br` gives for a workspace whose `.beads` points elsewhere (symlink, redirect, a
+        setting the village does not allow): bv follows the same files, so it gets the same answer (R14)."""
+        bad = BeadsBackend(str(self.workspace)).workspace_error()
+        return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT} if bad else None
 
     def run_robot(self, args: List[str], timeout: int = 30) -> Dict[str, Any]:
         """Run bv in robot mode and return parsed JSON"""
@@ -230,6 +235,9 @@ class BvManager:
                 "error": "bv not available",
                 "hint": "Install bv or run ensure_bv()",
             }
+        unsafe = self.workspace_error()
+        if unsafe:
+            return unsafe
 
         try:
             cmd = build_robot_cmd(bv, args)
@@ -239,7 +247,7 @@ class BvManager:
                 text=True,
                 timeout=timeout,
                 cwd=str(self.workspace),
-                env=trusted_env(),
+                env=trusted_env(workspace=str(self.workspace)),
             )
 
             if result.returncode != 0:
@@ -299,6 +307,9 @@ class BvManager:
         bv = self.get_bv_path()
         if not bv:
             return {"error": "bv not available"}
+        unsafe = self.workspace_error()
+        if unsafe:
+            return unsafe
 
         try:
             argv = build_robot_cmd(bv, ["--recipe", recipe] if recipe else [])

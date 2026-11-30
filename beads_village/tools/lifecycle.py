@@ -6,7 +6,7 @@ from typing import Optional, List
 
 from .. import safety
 from .. import state as _state
-from ..cli_backend import INSTALL_HINT, UNSAFE_HINT, error_hint
+from ..cli_backend import INSTALL_HINT, UNSAFE_HINT, br_version_warning, error_hint
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
 from ..helpers import j
 from ..agent_registry import get_registry, AgentInfo
@@ -188,8 +188,9 @@ async def _join_workspace() -> dict:
         "available_teams": get_available_teams(),
         "hint": "Workspace ready. Use 'claim' to get a task, or 'ready' to see available tasks.",
     }
-    if pending:
-        reply["warn"] = pending
+    warns = [w for w in (pending, br_version_warning(backend.working_dir)) if w]
+    if warns:
+        reply["warn"] = " ".join(warns)
     return reply
 
 

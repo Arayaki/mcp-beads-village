@@ -106,21 +106,22 @@ async def tool_add(args: dict) -> str:
     if parent and new_id and not deps:
         await br("dep", "add", new_id, parent, "--type", "discovered-from")
 
-    return j(
-        {
-            "id": new_id,
-            "t": title,
-            "p": pri,
-            "typ": typ,
-            "tags": tags,
-            "desc": description[:100] + "..."
-            if len(description) > 100
-            else description,
-            "parent": parent if not deps else None,
-            "deps": deps,
-            "hint": f"Issue created. Use 'show {new_id}' to see details.",
-        }
-    )
+    reply = {
+        "id": new_id,
+        "t": title,
+        "p": pri,
+        "typ": typ,
+        "tags": tags,
+        "desc": description[:100] + "..."
+        if len(description) > 100
+        else description,
+        "parent": parent if not deps else None,
+        "deps": deps,
+        "hint": f"Issue created. Use 'show {new_id}' to see details.",
+    }
+    if r.get("warn"):  # the export of the JSONL was refused (a pull during the write): the issue is saved
+        reply["warn"] = r["warn"]
+    return j(reply)
 
 
 async def tool_assign(args: dict) -> str:

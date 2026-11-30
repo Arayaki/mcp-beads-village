@@ -640,7 +640,7 @@ def popen_spy(monkeypatch):
 
 
 def _all_terms(monkeypatch, found):
-    monkeypatch.setattr("shutil.which", lambda t, *a, **k: f"/usr/bin/{t}" if t == found else None)
+    monkeypatch.setattr("beads_village.programs.find", lambda t, *a, **k: f"/usr/bin/{t}" if t == found else None)
 
 
 @pytest.mark.asyncio

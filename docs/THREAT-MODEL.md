@@ -138,10 +138,30 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
      `_`, `.` or `-` (at most 31, no leading symbol). Every br process is started with
      the absolute path of the trusted `br` (`executable=`), so an all-relative `PATH`
      cannot run `./br` from the repo. `bv` children get the scrubbed environment.
-     Residual: `bv` tools do not call `workspace_error` (read-only Go tool).
-11. **Never run what the repo ships.** No binary under the workspace is
-   executed (`bv` comes from PATH or an explicit env var set by the client), and the launcher must not put
-   the workspace first on `sys.path`.
+     `bv` tools (the five robot tools, `bv_tui`, `village_tui`) call `workspace_error`
+     like every br call (R14): bv follows the same `.beads` redirects.
+11. **Never run what the repo ships: one rule for every program (R14).** A repo, or
+   an npm dependency of it, can plant a file named `br`, `bv`, `python3` or `xterm`.
+   `npx` and `npm exec` put `<cwd>/node_modules/.bin` and the `node_modules/.bin` of
+   every parent first on `PATH`, so an absolute `PATH` entry is not safe by being
+   absolute. The rule (`beads_village/programs.py`, `bin/lib/exec.js` `trustedDirs`)
+   keeps a `PATH` directory only if it is absolute (on Windows: a drive or UNC path),
+   is not a `node_modules/.bin`, and is not inside the CWD or the workspace after
+   resolving symlinks. A directory that is `$HOME`, contains it, or is a filesystem
+   root is not treated as a repo (a client started from `~` or `/`). The lookup is our
+   own walk, one directory at a time (`programs.find`, `find_all`; `PATHEXT` on
+   Windows): `shutil.which` is not used, since on Windows it tries the CWD first even
+   with an explicit path. It is used for `br` (`require_br`), `bv` (PATH, `BEADS_BV`,
+   `GOPATH`, `~/go/bin` all pass `trusted_dir`), terminal emulators and the tool
+   list. The Node launcher finds Python with it and hands every child the filtered
+   `PATH` (`trustedEnv`), so a server started by `npx` and one started by hand give
+   `br`, `bv` and the terminal launcher the same `PATH` (`trusted_env()` filters again).
+   `tests/trusted_dirs_table.json` is the one table both sides are tested against
+   (Linux and Windows spellings); change one side and the other fails.
+   Residual: names are compared as text after `realpath`, so a case-insensitive file
+   system that spells the CWD in another case is not folded (macOS); a program the
+   user installed under the CWD or the workspace is not found (put it elsewhere); the
+   Windows branch is tested against the table, not on Windows.
 
 ## Residual risk
 
@@ -162,18 +182,29 @@ Known limits:
   `coordination reclaim`; the set is `WRITE_KEYS`). br 0.7.6 does not import on a
   read: it stops with `SYNC_CONFLICT` (a test pins this, and re-check it when br
   is upgraded). `create`, which reads nothing first, is also refused while the
-  JSONL has an unimported change (its auto-flush would record that JSONL as
-  exported and leave `sync` with nothing to import). A pull that lands in the
-  ~10 ms between that probe and the create still wedges the workspace: `sync()`
-  imports nothing and br refuses the export (`refusing full export`). Holding the
-  owner lock across probe and create would not help, since the writer is not a
-  village agent, and `--no-auto-flush` plus an explicit export would add a process
-  to every write (every owned write has the same window between its `show` and its
-  write). So the failure is made recoverable: `sync()` and every read name the way
-  out (`br sync --merge` by a person who read `git diff`; `FLUSH_HINT`,
-  `SYNC_HINT`). The same hint answers a renamed id in the JSONL (br refuses to
-  export over a row the database lacks); the import step of that `sync()` is fine
-  and no owner changes, but `ok` stays 0 until a person acts. The village never
+  JSONL has an unimported change, and a pull that lands after that probe cannot
+  wedge the workspace (R14): `create` is sent with `--no-auto-flush` (br's own
+  auto-flush appends a new row to a JSONL it did not import and records the file as
+  exported, so `sync` imports nothing and br refuses every export: reverify-r11
+  `r11i`), and the village exports with br's guarded `sync --flush-only` under the
+  same owner lock. br refuses that export while the JSONL holds a change the database
+  lacks, leaving everything as it was: the reply of `add` carries a `warn` ("Saved in
+  the database, not yet in .beads/issues.jsonl ... Call sync()"), and the next
+  `sync()` imports the pull (guarded) and then exports the new issue. The owned writes
+  (`update`, `close`, ...) keep br's auto-flush: with br 0.7.6 it refuses over a pulled
+  JSONL (`AUTO_FLUSH_FAILED`, nothing recorded as exported; a test pins that `sync()`
+  recovers), and only a new row, which br has no earlier line for, was appended to
+  it. Re-check this when br is upgraded. Cost: one `br sync
+  --flush-only` per `add`. **An id renamed in the JSONL is a limit, not a bug:** the
+  import does not create the renamed row, the database lacks it, and br refuses to
+  export over it (`Export would lose 1 issue(s): <id>`). Both ways out lose something
+  the village will not decide: `--force` deletes the peer's row, `br sync --merge` is
+  an unguarded import (it can change an owner). So `sync()` returns `ok: 0`, names the
+  rows only the JSONL has (`ids`, validated) and says what a person does (read
+  `git diff .beads/issues.jsonl`, then `br sync --merge` or revert the rename); the
+  database, the owners and the JSONL stay as they were, and every read keeps working
+  (a test pins that the JSONL is not touched and that `--force`, `--merge` and
+  `--rebuild` are not in the grammar). The village never
   passes `--force`. The imports left are
   `sync()` and the one `init` does, both through `BeadsBackend.run_import`, and
   `doctor(repair=true)`, which rebuilds a missing or damaged database from the JSONL

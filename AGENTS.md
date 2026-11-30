@@ -89,7 +89,7 @@ Task done?
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` → `{ok, agent, ws, team, role, warn?}` — Start of EVERY session (`start_tui` param is deprecated no-op; use `village_tui()` instead)
-  - `init` also does the one guarded import of the JSONL (see `sync`). `warn` names why it was refused: a JSONL change to a claimed issue, for a person to review
+  - `init` also does the one guarded import of the JSONL (see `sync`). `warn` names why it was refused: a JSONL change to a claimed issue, for a person to review. `warn` also says so, once per process, when the installed `br` is not the version the village's settings table was reviewed against (`REVIEWED_BR_VERSION`): a newer br may read a setting or repo file the village does not check
   - Works in a git worktree whose `.beads/redirect` points at the main checkout's `.beads` (role, team and registry are set; no database is created in the worktree). If the main checkout has no database yet, run `init()` there first
   - `ws` must exist, be a directory, and sit inside the workspace the server started in or a root listed in `BEADS_ALLOWED_WS` (see [Environment variables](#environment-variables)). Anything else is refused
   - `team`: letters, digits, `.` `_` `-`, starts with a letter or digit, at most 64 characters, no `..`. `role`: same characters, at most 32
@@ -105,7 +105,7 @@ Task done?
   - Ops cannot carry `intent` or `full`
 
 ### Issues
-- `add(title, desc?, typ?, pri?, tags?, parent?, deps?, ac?)` → `{id, t, p, typ, tags}` — Create issue; `ac` = acceptance checklist
+- `add(title, desc?, typ?, pri?, tags?, parent?, deps?, ac?)` → `{id, t, p, typ, tags, warn?}` — Create issue; `ac` = acceptance checklist. `warn` = "Saved in the database, not yet in .beads/issues.jsonl": a `git pull` changed the JSONL while the issue was written, br refused to export over it, nothing was lost; call `sync()` (imports the pull, then exports)
 - `assign(id, role, notify?)` → `{ok, id, role}` — Add a role label to an issue and notify the team. Leader only by convention (`init(leader=true)`; self-granted, not a security boundary). Refused with `NOT_OWNER` if the issue is claimed by another agent (use `reclaim`). Returns `error` if `br` fails
 - `ls(status?, limit?, offset?)` → issue list — Filter: open/closed/ready/in_progress/all
 - `show(id)` → full issue object — Get details
@@ -142,7 +142,7 @@ Task done?
   - Check bv: `status(include_bv=true)`
 
 ### Maintenance
-- `sync(accept?)` → `{ok, results}` — Sync DB and JSONL (`br sync` flush + import). **This is the only road a JSONL change takes into the database**: every `br` write the server runs carries `--no-auto-import` (br would otherwise import a newer JSONL before any write, and change an owner), and `init` does the first import
+- `sync(accept?)` → `{ok, results}` — Sync DB and JSONL (`br sync` flush + import). A flush br refuses names the rows only the JSONL has (`ids`, e.g. an id renamed in the JSONL): the village never forces or merges, a person reads `git diff` first. **This is the only road a JSONL change takes into the database**: every `br` write the server runs carries `--no-auto-import` (br would otherwise import a newer JSONL before any write, and change an owner), and `init` does the first import
   - The import is refused when the JSONL would change the assignee or status of an issue somebody holds (any JSONL row br lists as updated; timestamps are not judged). Reply: `{"ok":0,"results":[…,{"ok":false,"cmd":"sync --import-only","err":"…","ids":[…]}]}`: the refusal is the import step inside `results`, with the ids. Nothing was imported; until the JSONL is imported or reverted br answers `SYNC_CONFLICT` to reads
   - After you reviewed the JSONL (`git diff`): `sync(accept=["br-1", …])` imports it. It must name every changed id (1-100; more than 100 issues need `br sync --import-only` by hand after review); a row that changed after your review is not covered and nothing is imported. Refused for an agent that holds a claim of its own: use an agent with none (a reviewer, `init(leader=true)`). This is advisory, like `leader`: `br sync --import-only` by hand always works
 - `cleanup(days?, issues?)` → `{ok, days, context_pruned, locks_expired, cleaned, hint}` (a refused workspace adds `error` and the `BEADS_DIR` hint) — Prune stored output older than `days` (default 2) and expired file locks. Closed issues are deleted only with `issues=true` (needs `days>=1`; a recoverable soft delete). Does not repair or sync
@@ -154,7 +154,8 @@ Task done?
 - `bv_plan()` — Parallel execution tracks
 - `bv_priority(limit?)` — Priority recommendations
 - `bv_diff(since?, as_of?)` — Compare issue changes between revisions
-- `bv` is found on `PATH` (absolute entries only) or at `BEADS_BV=/abs/path/to/bv` outside the repo. It is never downloaded, and a `bv` inside the workspace is never run
+- `bv` is found on `PATH` or at `BEADS_BV=/abs/path/to/bv` outside the repo. It is never downloaded, and a `bv` inside the workspace or the CWD is never run (the one program rule below). The bv tools refuse a workspace br refuses (`UNSAFE_WORKSPACE`)
+- **Programs come from trusted `PATH` directories only.** `br`, `bv`, `python3` and terminal emulators are looked up in the `PATH` directories that are absolute, are not a `node_modules/.bin` (npx puts `<cwd>/node_modules/.bin` first), and are not inside the CWD or the workspace (symlinks resolved; `$HOME` itself excepted). One rule in `beads_village/programs.py` and `bin/lib/exec.js`, tested against `tests/trusted_dirs_table.json`. A program you installed under the project folder is not found: install it elsewhere
 
 ### Extra br Tools
 - `search(query, status?, label?, limit?)` — Full-text issue search

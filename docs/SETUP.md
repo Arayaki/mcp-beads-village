@@ -75,7 +75,7 @@ pip install beads-village==<version>
 
 `<version>` in every `npx` command below is the release you have reviewed (`npm view beads-village version` shows the newest). Pinning means a new npm release cannot change what your editor runs by itself. To upgrade, change the number.
 
-The launcher keeps the project folder off Python's import path, ignores relative `PYTHONPATH` entries, and looks up Python only on absolute `PATH` entries outside the project folder and `node_modules/.bin`.
+The launcher keeps the project folder off Python's import path, ignores relative `PYTHONPATH` entries, and looks up Python only on absolute `PATH` entries outside the project folder and `node_modules/.bin`, and starts the server with that same filtered `PATH`, so `br`, `bv` and terminals are found by the same rule (`beads_village/programs.py`).
 
 ### Setup wizard
 

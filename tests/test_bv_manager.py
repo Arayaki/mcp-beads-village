@@ -36,13 +36,13 @@ class TestBvManager(unittest.TestCase):
 
     def test_is_available_when_not_installed(self):
         """Test is_available returns False when bv not found."""
-        with patch("shutil.which", return_value=None):
+        with patch("beads_village.programs.find_all", return_value=[]):
             manager = BvManager(self.temp_dir)
             self.assertFalse(manager.is_available)
 
     def test_get_bv_path_from_path(self):
         """Test finding bv in system PATH."""
-        with patch("shutil.which", return_value="/usr/local/bin/bv"), patch.object(
+        with patch("beads_village.programs.find_all", return_value=["/usr/local/bin/bv"]), patch.object(
             BvManager, "_is_valid_bv", return_value=True
         ):
             manager = BvManager(self.temp_dir)
@@ -56,7 +56,7 @@ class TestBvManager(unittest.TestCase):
         (cache_dir / ("bv.exe" if sys.platform == "win32" else "bv")).touch()
 
         seen = []
-        with patch("shutil.which", return_value=None), patch.object(
+        with patch("beads_village.programs.find_all", return_value=[]), patch.object(
             BvManager, "_is_valid_bv", side_effect=lambda p: seen.append(p) or True
         ):
             BvManager(self.temp_dir).get_bv_path()
@@ -64,7 +64,7 @@ class TestBvManager(unittest.TestCase):
 
     def test_run_robot_not_available(self):
         """Test run_robot returns error when bv not available."""
-        with patch("shutil.which", return_value=None):
+        with patch("beads_village.programs.find_all", return_value=[]):
             manager = BvManager(self.temp_dir)
             result = manager.run_robot(["--robot-insights"])
             self.assertIn("error", result)

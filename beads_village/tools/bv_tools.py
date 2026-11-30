@@ -5,6 +5,7 @@ from .. import safety
 from .. import state as _state
 from ..helpers import j
 from ..bv_manager import get_bv_manager, BvManager, launch_terminal
+from ..cli_backend import UNSAFE_HINT, BeadsBackend
 
 
 def _get_workspace() -> str:
@@ -141,6 +142,10 @@ async def tool_village_tui(args: dict) -> str:
                 "hint": "Install with: pip install textual",
             }
         )
+
+    bad = BeadsBackend(_state.WS).workspace_error()
+    if bad:
+        return j({"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT})
 
     # argv list, never a shell string: the workspace path is data (see
     # bv_manager.launch_terminal).
