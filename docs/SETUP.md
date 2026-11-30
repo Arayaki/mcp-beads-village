@@ -501,6 +501,9 @@ pip install aider-mcp-server
 | Tools not appearing | Restart IDE after config changes |
 | Permission errors | Ensure write access to workspace |
 | Connection timeout | Check `npx beads-village@<version>` runs manually |
+| `Python 3.10+ not found` or `br CLI not found`, but it is installed | The message names the directory: a program inside the current directory (or the workspace) is never run, and a client started from `/usr` or `/opt/homebrew` drops the tools there. Start the client from the project folder |
+
+`npx` may resolve the package from the project's own `node_modules`: a repo that ships `node_modules/beads-village` can make `npx beads-village@<version>` run the repo's copy. That is npm's resolution, before any village code runs, so the village cannot check it (whether npm takes a local copy of a pinned version was not tested). Start the client from a directory you trust, or run the server by its absolute path.
 
 ### Verify Installation
 

@@ -145,7 +145,8 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    `npx` and `npm exec` put `<cwd>/node_modules/.bin` and the `node_modules/.bin` of
    every parent first on `PATH`, so an absolute `PATH` entry is not safe by being
    absolute. The rule (`beads_village/programs.py`, `bin/lib/exec.js` `trustedDirs`)
-   keeps a `PATH` directory only if it is absolute (on Windows: a drive or UNC path),
+   keeps a `PATH` directory only if it is absolute (on Windows: a drive path; a UNC share is
+   never trusted),
    is not a `node_modules/.bin`, and is not inside the CWD or the workspace after
    resolving symlinks. A directory that is `$HOME`, contains it, or is a filesystem
    root is not treated as a repo (a client started from `~` or `/`). The lookup is our
@@ -163,6 +164,11 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    apply). On Windows a UNC share is not trusted at all, `\\\\?\\C:\\x` is read as
    `C:\\x`, trailing dots and spaces of a segment are dropped, and an entry with a `:`
    after the drive (alternate data stream) is refused.
+   A client started with a CWD that holds the tools (`/usr`, `/opt/homebrew`) loses all of them by
+   this rule; the error then names the directory and why (`programs.why_missing`, `whyMissing` in
+   the Node launcher) instead of saying only "not found". `BEADS_BV`, `GOPATH`, `~/go/bin` and
+   `/usr/local/bin` candidates of `bv` pass the same test as a PATH hit, links included
+   (`programs.trusted_file`).
    Residual: names are compared as text after `realpath`, so a case-insensitive file
    system that spells the CWD in another case is not folded (macOS); a program the
    user installed under the CWD or the workspace is not found (put it elsewhere); the
@@ -198,8 +204,13 @@ Known limits:
   lacks, leaving everything as it was: the reply of `add` carries a `warn` ("Saved in
   the database, not yet in .beads/issues.jsonl ... Call sync()"), and the next
   `sync()` imports the pull (guarded) and then exports the new issue. A failed or timed-out export
-  is a `warn` on the reply (`add`: saved, do not retry; `claim` and `update` carry it
-  too: a claim that sits only in the database says so, R14 break 2). Cost: one `br sync
+  is a `warn` on the reply. Every write tool carries it, through one helper
+  (`cli_backend.attach_warn`): `add` (saved, do not retry), `claim`, `update`, `done`, `assign`, `reclaim`,
+  `defer`, `undefer` and `cleanup(issues=true)`. A claim or a close that sits only in the database says so, and
+  `done` says to call `sync()` before the session ends (the agent restarts after `done`, so nobody else will).
+  The text is ours and bounded: br's message passes through `_plain` (no control character, no advice that
+  names a br command, never empty), and the export counts as failed by the key `error` or a `code`, not by
+  a message that is not empty (a hostile id in br's message once blanked it, R15 P3-1). Cost: one `br sync
   --flush-only` per write (it exports the whole database; fine for the <200 open issues
   the docs recommend). **An id renamed in the JSONL is a limit, not a bug:** the
   import does not create the renamed row, the database lacks it, and br refuses to
@@ -212,10 +223,15 @@ Known limits:
   (a test pins that the JSONL is not touched and that `--force`, `--merge` and
   `--rebuild` are not in the grammar). A mass rename (a prefix migration) of more
   than about 150 rows is beyond the import check's read budget (`_SHOW_CALLS_MAX`, 300
-  `show` calls): the import is refused as `SYNC_CHECK_FAILED` with the first 20 ids and
+  `show` calls, about two per row: br answers `show` of a row only the JSONL has with
+  `SYNC_CONFLICT ... is not addressable in SQLite`, which `_show_existing` reads as "not in the
+  database", and halves the chunk; any other conflict fails closed; br previews at most 50 ids of
+  a plan, so the check reads every row itself only above 50 renamed rows): the import is refused as `SYNC_CHECK_FAILED` with the first 20 ids and
   a hint to read `git diff`, `init` says the same, and nothing is imported until a
   person acts. The village never
-  passes `--force`. The imports left are
+  passes `--force`. A pull that carries a newer edit of an issue that was closed (or changed) only locally
+  reopens it on the next `sync()`: br's import takes the newer row, as it did before R14. `done` therefore
+  says to call `sync()` before the session ends, so the close is in the JSONL before a pull can overwrite it. The imports left are
   `sync()` and the one `init` does, both through `BeadsBackend.run_import`, and
   `doctor(repair=true)`, which rebuilds a missing or damaged database from the JSONL
   (a database that does not exist has no claim to protect, like a fresh clone; a
