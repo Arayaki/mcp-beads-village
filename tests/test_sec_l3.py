@@ -809,9 +809,11 @@ class _FakeRun:
 
     def __init__(self):
         self.calls = []
+        self.envs = []
 
     def __call__(self, argv, **kw):
         self.calls.append((list(argv), kw.get("cwd")))
+        self.envs.append(kw.get("env"))
         if argv[:2] == ["br", "list"]:
             out = {"issues": [
                 {"id": "br-1", "title": EVIL, "status": EVIL, "priority": 1, "description": EVIL, "assignee": EVIL},
@@ -822,7 +824,8 @@ class _FakeRun:
                     "created_at": 12345, "issue_type": EVIL}]
         else:
             out = {}
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(out), stderr="")
+        # bytes: the dashboard runs br through cli_backend, which reads raw output
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(out).encode(), stderr=b"")
 
 
 async def _drive(ws, monkeypatch, select_task=True):
@@ -919,7 +922,8 @@ class TestDashboardBr:
             assert argv[:4] == ["br", "show", "--json", "--"] and len(argv) == 5
             assert argv[4] and not argv[4].startswith("-") and "=" not in argv[4]
             assert cwd == str(ws)  # never the 'ws' field of a message
-        assert all(cwd == str(ws) for _, cwd in fake.calls)
+        # (bv --version probes from bv_manager run from "/" and are not br calls)
+        assert all(cwd == str(ws) for a, cwd in fake.calls if a[0] == "br")
         assert not any("evil" in " ".join(a) for a, _ in fake.calls)
 
 
@@ -935,6 +939,35 @@ class TestDashboardBrUnit:
         assert fake.calls == []
         assert d.get_task_by_id("br-7", workspace="/tmp/evil-ws")["id"] == "br-7"
         assert fake.calls == [(["br", "show", "--json", "--", "br-7"], str(ws))]
+
+    def test_wiring_dashboard_br_calls_use_the_cli_backend_sink_and_trusted_env(self, ws, agent, monkeypatch):
+        """Cross-lane (L2 sink + L3 dashboard): no second argv builder, no relative PATH entry."""
+        from beads_village import cli_backend
+        from beads_village.dashboard import app as dash
+
+        fake = _FakeRun()
+        monkeypatch.setattr(dash.subprocess, "run", fake)
+        monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "rel/bin", os.environ.get("PATH", "")]))
+        built = []
+        real = cli_backend.BeadsBackend.build_cmd
+
+        def spy(self_, *a):
+            built.append(a)
+            return real(self_, *a)
+
+        monkeypatch.setattr(cli_backend.BeadsBackend, "build_cmd", spy)
+        d = dash.BeadsVillageDashboard(workspace=str(ws))
+        assert d.get_task_by_id("br-7")["id"] == "br-7"
+        assert built == [("show", "br-7")]
+        (argv, _), env = fake.calls[0], fake.envs[0]
+        assert argv == ["br", "show", "--json", "--", "br-7"]
+        assert env is not None and all(os.path.isabs(x) for x in env["PATH"].split(os.pathsep))
+        # a refused workspace (metadata.json pointing outside .beads) means br is not run at all
+        (ws / ".beads").mkdir(exist_ok=True)
+        (ws / ".beads" / "metadata.json").write_text('{"database": "../../other.db"}')
+        monkeypatch.delenv("BEADS_DIR", raising=False)
+        fake.calls.clear()
+        assert d.get_task_by_id("br-7") is None and fake.calls == []
 
 
 class TestWatcher:

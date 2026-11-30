@@ -21,6 +21,7 @@ from pathlib import Path
 import os
 
 from .. import safety
+from ..cli_backend import BeadsBackend
 from .watcher import DashboardWatcher
 
 
@@ -989,20 +990,13 @@ class BeadsVillageDashboard(App):
         if tid is None:
             return None
         try:
-            result = subprocess.run(
-                ['br', 'show', '--json', '--', tid],
-                capture_output=True,
-                text=True,
-                cwd=self.workspace,
-                timeout=5
-            )
-            if result.returncode == 0:
-                data = json.loads(result.stdout)
-                # br show returns a list, get first item
-                if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
-                    return data[0]
-                elif isinstance(data, dict):
-                    return data
+            # The one br argv builder: flags first, `--` before the id, trusted PATH.
+            data = BeadsBackend(self.workspace, timeout=5).run("show", tid)
+            # br show returns a list, get first item
+            if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
+                return data[0]
+            elif isinstance(data, dict) and "error" not in data:
+                return data
         except Exception:
             pass
         return None
@@ -1028,24 +1022,13 @@ class BeadsVillageDashboard(App):
     async def load_tasks(self) -> None:
         """Load tasks from beads"""
         try:
-            import subprocess
-            import json
-            
-            result = subprocess.run(
-                ['br', 'list', '--json', '--limit', '50'],
-                capture_output=True,
-                text=True,
-                cwd=self.workspace,
-                timeout=10
-            )
-            
-            if result.returncode != 0:
-                return
-            
-            tasks = json.loads(result.stdout)
-            # br wraps list output: {"issues": [...], "total": ...}
+            tasks = BeadsBackend(self.workspace, timeout=10).run("list", "--limit", "50")
             if isinstance(tasks, dict):
-                tasks = tasks.get('issues', [])
+                # br wraps list output: {"issues": [...], "total": ...}; run() unwraps it,
+                # so a dict is an error report or an unexpected shape.
+                tasks = tasks.get('issues', []) if "error" not in tasks else None
+            if not isinstance(tasks, list):
+                return
             
             # Group by status
             by_status = {
