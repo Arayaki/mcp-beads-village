@@ -164,7 +164,14 @@ function whyMissing(names, env = process.env, platform = process.platform, opts 
   const home = opts.home === undefined ? os.homedir() : opts.home;
   const exts = platform === 'win32' ? [...(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean), ''] : [''];
   const kept = new Set(trustedDirs(pathValue(env, platform), platform, opts));
-  const plain = (t) => String(t).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '?');
+  // a directory name shown in a message: no control, bidi or zero-width character, no backtick, bounded, no br command
+  // (R17 P3-2; the same rule as `_plain` in beads_village/programs.py)
+  const plain = (t) => {
+    const s = String(t).replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '?');
+    if (/`\s*br\s|--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)/.test(s)) return `<a name of ${s.length} characters that reads like a br command>`;
+    const q = s.replace(/`/g, "'");
+    return q.length <= 200 ? q : q.slice(0, 200) + '...';
+  };
   const where = [['the current directory', cwd], ...(opts.roots || []).map((r) => ['the workspace', r])];
   for (const raw of pathValue(env, platform).split(platform === 'win32' ? ';' : ':')) {
     const d = platform === 'win32' ? raw.replace(/^"(.*)"$/, '$1') : raw;

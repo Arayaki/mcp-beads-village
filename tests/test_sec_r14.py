@@ -249,7 +249,8 @@ class TestRunImportFailsClosed:
         monkeypatch.setattr(cb.subprocess, "run", spy)
         refused, proc = backend(ws, "agent-reviewer").run_import()
         assert proc is None and refused["code"] == "SYNC_CHECK_FAILED" and "Nothing was imported" in refused["error"]
-        assert not [c for c in ran if "--import-only" in c], ran
+        real_db = "--db=" + str(ws / ".beads" / "beads.db")
+        assert not [c for c in ran if "--import-only" in c and real_db in c], ran  # R18: the TRIAL runs it, on a copy
         assert held(ws, mine) == ("agent-victim", "in_progress")
 
     def test_p31_the_sync_tool_reports_it_and_runs_no_flush(self, synced, agent, monkeypatch):
@@ -691,25 +692,28 @@ class TestBreakReviewPythonSide:
 
 @needs_br
 class TestAMassRenameIsNamedNotWedged:
-    def test_p23_more_rows_than_the_read_budget_get_ids_and_a_hint(self, br_ws, agent, monkeypatch):
+    @pytest.mark.parametrize("n", [60, 250])
+    def test_p23_any_number_of_renamed_rows_is_judged_by_its_effect(self, br_ws, agent, n):
+        """R18: no `show` budget any more (the old check read every renamed row one call at a time and refused above
+        about 150). The trial import reads them all at once; what br does with them is what is shown."""
         b = backend(br_ws, "agent-victim")
         ids = [b.run("create", "t0", "-t", "task")["id"]]
         assert "error" not in b.run("update", ids[0], "--claim")
-        for i in range(1, 60):  # br previews at most 50 ids of a plan: more rows and the check must read every row itself
-            subprocess.run(["br", "create", f"t{i}", "-t", "task", "--no-auto-flush", "--no-auto-import", "--json",
-                            "--db=" + str(br_ws / ".beads" / "beads.db")], cwd=str(br_ws), env=trusted_env("agent-victim"), capture_output=True, check=True)
-        subprocess.run(["br", "sync", "--flush-only", "--json", "--db=" + str(br_ws / ".beads" / "beads.db")], cwd=str(br_ws), env=trusted_env("agent-victim"), capture_output=True, check=True)
+        db = "--db=" + str(br_ws / ".beads" / "beads.db")
+        for i in range(1, n):
+            subprocess.run(["br", "create", f"t{i}", "-t", "task", "--no-auto-flush", "--no-auto-import", "--json", db],
+                           cwd=str(br_ws), env=trusted_env("agent-victim"), capture_output=True, check=True)
+        subprocess.run(["br", "sync", "--flush-only", "--json", db], cwd=str(br_ws), env=trusted_env("agent-victim"), capture_output=True, check=True)
         p = br_ws / ".beads" / "issues.jsonl"
         rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
         for r in rows:
             r.update(id=r["id"] + "x", updated_at="2099-01-01T00:00:00Z")
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-        monkeypatch.setattr(cb, "_SHOW_CALLS_MAX", 3)  # a small budget stands in for 400 rows
         out = call(mt.tool_sync)
-        step = out["results"][0]
-        assert out["ok"] == 0 and step["ok"] is False and "renamed in bulk" in step["err"], out
-        assert 0 < len(step["ids"]) <= 20 and "git diff" in step["hint"]
-        assert "doctor" not in step["hint"] and held(br_ws, ids[0])[0] == "agent-victim"
+        assert held(br_ws, ids[0])[0] == "agent-victim"  # the claim is where it was
+        assert out["results"][0]["ok"] is True, out  # the import goes through: nothing held changed
+        flush = out["results"][1]  # br then refuses to export over rows the database lacks: named, with what a person does
+        assert out["ok"] == 0 and flush["ok"] is False and 0 < len(flush["ids"]) <= 20 and "git diff" in flush["hint"], out
 
 
 # ============================================================ docs

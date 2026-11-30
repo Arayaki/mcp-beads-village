@@ -40,10 +40,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import threading
+import urllib.parse
 from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
 from . import br_settings, programs, safety
@@ -223,7 +225,6 @@ _EXPORTED_BY_US = WRITE_KEYS
 _CONDITIONAL = {("update",), ("close",)}  # take --if-unchanged: the sink adds it from its own read
 _GROUPS = {"dep", "coordination"}  # commands whose 2nd token is a subcommand
 _MAX_TEXT = 4096
-_SHOW_CALLS_MAX = 300  # `show` calls the import check may spend on rows br has never heard of
 
 def trusted_path(environ: Dict[str, str] = os.environ, workspace: Optional[str] = None) -> str:
     """PATH reduced by the one rule of `programs.py`: no relative entry, no `node_modules/.bin`, nothing
@@ -305,7 +306,8 @@ def br_version_warning(workspace: Optional[str] = None) -> str:
             f"setting or a repo file the village does not check. Install {want} (npx beads-village --setup).")
 
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# control characters, line separators, and the bidi / zero-width characters that reorder or hide text (R17 P3-2)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
 _CONTROL_KEEP_LINES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")  # newline and tab stay: `\nHint:` is cut on them
 
 
@@ -389,6 +391,18 @@ def _read_small(path: str) -> Optional[str]:
         return None
 
 
+def _read_small_file(path: str) -> Optional[bytes]:
+    """Bytes of a small regular file (not a symlink), or None."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_CONFIG_BYTES:
+            return None
+        with open(path, "rb") as f:
+            return f.read(_MAX_CONFIG_BYTES + 1)
+    except OSError:
+        return None
+
+
 def _git_common_dir(root: str) -> Optional[str]:
     """The git common dir of the checkout at `root`, or None when it cannot be proven (git is not run).
 
@@ -424,36 +438,103 @@ _MAX_CONFIG_BYTES = 64 * 1024
 _CONFIG_VERDICTS: Dict[Tuple[str, str], Optional[str]] = {}  # (beads dir, sha256 of config.yaml) -> verdict
 
 
-def _read_jsonl(path: str) -> Optional[List[dict]]:
-    """Rows (dicts with a string id) of a JSONL file, or None when it is not a plain file of a sane size."""
+def _read_snapshot(path: str) -> Optional[bytes]:
+    """The bytes of a plain file of a sane size, or None. Read ONCE: the trial import and the check on these
+    bytes are what the import is judged by (`_trial_import`)."""
     try:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_JSONL_BYTES:
             return None
-        rows = []
         with open(path, "rb") as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict) and isinstance(row.get("id"), str):
-                    rows.append(row)
-        return rows
+            data = f.read(_MAX_JSONL_BYTES + 1)
+        return data if len(data) <= _MAX_JSONL_BYTES else None
     except OSError:
         return None
 
 
-class _Review(NamedTuple):
-    """What ONE `_import_refusal` read of the JSONL showed, for the check after that same import. It is returned,
-    never stored on the backend: a review kept between calls was reused by a later `sync(accept=)` whose own
-    review had found nothing, and put back a row the first call had refused (R11 P2-2)."""
+def _lines_readable(data: bytes) -> bool:
+    """Defence in depth, not a model of br: every line that is not blank is a JSON object with a string `id`.
+    br fails the whole import for any other line, so a file that fails here is refused at no cost to a valid
+    one (R17 P1-1: a line this check could not read was skipped, and br read it)."""
+    for line in data.split(b"\n"):
+        line = line.strip(b" \t\r\x0c")  # what br trims before it parses a row (`trim_ascii`)
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return False
+        if not (isinstance(row, dict) and isinstance(row.get("id"), str)):
+            return False
+    return True
 
-    approved: Dict[str, Tuple[str, str]]  # id -> (assignee, status) the JSONL row says, for every changed held row
-    hidden_ok: FrozenSet[str]  # ids the row turns into a template (meant to leave `br list`)
+
+def _digest(data: Optional[bytes]) -> str:
+    return hashlib.sha256(data).hexdigest() if data is not None else ""
+
+
+class _Review(NamedTuple):
+    """What ONE `_import_refusal` found, for the check after that same import. It is returned, never stored on the
+    backend: a review kept between calls was reused by a later `sync(accept=)` whose own review had found nothing,
+    and put back a row the first call had refused (R11 P2-2)."""
+
+    approved: Dict[str, Tuple[str, str]]  # id -> (assignee, status) the trial ended with, for every changed held row
+    hidden_ok: FrozenSet[str]  # ids the import turns into a template or a tombstone, or removes (meant to leave `br list`)
 
 
 _NO_REVIEW = _Review({}, frozenset())
+
+# What the effect check reads from br's database (br 0.7.6, `src/storage/schema.rs`). A database that lacks one
+# of these is a br the check was not written for: it refuses rather than guess.
+_HELD_COLUMNS = frozenset({"id", "assignee", "status", "is_template"})
+_NOT_HELD = ("closed", "tombstone")
+
+
+class _TrialError(Exception):
+    """The effect of the import could not be established. The text is for the caller (plain, bounded)."""
+
+
+def _held_rows(db_file: str, only_held: bool) -> Dict[str, Tuple[str, str, int]]:
+    """{id: (assignee, status, is_template)} read from br's SQLite file, read-only, straight from the table: no br
+    command lists templates, and none shows every row (`br list` hides templates; a tombstone needs `--status`).
+    With `only_held`, the rows somebody holds (an assignee, not closed or a tombstone); else every row.
+    Raises _TrialError when the file cannot be read or its `issues` table is not the one br 0.7.6 writes."""
+    con = None
+    try:
+        con = sqlite3.connect("file:" + urllib.parse.quote(db_file) + "?mode=ro", uri=True, timeout=10)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(issues)")}
+        if not _HELD_COLUMNS <= cols:
+            raise _TrialError("the database schema is not the one this check was written for (br 0.7.6): "
+                              "missing " + ", ".join(sorted(_HELD_COLUMNS - cols)))
+        out = {}
+        for iid, assignee, status, tmpl in con.execute("SELECT id, assignee, status, is_template FROM issues"):
+            if not isinstance(iid, str):
+                continue
+            row = (assignee or "", status or "", 1 if tmpl else 0)
+            if not only_held or (row[0] and row[1] not in _NOT_HELD):
+                out[iid] = row
+        return out
+    except sqlite3.Error as e:
+        raise _TrialError(f"the database could not be read ({type(e).__name__})") from None
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _copy_db(src_file: str, dst_file: str) -> None:
+    """A consistent copy of br's database through SQLite's backup API (the source is opened read-only)."""
+    src = dst = None
+    try:
+        src = sqlite3.connect("file:" + urllib.parse.quote(src_file) + "?mode=ro", uri=True, timeout=10)
+        dst = sqlite3.connect(dst_file)
+        src.backup(dst)
+    except sqlite3.Error as e:
+        raise _TrialError(f"the database could not be copied ({type(e).__name__})") from None
+    finally:
+        for c in (dst, src):
+            if c is not None:
+                c.close()
+    os.chmod(dst_file, 0o600)
 
 
 class BeadsBackend:
@@ -873,57 +954,6 @@ class BeadsBackend:
                 return broken, proc
             return None, proc
 
-    @staticmethod
-    def _not_in_database(out: Any, ids: List[str]) -> bool:
-        """True when br's answer to `show --allow-stale <ids>` says an id is not in the database: ISSUE_NOT_FOUND, or,
-        for a row only the JSONL has (a renamed id), SYNC_CONFLICT "<id> exists in JSONL but is not addressable in
-        SQLite" (R15 P3-3). That second text must name one of the ids asked for: a divergence about another row, or
-        any other conflict, is not an answer and fails closed."""
-        if not isinstance(out, dict):
-            return False
-        if out.get("code") == "ISSUE_NOT_FOUND":
-            return True
-        msg = str(out.get("error", ""))
-        return out.get("code") == "SYNC_CONFLICT" and "is not addressable in SQLite" in msg and any(f"issue {i} exists in JSONL" in msg for i in ids)
-
-    def _show_existing(self, ids: List[str], t: float, budget: Optional[List[int]] = None) -> Optional[List[dict]]:
-        """`show --allow-stale` for ids, tolerating ids that are not in the database (br fails the whole
-        call for one of them, so a failing chunk is halved). Ids a village agent could not hold (the id
-        validator refuses them) are skipped. None when a call fails for another reason or the budget (60
-        calls) runs out: the caller fails closed."""
-        budget = [60] if budget is None else budget
-        ok_ids = []
-        for i in ids:
-            try:
-                ok_ids.append(safety.validate_issue_id(i))
-            except safety.SafetyError:
-                continue
-        found: List[dict] = []
-        for k in range(0, len(ok_ids), 50):
-            chunk = ok_ids[k:k + 50]
-            if budget[0] <= 0:
-                return None
-            budget[0] -= 1
-            cmd = self._build("show", *chunk)[1]
-            cmd.insert(cmd.index("--"), "--allow-stale")  # not in the grammar: the JSONL is newer than the database here
-            out = self._exec(cmd, t, True, False)
-            if self._not_in_database(out, chunk) and len(chunk) > 1:
-                half = len(chunk) // 2
-                a = self._show_existing(chunk[:half], t, budget)
-                b = self._show_existing(chunk[half:], t, budget)
-                if a is None or b is None:
-                    return None
-                found += a + b
-            elif self._not_in_database(out, chunk):
-                continue
-            elif isinstance(out, dict) and "error" not in out and "id" in out:
-                found.append(out)
-            elif isinstance(out, list):
-                found += out
-            else:
-                return None
-        return found
-
     def _claims(self, t: float) -> Optional[Dict[str, Tuple[str, str]]]:
         """{id: (assignee, status)} of every issue somebody holds, read from the database as it is
         (`--allow-stale`: the JSONL may be newer). None when it cannot be read."""
@@ -987,139 +1017,58 @@ class BeadsBackend:
         }
 
     def _import_refusal(self, t: float, accept: Optional[List[str]] = None) -> Tuple[Optional[dict], _Review]:
-        """`br sync --import-only` writes issues into the database without passing `run`, so the
-        owner rule has to be applied to what it would write: a JSONL row newer than the database
-        row (br's rule) that changes the assignee or status of an issue somebody holds. Fails
-        closed: a plan that cannot be read refuses the import. br's own `--reconcile --dry-run`
-        names the file and the rows it would update; the file is then read here for the assignee and status.
+        """`br sync --import-only` writes issues into the database without passing `run`, so the owner rule has to be
+        applied to what it writes. It is applied to the EFFECT, not to a prediction (R18): the import is tried on a
+        private copy of the database with a snapshot of the JSONL (`_trial_import`), and every issue somebody holds
+        is compared before and after. A change to its assignee, its status or its template flag is a change to
+        review. How br gets there (which id, `external_ref`, content hash, trim rule or preview limit it matches a row
+        by) does not matter, so none of it is modelled here: R10, R12, R16 and R17 each found one more rule the
+        model missed. Fails closed: whatever cannot be read or tried refuses the import.
         Returns `(refusal or None, review)`; the review belongs to this one call (`_Review`)."""
         bad = self.workspace_error()
         if bad:
             return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}, _NO_REVIEW
+        # br's own dry-run plan is used for one thing only: which file it will read.
         plan = self.run("sync", "--reconcile", "--dry-run", timeout=t, unwrap=False)
         if isinstance(plan, dict) and "error" in plan:
             if "JSONL file not found" in str(plan["error"]):
                 return None, _NO_REVIEW  # nothing to import
             return {"error": f"cannot check the import: {_plain(plan['error'])}", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         try:
-            updated = int(plan["plan"]["updated"])
-            ids = plan["previews"]["updated_ids"]
             path = os.path.realpath(plan["jsonl_path"])
         except (KeyError, TypeError, ValueError):
             return {"error": "cannot check the import: unexpected br plan", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
-        if updated == 0:
-            return None, _NO_REVIEW
         root = os.path.realpath(self.beads_dir())
         if not path.startswith(root + os.sep):
             return {"error": "cannot check the import: the JSONL is outside .beads", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
-        rows = _read_jsonl(path)
-        db = self.run("list", "--status", "all", "--limit", "0", "--allow-stale", timeout=t)
-        if rows is None or not isinstance(db, list):
-            return {"error": "cannot check the import: JSONL or database unreadable", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
-        wanted = set(ids) if isinstance(ids, list) and len(ids) >= updated else None  # None: preview was cut
-        have = {r.get("id"): r for r in db if isinstance(r, dict)}
-        # `br list` does not list template rows, so a held issue that is one would be invisible to this
-        # check. Rows br will write (or, with a cut preview, any row of the file) that `list` did not show
-        # are read with `show`, which does (R10 break 2 P1-1).
-        missing = [r["id"] for r in rows if r["id"] not in have and (wanted is None or r["id"] in wanted)]
-        # br matches an incoming row to a database row by `external_ref` as well as by id, and names the DATABASE id
-        # as updated (R16 break P1-1): a row with a new id can change a held row. So the rows br will update are read
-        # too, whatever the JSONL calls them.
-        jsonl_ids = {r["id"] for r in rows}
-        missing += [i for i in sorted(wanted or ()) if i not in have and i not in jsonl_ids and i not in missing]
-        if missing:
-            # about two `show` calls per row br has never heard of (it fails the whole call for one), so the budget grows
-            # with the rows and stops at 300 calls (R14 break P2-3)
-            found = self._show_existing(missing, t, [min(max(60, 2 * len(missing) + 20), _SHOW_CALLS_MAX)])
-            if found is None:
-                shown = [i for i in missing if _valid_id(i)][:20]
-                return {
-                    "error": f"cannot check the import: {len(missing)} rows of the JSONL are not in the database and could not all be "
-                    f"read (an id renamed in bulk, e.g. a prefix migration?){': ' + ', '.join(shown) if shown else ''}"
-                    f"{' and more' if len(missing) > len(shown) else ''}. Nothing was imported.",
-                    "code": "SYNC_CHECK_FAILED", "ids": shown,
-                    "hint": "A person reads `git diff .beads/issues.jsonl`, then reverts the rename or, after that review, runs "
-                    "`br sync --import-only` (or `br sync --merge`) by hand. The database and the owners are as they were.",
-                }, _NO_REVIEW
-            have.update({r["id"]: r for r in found if isinstance(r, dict) and isinstance(r.get("id"), str)})
-        by_ref: Dict[str, List[str]] = {}
-        for i, r in have.items():
-            if isinstance(i, str) and isinstance(r.get("external_ref"), str) and r["external_ref"]:
-                by_ref.setdefault(r["external_ref"].strip(), []).append(i)  # br trims a ref before it matches
-        changed = []
-        approved, hidden_ok = {}, set()
-        via: Dict[str, str] = {}  # database id -> the row of another id that br pairs with it (for the reviewer)
-        mapped = set()  # database ids some JSONL row explains
-        twice = sorted({i for i in (ids if isinstance(ids, list) else []) if ids.count(i) > 1 and isinstance(have.get(i), dict)
-                        and have[i].get("assignee") and have[i].get("status") not in ("closed", "tombstone")})
-        if twice:
-            # br applies the rows in file order and the last one wins; which one that is, the check does not model
-            return {"error": f"the import would update claimed issues from more than one JSONL row ({', '.join(i for i in twice if _valid_id(i))[:300]}). "
-                    "Nothing was imported.", "code": "SYNC_CHECK_FAILED", "ids": [i for i in twice if _valid_id(i)][:20],
-                    "hint": "A person reads `git diff .beads/issues.jsonl` (two rows for one issue, e.g. a shared `external_ref`), then reverts it. "
-                    "The database and the owners are as they were."}, _NO_REVIEW
-        if wanted is None:
-            # The plan names no ids, and no br command says whether a ref belongs to a template (`br list` hides
-            # them), so a new row that carries a ref might be an alias of a hidden held issue (R16 delta P1-1).
-            # Every new row was read by a person under a cut preview before R16; only these still are.
-            risky = [r["id"] for r in rows if r["id"] not in have and isinstance(r.get("external_ref"), str) and r["external_ref"].strip()
-                     and r["external_ref"].strip() not in by_ref]
-            if risky:
-                shown = [i for i in risky if _valid_id(i)][:20]
-                return {"error": f"cannot check the import: the plan is cut and {len(risky)} new rows carry an external_ref that could belong to a hidden "
-                        f"(template) claimed issue{': ' + ', '.join(shown) if shown else ''}{' and more' if len(risky) > len(shown) else ''}. Nothing was imported.",
-                        "code": "SYNC_CHECK_FAILED", "ids": shown,
-                        "hint": "A person reads `git diff .beads/issues.jsonl`, then imports it by hand (`br sync --import-only`) or reverts it. "
-                        "The database and the owners are as they were."}, _NO_REVIEW
-        for row in rows:
-            targets = [row["id"]] if row["id"] in have else []
-            ref = row.get("external_ref")
-            ref = ref.strip() if isinstance(ref, str) else ""
-            if ref:
-                targets += [i for i in by_ref.get(ref, []) if i not in targets]
-                if tid_via := [i for i in by_ref.get(ref, []) if i != row["id"]]:
-                    for i in tid_via:
-                        via.setdefault(i, row["id"])
-            for tid in targets:
-                cur = have[tid]
-                if wanted is not None and tid not in wanted:
-                    continue
-                mapped.add(tid)
-                if not cur.get("assignee") or cur.get("status") in ("closed", "tombstone"):
-                    continue  # nobody holds it
-                # br's own plan (`wanted`) says which rows it will write. "Newer than the database row" is not
-                # re-derived here: br and Python read timestamps differently (nanoseconds, >64 characters, `UTC`,
-                # `:60`). Only when the preview was cut (wanted is None) is every row compared, whatever its age.
-                # A held issue turned into a template drops out of `br list` and out of every later check.
-                if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status") or row.get("is_template"):
-                    if tid not in changed:
-                        changed.append(tid)
-                    approved[tid] = (row.get("assignee") or "", row.get("status") or "")
-                    if row.get("is_template"):
-                        hidden_ok.add(tid)
-        unexplained = [i for i in sorted(wanted or ()) if i not in mapped and isinstance(have.get(i), dict)
-                       and have[i].get("assignee") and have[i].get("status") not in ("closed", "tombstone")]
-        if unexplained:
-            # br will update a held issue from a row that has neither its id nor its external_ref as we read it (br 0.7.6
-            # matches on id and on the trimmed external_ref; this is the net for a key we do not know). Which row that is,
-            # is br's business, so every row the database does not know must agree with the held issue on owner and
-            # status, else it is a change to review.
-            orphans = [r for r in rows if r["id"] not in have]
-            if not orphans:
-                shown = [i for i in unexplained if _valid_id(i)][:20]
-                return {"error": f"cannot check the import: br would update claimed issues that no JSONL row explains ({', '.join(shown)}). "
-                        "Nothing was imported.", "code": "SYNC_CHECK_FAILED", "ids": shown,
-                        "hint": "A person reads `git diff .beads/issues.jsonl` (an `external_ref` shared by two rows?), then reverts it. "
-                        "The database and the owners are as they were."}, _NO_REVIEW
-            for tid in unexplained:
-                cur = have[tid]
-                for row in orphans:
-                    if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status") or row.get("is_template"):
-                        if tid not in changed:
-                            changed.append(tid)
-                        approved[tid] = (row.get("assignee") or "", row.get("status") or "")
-                        if row.get("is_template"):
-                            hidden_ok.add(tid)
+        data = _read_snapshot(path)
+        if data is None or not _lines_readable(data):
+            return {"error": "cannot check the import: the JSONL is not a plain file of readable rows (a line that is not a JSON object "
+                    "with an id, a symlink, or too large). Nothing was imported.", "code": "SYNC_CHECK_FAILED",
+                    "hint": "A person reads `git diff .beads/issues.jsonl` and fixes or reverts it. The database and the owners are as they were."}, _NO_REVIEW
+        try:
+            before, after = self._trial_import(path, data, t)
+        except _TrialError as e:
+            return {"error": f"cannot check the import: {_plain(e)} Nothing was imported.", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
+        digest = _digest(data)
+        if _digest(_read_snapshot(path)) != digest:
+            return {"error": "the JSONL changed while the import was being checked (a pull?). Nothing was imported. Call sync() again.",
+                    "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
+        changed: List[str] = []
+        approved: Dict[str, Tuple[str, str]] = {}
+        hidden_ok = set()
+        for iid, (assignee, status, tmpl) in before.items():
+            end = after.get(iid)
+            if end is not None and end == (assignee, status, tmpl):
+                continue
+            changed.append(iid)
+            if end is None:
+                approved[iid] = (assignee, status)
+                hidden_ok.add(iid)  # the row is gone
+            else:
+                approved[iid] = (end[0], end[1])
+                if end[2] or end[1] == "tombstone":
+                    hidden_ok.add(iid)  # meant to leave `br list`: the post-import check must not read that as a loss
         review = _Review(approved, frozenset(hidden_ok))  # what an `accept` vouches for, per id: `run_import` checks the result against it
         if not changed:
             return None, review
@@ -1131,11 +1080,8 @@ class BeadsBackend:
             # process of this user can still run `br sync --import-only`.)
             rest = [i for i in changed if i not in accepted]
             if rest:
-                return self._refusal(rest, "not covered by accept=", via), review
-            if any(
-                isinstance(r, dict) and r.get("assignee") == self.actor and r.get("status") not in ("closed", "tombstone")
-                for r in have.values()
-            ):
+                return self._refusal(rest, "not covered by accept="), review
+            if any(a == self.actor for a, _s, _t in before.values()):
                 return {
                     "error": f"agent {self.actor} holds a claim and cannot accept an import of other agents' changes. "
                     "Finish or release it, or let an agent without a claim review and accept. Nothing was imported.",
@@ -1143,13 +1089,65 @@ class BeadsBackend:
                     "ids": changed[:100],
                 }, review
             return None, review
-        return self._refusal(changed, "", via), review
+        return self._refusal(changed, ""), review
+
+    def _trial_import(self, path: str, data: bytes, t: float) -> Tuple[Dict[str, Tuple[str, str, int]], Dict[str, Tuple[str, str, int]]]:
+        """Run the import on a private copy of the database, reading `data` (the snapshot of the JSONL), and return
+        the held rows before (the real database) and after (the copy). The copy lives in a 0700 directory of the
+        village's own data (outside the repo) and is removed whatever happens. Raises _TrialError."""
+        from . import state
+
+        try:
+            base = state.ws_data_dir(os.path.dirname(self.beads_dir()))
+            for old in os.listdir(base):  # left by a crash; this agent holds the owner lock, so none is in use
+                if old.startswith("bv-trial-"):
+                    shutil.rmtree(os.path.join(base, old), ignore_errors=True)
+            tdir = tempfile.mkdtemp(prefix="bv-trial-", dir=base)
+        except (OSError, safety.SafetyError) as e:
+            raise _TrialError(f"no private directory for the trial import ({type(e).__name__}).") from None
+        try:
+            beads = os.path.join(tdir, ".beads")
+            os.mkdir(beads, 0o700)
+            real = self.beads_dir()
+            before = _held_rows(self.db_path(), True)
+            copy = os.path.join(beads, "beads.db")
+            _copy_db(self.db_path(), copy)
+            for name in (br_settings.PROJECT_CONFIG, "metadata.json"):  # small files `workspace_error` has judged: br reads them on import
+                src = _read_small_file(os.path.join(real, name))
+                if src is not None:
+                    with open(os.path.join(beads, name), "wb") as f:
+                        f.write(src)
+            snap = os.path.join(beads, os.path.basename(path))
+            with open(snap, "wb") as f:
+                f.write(data)
+            self._run_trial(snap, copy, t)
+            return before, _held_rows(copy, False)
+        except OSError as e:
+            raise _TrialError(f"the trial import could not be set up ({type(e).__name__}).") from None
+        finally:
+            shutil.rmtree(tdir, ignore_errors=True)
+
+    def _run_trial(self, snap: str, copy: str, t: float) -> None:
+        """`br sync --import-only` on the copy, with the argv and the scrubbed environment of the real import, in the
+        copy's own directory. Raises _TrialError when br refuses it or fails: the real import would."""
+        cmd = [("--db=" + copy) if a.startswith("--db=") else a for a in self.build_cmd("sync", "--import-only")]
+        tdir = os.path.dirname(os.path.dirname(copy))
+        env = trusted_env(self.actor, self.working_dir)
+        env["BEADS_DIR"] = os.path.dirname(copy)
+        try:
+            proc = subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=tdir, env=env)
+        except subprocess.TimeoutExpired:
+            raise _TrialError("the trial import timed out.") from None
+        except FileNotFoundError as e:
+            raise _TrialError(str(e) or "br CLI not found.") from None
+        if proc.returncode != 0:
+            out = proc.stdout.decode("utf-8", "replace").strip() if proc.stdout else ""
+            msg = _json_error_message(out) or (proc.stderr.decode("utf-8", "replace")[:200] if proc.stderr else "") or f"br exited with code {proc.returncode}"
+            raise _TrialError(f"br refuses this JSONL: {_plain(msg, 200)}")
 
     @staticmethod
-    def _refusal(changed: List[str], note: str, via: Optional[Dict[str, str]] = None) -> dict:
-        via = via or {}
-        # an id changed through a row of another id (same external_ref): the diff shows that row, say so
-        shown = ", ".join(i + (f" (through row {via[i]}, same external_ref)" if i in via and _valid_id(via[i]) else "") for i in changed[:20])
+    def _refusal(changed: List[str], note: str) -> dict:
+        shown = ", ".join(i for i in changed[:20] if _valid_id(i))
         shown += f" and {len(changed) - 20} more" if len(changed) > 20 else ""
         why = f" ({note})" if note else ""
         how = (
@@ -1162,7 +1160,7 @@ class BeadsBackend:
             "error": f"the import would change the owner or status of claimed issues: {shown}{why}. Nothing was imported. "
             f"{how} Until the JSONL is imported or reverted, br answers SYNC_CONFLICT.",
             "code": "NOT_OWNER",
-            "ids": changed[:100],
+            "ids": [i for i in changed if _valid_id(i)][:100],
         }
 
     def _check_owner(self, key: Tuple[str, ...], ids: List[str], t: float) -> Tuple[Optional[str], Optional[dict]]:

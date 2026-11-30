@@ -221,28 +221,31 @@ Known limits:
   `git diff .beads/issues.jsonl`, then `br sync --merge` or revert the rename); the
   database, the owners and the JSONL stay as they were, and every read keeps working
   (a test pins that the JSONL is not touched and that `--force`, `--merge` and
-  `--rebuild` are not in the grammar). A mass rename (a prefix migration) of more
-  than about 150 rows is beyond the import check's read budget (`_SHOW_CALLS_MAX`, 300
-  `show` calls, about two per row: br answers `show` of a row only the JSONL has with
-  `SYNC_CONFLICT ... is not addressable in SQLite`, which `_show_existing` reads as "not in the
-  database", and halves the chunk; any other conflict fails closed; br previews at most 50 ids of
-  a plan, so the check reads every row itself only above 50 renamed rows): the import is refused as `SYNC_CHECK_FAILED` with the first 20 ids and
-  a hint to read `git diff`, `init` says the same, and nothing is imported until a
-  person acts. **br matches a JSONL row to a database row by `external_ref` as well as
-  by id** and names the database id as updated, so a row with a new id could change a held
-  issue (a template or tombstone is not listed, and the post-import undo cannot put it back:
-  R16 break P1-1). The import check therefore pairs every row with the database rows it can
-  mean: the row's id, and any row sharing its `external_ref`; the ids br's plan names are read
-  too (a held template is not in `br list`). br 0.7.6 matches on the id and on the `external_ref` after trimming it
-  (a row with the same content and no ref is a new issue). The ref is therefore trimmed on both
-  sides. A held id the plan names that no row explains is still compared with every row the
-  database does not know (a net for a key we do not know): one that changes owner or status is a
-  change to review, and with no such row at all the import is refused. An id that two rows map
-  to is refused (br applies the rows in file order, the last wins). Limit: when br's plan preview
-  is cut (more than 50 updated rows) the plan names no ids, `br list` hides templates, and no br
-  command finds a row by ref, so every new row that carries an `external_ref` is read by a person
-  (`SYNC_CHECK_FAILED`, ids named; every new row was, before R16). The refusal of an alias names
-  the row that carries the change ("through row ..."). The village never
+  `--rebuild` are not in the grammar). **The import is judged by its effect, not by a prediction (round 18).**
+  `sync()` used to predict what br would write: it re-read the JSONL and re-implemented br's matching (id,
+  trimmed `external_ref`, content hash, trim rules, the 50-id plan preview, hidden templates). Rounds 10, 12, 16
+  and 17 each found one more rule it had missed, so mirroring br was the root cause. Now, under the owner lock,
+  `_trial_import` (1) reads the JSONL once into a snapshot and hashes it, (2) copies the database with SQLite's
+  backup API into a private 0700 directory of the village's own data (outside the repo), with the project's
+  `config.yaml` and `metadata.json`, (3) runs the same `br sync --import-only` (same argv, same scrubbed
+  environment) on that private copy against the snapshot bytes, and (4) reads every issue somebody holds, from the real
+  database and from the copy, straight from the `issues` table (read-only; templates and tombstones included,
+  which no br command shows). A change to the assignee, the status or the template flag of a held issue, or a
+  held row that is gone, is a change to review: the import is refused with the ids, and `sync(accept=[ids])`
+  imports exactly those, as before. Only then does the real import run. The copy is removed whatever happens.
+  How br arrives at the effect (which key it matched a row by) is not modelled any more, so a new br rule cannot
+  open a hole in it. What stays as guards: a line that is not a JSON object with an `id` refuses the import
+  (br would refuse it too; a line the village could not read was once skipped while br read it, R17 P1-1); the
+  file is read again after the trial and the import is refused if it changed; a database whose `issues` table
+  lacks `id`, `assignee`, `status` or `is_template` (a br other than the 0.7.6 this was written against) fails
+  closed; and the claimed issues are read again after the real import, with an unapproved change put back.
+  Limits: the check is still not atomic with br's own read of the file (a `git pull` between the last hash check
+  and br's open is caught only by the post-import undo, and a tombstone or template made that way cannot be
+  put back); a mass rename imports, and br then refuses the export over rows the database lacks (named with
+  `ids` and a hint, below); the cost is a copy of the database and a second import per `sync()`
+  (measured in `R18-rework.md`). br previews at most 50 ids of a plan and the check does not depend on it:
+  `br sync --reconcile --dry-run` is used only to learn which file br will read.
+  The village never
   passes `--force`. A pull that carries a newer edit of an issue that was closed (or changed) only locally
   reopens it on the next `sync()`: br's import takes the newer row, as it did before R14. `done` therefore
   says to call `sync()` before the session ends, so the close is in the JSONL before a pull can overwrite it. The imports left are
@@ -251,12 +254,8 @@ Known limits:
   (a database that does not exist has no claim to protect, like a fresh clone; a
   damaged one is rebuilt the same way, so whoever can damage `beads.db` can also
   choose the owners from the JSONL, which is the same power as deleting it; on a
-  healthy database it keeps owners). `br sync --reconcile --dry-run` names
-  the JSONL and the rows br would update, and the import is refused when one of
-  them changes the assignee or status of an issue somebody holds (checked under
-  the owner lock, nothing imported). The rows are the ones br itself lists as
-  updated (when br cuts the list at 50, every row is compared): the guard does
-  not judge timestamps, and it compares only assignee and status: the title,
+  healthy database it keeps owners). The guard does not judge timestamps, and it compares only assignee,
+  status and the template flag: the title,
   description and notes of a claimed issue are not compared, so a JSONL change
   can rewrite what an agent reads in its own claim. **The check is not atomic
   with the import**: the guard reads the JSONL, then br reads it again, and a
@@ -267,9 +266,8 @@ Known limits:
   reports each id with what it found (`ok:0`, "put back"). An accepted id is
   checked against the row the reviewer saw, not exempted. The restore runs under
   the owner lock, as does `reclaim`, so a legitimate takeover cannot land inside
-  an import. The guard and the check read who holds what with `br show` as well as
-  `br list`, because `list` does not show template rows (a held issue turned into
-  a template would vanish from every check); a JSONL row with `is_template` for a
+  an import. The effect check reads who holds what from the table, because `br list`
+  does not show template rows; a JSONL row with `is_template` for a
   held issue is refused like an owner change. Residual: a row that the racing
   writer turns into a `tombstone` cannot be restored (`br update` and `reopen`
   refuse tombstones): the reply says so, naming the id (the row stays readable

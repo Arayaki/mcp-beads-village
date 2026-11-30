@@ -433,36 +433,18 @@ class TestAcceptReviewedImport:
 class TestBreakReviewFindings:
     def test_break_p11_a_change_that_lands_after_the_guard_read_is_put_back(self, synced, monkeypatch):
         """The guard read the JSONL, then br reads it again: a writer in between is caught afterwards."""
-        from beads_village import cli_backend as cb
-
         ws, mine, free = synced
         tamper(ws, free, title="benign pull")  # so the guard lets the import run
-        real = cb._read_jsonl
-
-        def read_then_attack(path):
-            rows = real(path)
-            tamper(ws, mine, assignee="agent-attacker")  # the concurrent writer, after the guard's read
-            return rows
-
-        monkeypatch.setattr(cb, "_read_jsonl", read_then_attack)
+        attack_after_guard(monkeypatch, ws, mine, assignee="agent-attacker")  # the concurrent writer, after the guard's read
         out = call(mt.tool_sync)
         step = imported(out)
         assert step["ok"] is False and mine in json.dumps(step) and "put back" in step["err"], out
         assert held(ws, mine) == ("agent-victim", "in_progress")
 
     def test_break_p11_also_a_change_to_status_and_a_row_closed_by_the_race(self, synced, monkeypatch):
-        from beads_village import cli_backend as cb
-
         ws, mine, free = synced
         tamper(ws, free, title="benign pull")
-        real = cb._read_jsonl
-
-        def read_then_attack(path):
-            rows = real(path)
-            tamper(ws, mine, status="closed", assignee="agent-attacker")
-            return rows
-
-        monkeypatch.setattr(cb, "_read_jsonl", read_then_attack)
+        attack_after_guard(monkeypatch, ws, mine, status="closed", assignee="agent-attacker")
         assert imported(call(mt.tool_sync))["ok"] is False
         assert held(ws, mine) == ("agent-victim", "in_progress")
 
@@ -572,18 +554,28 @@ class TestBreakDocs:
 # ============================================================ R10 break review 2 (R10-break2.md)
 
 
-def attack_after_guard(monkeypatch, ws, mine, **fields):
-    """A writer that is not a village agent changes the claimed row right after the guard read the file."""
+def after_guard(monkeypatch, attack):
+    """Run `attack()` once the guard has finished with the JSONL: right after its last read of the file (R18: the
+    guard reads it, tries the import on a copy, then reads it again to see it did not change). What is left is the
+    window between that read and br's own read in the real import, which only the post-import check covers."""
     from beads_village import cli_backend as cb
 
-    real = cb._read_jsonl
+    real = cb._read_snapshot
+    calls = []
 
     def read_then_attack(path):
-        rows = real(path)
-        tamper(ws, mine, **fields)
-        return rows
+        data = real(path)
+        calls.append(1)
+        if len(calls) % 2 == 0:
+            attack()
+        return data
 
-    monkeypatch.setattr(cb, "_read_jsonl", read_then_attack)
+    monkeypatch.setattr(cb, "_read_snapshot", read_then_attack)
+
+
+def attack_after_guard(monkeypatch, ws, mine, **fields):
+    """A writer that is not a village agent changes the claimed row right after the guard read the file."""
+    after_guard(monkeypatch, lambda: tamper(ws, mine, **fields))
 
 
 def row_in_jsonl(ws, iid):
@@ -657,17 +649,7 @@ class TestBreakReview2:
                 raise RuntimeError("boom")
             return real(self, *a)
 
-        from beads_village import cli_backend as cb
-
-        real_read = cb._read_jsonl
-
-        def read_then_attack(path):
-            rows = real_read(path)
-            tamper(ws, mine, assignee="agent-attacker")
-            tamper(ws, second, assignee="agent-attacker")
-            return rows
-
-        monkeypatch.setattr(cb, "_read_jsonl", read_then_attack)
+        after_guard(monkeypatch, lambda: (tamper(ws, mine, assignee="agent-attacker"), tamper(ws, second, assignee="agent-attacker")))
         monkeypatch.setattr(BeadsBackend, "_build", flaky)
         step = imported(call(mt.tool_sync))
         monkeypatch.setattr(BeadsBackend, "_build", real)

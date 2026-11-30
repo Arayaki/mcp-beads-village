@@ -153,14 +153,20 @@ class TestFormFeedAroundARow:
         refused(out)
         still_held(br_ws, h)
 
-    def test_p11_read_jsonl_fails_closed_on_a_line_it_cannot_read(self, tmp_path):
+    def test_p11_lines_readable_trims_what_br_trims_and_fails_closed_on_the_rest(self):
+        assert cb._lines_readable(b'{"id":"a-1"}\n\x0c{"id":"a-2"}\x0c\n\n   \n\r\n')  # the form feed is trimmed as br does
+        assert not cb._lines_readable(b'{"id":"a-1"}\n\xc2\xa0{"id":"a-2"}\n')  # NBSP: br's plan reads it, its import does not
+        assert not cb._lines_readable(b'{"id":"a-1"}\n{"id": 5}\n')
+        assert not cb._lines_readable(b'{"id":"a-1"}\n[1]\n')
+        assert not cb._lines_readable(b'{"id":"a-1"}\nnot json\n')
+
+    def test_p11_read_snapshot_refuses_a_link_and_a_directory(self, tmp_path):
         f = tmp_path / "x.jsonl"
-        f.write_bytes(b'{"id":"a-1"}\n\x0c{"id":"a-2"}\x0c\n\n   \n')
-        assert [r["id"] for r in cb._read_jsonl(str(f))] == ["a-1", "a-2"]  # the form feed is trimmed as br does
-        f.write_bytes(b'{"id":"a-1"}\n\xc2\xa0{"id":"a-2"}\n')  # NBSP: br's plan reads it, its import does not
-        assert cb._read_jsonl(str(f)) is None
-        f.write_bytes(b'{"id":"a-1"}\n{"id": 5}\n')
-        assert cb._read_jsonl(str(f)) is None
+        f.write_bytes(b'{"id":"a-1"}\n')
+        (tmp_path / "l.jsonl").symlink_to(f)
+        assert cb._read_snapshot(str(f)) == b'{"id":"a-1"}\n'
+        assert cb._read_snapshot(str(tmp_path / "l.jsonl")) is None
+        assert cb._read_snapshot(str(tmp_path)) is None
 
 
 # ============================================================ P1-2: an existing id with a hidden template's ref
@@ -256,6 +262,25 @@ class TestEffectNotPrediction:
                                        else dict(r, title=r["title"] + "!", updated_at=LATER)) for r in rows])
         step = refused(call(mt.tool_sync))
         assert h in json.dumps(step)
+        still_held(br_ws, h)
+
+    def test_r18_two_rows_that_map_onto_one_held_issue_are_refused_by_br_and_the_claim_stays(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3, ref="EXT-1")
+        p, rows = rows_of(br_ws)
+        held_row = next(r for r in rows if r["id"] == h)
+        write_lines(br_ws, [json.dumps(r) for r in rows] + [json.dumps(dict(held_row, id=h + "x", assignee="agent-attacker", updated_at=LATER))])
+        out = call(mt.tool_sync)
+        refused(out)
+        still_held(br_ws, h)
+
+    def test_r18_an_alias_row_older_than_the_database_row_changes_nothing_and_is_imported(self, br_ws, agent):
+        h, ids = make_held(br_ws, 3, ref="EXT-1")
+        p, rows = rows_of(br_ws)
+        old = dict(next(r for r in rows if r["id"] == h), id=h + "x", assignee="agent-attacker", updated_at="2001-01-01T00:00:00Z")
+        others = [dict(r, title=r["title"] + "!", updated_at=LATER) if r["id"] == ids[0] else r for r in rows if r["id"] != h]
+        write_lines(br_ws, [json.dumps(r) for r in others] + [json.dumps(old)])  # H's own row is gone: br pairs the alias with H and skips it
+        out = call(mt.tool_sync)
+        assert out["results"][0]["ok"] is True, out
         still_held(br_ws, h)
 
     def test_r18_a_held_row_turned_into_a_template_is_refused_and_accept_imports_it(self, br_ws, agent):

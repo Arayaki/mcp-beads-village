@@ -185,8 +185,19 @@ def find_all(name: str, environ=None, workspace: Optional[str] = None, dirs: Opt
     return found
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")  # control, line separator, bidi, zero-width
+_LOOKS_LIKE_BR = re.compile(r"`\s*br\s|--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)")
+
+
 def _plain(text: str) -> str:
-    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "?", text)
+    """A directory name (the user's PATH, the repo's folders) shown in a message: no control, bidi or zero-width
+    character, no backtick to close the code span it sits in, bounded, and no br command a reader could run
+    (R17 P3-2). The same rule is in `bin/lib/exec.js` (`plain`)."""
+    text = _CONTROL.sub("?", text)
+    if _LOOKS_LIKE_BR.search(text):
+        return f"<a name of {len(text)} characters that reads like a br command>"
+    text = text.replace("`", "'")
+    return text if len(text) <= 200 else text[:200] + "..."
 
 
 def why_missing(name: str, environ=None, workspace: Optional[str] = None) -> str:

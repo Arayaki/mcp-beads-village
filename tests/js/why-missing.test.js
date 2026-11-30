@@ -71,3 +71,15 @@ test('the launcher with no python anywhere keeps the plain message', { skip: pro
   assert.strictEqual(r.status, 1);
   assert.ok(r.stderr.includes('Python 3.10+ not found') && !r.stderr.includes('current directory'), r.stderr);
 });
+
+test('whyMissing shows bidi and zero-width characters in a directory name as ? and names no br command (R17 P3-2)', { skip: process.platform === 'win32' }, () => {
+  const cwd = tmp();
+  for (const name of ['u\u202eexe.gnp', 'z\u200bw', 'p\u2066q']) {
+    exe(path.join(cwd, name), 'br');
+    const why = whyMissing(['br'], { PATH: path.join(cwd, name) }, 'linux', { cwd, home: '/nope' });
+    assert.ok(why && !/[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/.test(why), JSON.stringify(why));
+  }
+  exe(path.join(cwd, 'q`br sync --force`'), 'br');
+  const why = whyMissing(['br'], { PATH: path.join(cwd, 'q`br sync --force`') }, 'linux', { cwd, home: '/nope' });
+  assert.ok(why && !why.includes('sync --force'), JSON.stringify(why));
+});
