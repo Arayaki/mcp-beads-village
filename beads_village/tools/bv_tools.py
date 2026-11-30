@@ -1,11 +1,9 @@
-import os
-import subprocess
 import sys
-from typing import Optional
 
+from .. import safety
 from .. import state as _state
 from ..helpers import j
-from ..bv_manager import get_bv_manager, BvManager
+from ..bv_manager import get_bv_manager, BvManager, launch_terminal
 
 
 def _get_workspace() -> str:
@@ -57,7 +55,7 @@ async def tool_bv_priority(args: dict) -> str:
     Args:
         limit: Max issues to return (default 5)
     """
-    limit = args.get("limit", 5)
+    limit = safety.opt_int(args, "limit", 1, 100, 5)
     bv = _get_bv()
     if not bv.is_available:
         return j(
@@ -81,8 +79,8 @@ async def tool_bv_diff(args: dict) -> str:
         bv_diff(since='v1.0.0')  # Changes since tag
         bv_diff(since='3 days ago')  # Changes in last 3 days
     """
-    since = args.get("since")
-    as_of = args.get("as_of")
+    since = safety.opt_str(args, "since", max=256)
+    as_of = safety.opt_str(args, "as_of", max=256)
     bv = _get_bv()
     if not bv.is_available:
         return j({"error": "bv not available", "hint": "Install bv for diff analysis"})
@@ -101,7 +99,7 @@ async def tool_bv_tui(args: dict) -> str:
     Args:
         recipe: Filter preset (default, actionable, recent, blocked, high-impact, stale)
     """
-    recipe = args.get("recipe")
+    recipe = safety.opt_str(args, "recipe", max=64)
     bv = _get_bv()
     if not bv.is_available:
         return j({"error": "bv not available", "hint": "Install bv for TUI dashboard"})
@@ -133,13 +131,8 @@ async def tool_village_tui(args: dict) -> str:
     - File locks and messages
     - Real-time updates
     """
-    import shutil
-
-    python_exe = sys.executable
-    workspace = _state.WS
-
     try:
-        import textual
+        import textual  # noqa: F401
     except ImportError:
         return j(
             {
@@ -148,91 +141,19 @@ async def tool_village_tui(args: dict) -> str:
             }
         )
 
+    # argv list, never a shell string: the workspace path is data (see
+    # bv_manager.launch_terminal).
+    argv = [sys.executable, "-m", "beads_village.dashboard", _state.WS]
     try:
-        if sys.platform == "win32":
-            cmd = f'start "Beads Village Dashboard" cmd /c ""{python_exe}" -m beads_village.dashboard "{workspace}" & pause"'
-            subprocess.Popen(cmd, shell=True, cwd=workspace)
-        elif sys.platform == "darwin":
-            escaped_ws = workspace.replace('"', '\\"')
-            escaped_py = python_exe.replace('"', '\\"')
-            script = f'cd "{escaped_ws}" && "{escaped_py}" -m beads_village.dashboard "{escaped_ws}"'
-            subprocess.Popen(
-                [
-                    "osascript",
-                    "-e",
-                    f'tell application "Terminal" to do script "{script}"',
-                ]
+        if not launch_terminal(argv, _state.WS):
+            return j(
+                {
+                    "error": "No terminal emulator found",
+                    "hint": "Install gnome-terminal, xterm, konsole, xfce4-terminal, alacritty, or kitty",
+                }
             )
-        else:
-            terminals = [
-                "gnome-terminal",
-                "xterm",
-                "konsole",
-                "xfce4-terminal",
-                "alacritty",
-                "kitty",
-            ]
-            launched = False
-            for term in terminals:
-                if shutil.which(term):
-                    if term == "gnome-terminal":
-                        subprocess.Popen(
-                            [
-                                term,
-                                "--",
-                                python_exe,
-                                "-m",
-                                "beads_village.dashboard",
-                                workspace,
-                            ],
-                            start_new_session=True,
-                        )
-                    elif term in ("alacritty", "kitty"):
-                        subprocess.Popen(
-                            [
-                                term,
-                                "-e",
-                                python_exe,
-                                "-m",
-                                "beads_village.dashboard",
-                                workspace,
-                            ],
-                            start_new_session=True,
-                        )
-                    elif term == "konsole":
-                        subprocess.Popen(
-                            [
-                                term,
-                                "-e",
-                                python_exe,
-                                "-m",
-                                "beads_village.dashboard",
-                                workspace,
-                            ],
-                            start_new_session=True,
-                        )
-                    else:
-                        subprocess.Popen(
-                            [
-                                term,
-                                "-e",
-                                f'{python_exe} -m beads_village.dashboard "{workspace}"',
-                            ],
-                            cwd=workspace,
-                            start_new_session=True,
-                        )
-                    launched = True
-                    break
-
-            if not launched:
-                return j(
-                    {
-                        "error": "No terminal emulator found",
-                        "hint": "Install gnome-terminal, xterm, konsole, xfce4-terminal, alacritty, or kitty",
-                    }
-                )
-
         return j({"ok": 1, "message": "Village Dashboard launched in new terminal"})
-
+    except safety.SafetyError:
+        raise
     except Exception as e:
         return j({"error": str(e), "hint": "Failed to launch dashboard"})
