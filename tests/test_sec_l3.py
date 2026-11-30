@@ -919,8 +919,9 @@ class TestDashboardBr:
         shows = [(a, cwd) for a, cwd in fake.calls if a[:2] == ["br", "show"]]
         assert shows, "the valid done:br-7 message should still be looked up"
         for argv, cwd in shows:
-            assert argv[:4] == ["br", "show", "--json", "--"] and len(argv) == 5
-            assert argv[4] and not argv[4].startswith("-") and "=" not in argv[4]
+            assert argv[:3] == ["br", "show", "--json"] and argv[3] == f"--db={ws}/.beads/beads.db"
+            assert argv[4] == "--" and len(argv) == 6
+            assert argv[5] and not argv[5].startswith("-") and "=" not in argv[5]
             assert cwd == str(ws)  # never the 'ws' field of a message
         # (bv --version probes from bv_manager run from "/" and are not br calls)
         assert all(cwd == str(ws) for a, cwd in fake.calls if a[0] == "br")
@@ -938,7 +939,7 @@ class TestDashboardBrUnit:
             assert d.get_task_by_id(bad, workspace="/tmp/evil-ws") is None
         assert fake.calls == []
         assert d.get_task_by_id("br-7", workspace="/tmp/evil-ws")["id"] == "br-7"
-        assert fake.calls == [(["br", "show", "--json", "--", "br-7"], str(ws))]
+        assert fake.calls == [(["br", "show", "--json", f"--db={ws}/.beads/beads.db", "--", "br-7"], str(ws))]
 
     def test_wiring_dashboard_br_calls_use_the_cli_backend_sink_and_trusted_env(self, ws, agent, monkeypatch):
         """Cross-lane (L2 sink + L3 dashboard): no second argv builder, no relative PATH entry."""
@@ -949,18 +950,18 @@ class TestDashboardBrUnit:
         monkeypatch.setattr(dash.subprocess, "run", fake)
         monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "rel/bin", os.environ.get("PATH", "")]))
         built = []
-        real = cli_backend.BeadsBackend.build_cmd
+        real = cli_backend.BeadsBackend._build
 
         def spy(self_, *a):
             built.append(a)
             return real(self_, *a)
 
-        monkeypatch.setattr(cli_backend.BeadsBackend, "build_cmd", spy)
+        monkeypatch.setattr(cli_backend.BeadsBackend, "_build", spy)
         d = dash.BeadsVillageDashboard(workspace=str(ws))
         assert d.get_task_by_id("br-7")["id"] == "br-7"
         assert built == [("show", "br-7")]
         (argv, _), env = fake.calls[0], fake.envs[0]
-        assert argv == ["br", "show", "--json", "--", "br-7"]
+        assert argv == ["br", "show", "--json", f"--db={ws}/.beads/beads.db", "--", "br-7"]
         assert env is not None and all(os.path.isabs(x) for x in env["PATH"].split(os.pathsep))
         # a refused workspace (metadata.json pointing outside .beads) means br is not run at all
         (ws / ".beads").mkdir(exist_ok=True)

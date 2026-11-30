@@ -369,27 +369,17 @@ async def tool_update(args: dict) -> str:
     if not flags:
         return j({"error": "nothing to update", "hint": "Pass plan, note, check, or ac."})
 
-    # Only the owner may write (C-02). Read fresh, check, then write with
-    # --if-unchanged so the check and the write cannot race. An unassigned
-    # issue stays open to everyone.
-    shown = await br("show", issue_id)
-    issue = shown[0] if isinstance(shown, list) and shown else shown
-    if isinstance(issue, dict) and issue.get("error"):
-        return j({"error": issue["error"], "hint": f"Use 'show {issue_id}' to check the task."})
-    try:
-        safety.assert_owner(issue, lifecycle.AGENT)
-    except safety.NotOwner as e:
-        return j(
-            {
-                "error": str(e),
-                "hint": "Use reclaim() if the owner is gone. After a restart set BEADS_AGENT to keep your id.",
-            }
-        )
-    if issue.get("updated_at"):
-        flags += ["--if-unchanged", issue["updated_at"]]
-
+    # Only the owner may write (C-02): the check, and the --if-unchanged token that ties the
+    # write to the issue it checked, are done by BeadsBackend.run for every update.
     r = await br("update", issue_id, *flags)
     if isinstance(r, dict) and r.get("error"):
+        if r.get("code") == "NOT_OWNER":
+            return j(
+                {
+                    "error": r["error"],
+                    "hint": "Use reclaim() if the owner is gone. After a restart set BEADS_AGENT to keep your id.",
+                }
+            )
         return j({"error": r["error"], "hint": f"Use 'show {issue_id}' to check the task."})
 
     shown = await br("show", issue_id)

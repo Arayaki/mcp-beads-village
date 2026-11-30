@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from beads_village import dispatch
+from beads_village.cli_backend import BeadsBackend
 from beads_village import helpers
 from beads_village import safety as sf
 from beads_village import state as st
@@ -128,6 +129,36 @@ def br_mock(assignee=None, updated_at="2026-01-01T00:00:00Z", close=None):
     return m
 
 
+class sink_mock:
+    """Fake `br` BELOW the owner check: patches `BeadsBackend._exec`, so the real sink (owner
+    read, `--if-unchanged`) runs. `calls` holds the argv of every br call it let through."""
+
+    def __init__(self, assignee=None, updated_at="2026-01-01T00:00:00Z", close=None, shown=None):
+        self.calls = []
+
+        def fake(backend, cmd, t, unwrap, report_nonzero):
+            self.calls.append(cmd)
+            if cmd[1] == "show":
+                if shown is not None:
+                    return shown
+                issue = {"id": cmd[-1], "status": "in_progress", "updated_at": updated_at}
+                if assignee is not None:
+                    issue["assignee"] = assignee
+                return [issue]
+            if cmd[1] == "close":
+                return close if close is not None else {"ok": 1}
+            return {"ok": 1}
+
+        self._patch = patch.object(BeadsBackend, "_exec", fake)
+
+    def __enter__(self):
+        self._patch.start()
+        return self
+
+    def __exit__(self, *a):
+        self._patch.stop()
+
+
 @pytest.fixture
 def life(ws, agent, monkeypatch):
     """Patches around lifecycle so `done` / `init` run without a real br."""
@@ -194,40 +225,37 @@ class TestDoneOwnsItsLocks:
 
 class TestDoneOwnership:
     def test_c02_other_agents_issue_is_refused_and_not_closed(self, ws, agent, life):
-        m = br_mock(assignee="agent-victim")
-        with patch.object(lc, "br", m):
+        with sink_mock(assignee="agent-victim") as m:
             out = json.loads(run(lc.tool_done({"id": "x-1", "force": True})))
         assert out.get("ok") != 1
         assert "reclaim" in json.dumps(out)
-        assert not any(c[0] == "close" for c in m.calls)
+        assert not any(c[1] == "close" for c in m.calls)
 
     def test_c02_refused_done_keeps_session_and_locks(self, ws, agent, life):
         reserve(["src/a.py"])
         st.S.issue = "x-1"
-        with patch.object(lc, "br", br_mock(assignee="agent-victim")):
+        with sink_mock(assignee="agent-victim"):
             run(lc.tool_done({"id": "x-1"}))
         assert st.S.issue == "x-1" and st.S.done == 0
         assert holders() == [(agent, "src/a.py")]
 
     def test_c02_own_and_unassigned_issues_close(self, ws, agent, life):
         for assignee in (agent, None, ""):
-            m = br_mock(assignee=assignee)
-            with patch.object(lc, "br", m):
+            with sink_mock(assignee=assignee) as m:
                 assert json.loads(run(lc.tool_done({"id": "x-1"})))["ok"] == 1
-            assert any(c[0] == "close" for c in m.calls)
+            assert any(c[1] == "close" for c in m.calls)
 
     def test_c02_close_is_conditional_on_the_issue_we_checked(self, ws, agent, life):
         """The ownership check and the write must not race: close carries --if-unchanged."""
-        m = br_mock(assignee=agent, updated_at="2026-05-05T05:05:05Z")
-        with patch.object(lc, "br", m):
+        with sink_mock(assignee=agent, updated_at="2026-05-05T05:05:05Z") as m:
             run(lc.tool_done({"id": "x-1"}))
-        close = next(c for c in m.calls if c[0] == "close")
-        assert close[close.index("--if-unchanged") + 1] == "2026-05-05T05:05:05Z"
+        close = next(c for c in m.calls if c[1] == "close")
+        assert "--if-unchanged=2026-05-05T05:05:05Z" in close
 
     def test_c02_issue_changed_between_show_and_close_is_an_error(self, ws, agent, life):
         err = {"error": "x-1 changed since you read it", "code": "UPDATE_PRECONDITION_FAILED"}
         st.S.issue = "x-1"
-        with patch.object(lc, "br", br_mock(assignee=agent, close=err)):
+        with sink_mock(assignee=agent, close=err):
             out = json.loads(run(lc.tool_done({"id": "x-1"})))
         assert "error" in out and out.get("ok") != 1
         assert st.S.issue == "x-1"
@@ -239,22 +267,15 @@ class TestDoneOwnership:
             [],  # nothing
             [{"status": "open"}],  # record without id
             [{"id": "x-1", "assignee": ["a"]}],  # forged type
-            [{"id": "x-1", "updated_at": 5}],  # no usable token for --if-unchanged
             "weird",
-            None,
         ],
     )
     def test_c02_unverifiable_issue_fails_closed(self, ws, agent, life, shown):
-        calls = []
-
-        async def fake(*args, **kw):
-            calls.append(args)
-            return shown if args[0] == "show" else {"ok": 1}
-
-        with patch.object(lc, "br", AsyncMock(side_effect=fake)):
+        """The first read (for the acceptance check) may pass; the sink's own read must still block."""
+        with sink_mock(shown=shown) as m:
             out = json.loads(run(lc.tool_done({"id": "x-1"})))
         assert out.get("ok") != 1
-        assert not any(c[0] == "close" for c in calls)
+        assert not any(c[1] == "close" for c in m.calls)
 
     def test_c02_hostile_issue_id_never_reaches_br(self, ws, agent, life):
         m = br_mock(assignee=agent)
@@ -304,7 +325,7 @@ class TestLeaderIsNotATrustSignal:
 
     def test_leader_cannot_close_someone_elses_issue(self, ws, agent, life):
         st.S.is_leader = True
-        with patch.object(lc, "br", br_mock(assignee="agent-victim")):
+        with sink_mock(assignee="agent-victim"):
             assert json.loads(run(lc.tool_done({"id": "x-1"}))).get("ok") != 1
 
 

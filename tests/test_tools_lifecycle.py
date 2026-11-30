@@ -147,12 +147,13 @@ async def _run_init(tmp_path, br_mock):
 
 
 @pytest.mark.asyncio
-async def test_init_pins_db_to_workspace(tmp_path):
+async def test_init_is_plain_the_backend_pins_the_db(tmp_path):
+    """The `--db` pin lives in BeadsBackend.build_cmd (test_sec_r6.py): init passes no flag."""
     br_mock = AsyncMock(return_value={"ok": 1})
     await _run_init(tmp_path, br_mock)
     args = br_mock.await_args.args
     assert args[0] == "init"
-    assert args[1:] == ("--db", os.path.join(str(tmp_path), ".beads", "beads.db"))
+    assert args == ("init",)
 
 
 @pytest.mark.asyncio

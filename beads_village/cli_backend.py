@@ -15,6 +15,13 @@ here and not at each call site:
   with `-` cannot be read as the next flag.
 * Issue ids are checked with `safety.validate_issue_id`; free text with
   `safety.check_text`. `--actor` is always the server's own identity.
+* `--db` is always ours too: `<workspace>/.beads/beads.db` (or `$BEADS_DIR/beads.db`
+  when the client set that variable). A repo cannot point br at another database
+  with `.beads/redirect`, `config.yaml` `db:` or a symlinked `.beads`: the flag
+  beats the first two and `workspace_error` refuses the third (P2-1).
+* `BeadsBackend.run` is the one write sink. A command that changes an existing
+  issue (`_OWNED`) first reads it fresh and refuses unless this agent owns it
+  (`safety.assert_owner`), so no tool can skip the owner rule (C-02, P2-2).
 
 Callers keep passing a flat token list (`run("update", id, "--claim")`):
 leading non-dash tokens after the command are its positionals.
@@ -83,7 +90,7 @@ _SNAPSHOT = {"--reservations": True, "--agents": True, "--owner-kind": True}
 # The whole surface of `br` this server uses. Anything else is refused.
 # --json is accepted everywhere (see build_cmd); --actor is never accepted.
 _CMDS: Dict[Tuple[str, ...], _Cmd] = {
-    ("init",): _Cmd(None, 0, 0, {"--db": True}),
+    ("init",): _Cmd(None, 0, 0, {}),
     ("list",): _Cmd(None, 0, 0, {"--status": True, "--assignee": True, "--limit": True, "--offset": True, "--label": True}),
     ("ready",): _Cmd(None, 0, 0, {"--unassigned": False}),
     ("scheduler",): _Cmd(None, 0, 0, {}),
@@ -113,6 +120,21 @@ _CMDS: Dict[Tuple[str, ...], _Cmd] = {
     ("doctor",): _Cmd(None, 0, 0, {"--repair": False}),
     ("sync",): _Cmd(None, 0, 0, {"--flush-only": False, "--import-only": False}),
 }
+# Commands that change an existing issue: the positionals (by slice) that must be owned by the
+# caller. `dep add A B` changes A only. `coordination reclaim` is the sanctioned takeover and has
+# its own policy (--expected-assignee, --if-unchanged), so it is not here. `create` has no
+# existing issue. A closed issue has no claim left, so `delete` skips it (cleanup of old closed
+# issues is maintenance, not a takeover).
+_OWNED: Dict[Tuple[str, ...], slice] = {
+    ("update",): slice(None),
+    ("close",): slice(None),
+    ("defer",): slice(None),
+    ("undefer",): slice(None),
+    ("delete",): slice(None),
+    ("dep", "add"): slice(0, 1),
+}
+_UNOWNED_OK = {("delete",): frozenset({"closed", "tombstone"})}
+_CONDITIONAL = {("update",), ("close",)}  # take --if-unchanged: the sink adds it from its own read
 _GROUPS = {"dep", "coordination"}  # commands whose 2nd token is a subcommand
 _MAX_TEXT = 4096
 
@@ -126,6 +148,13 @@ def trusted_path(environ: Dict[str, str] = os.environ) -> str:
 def trusted_env() -> Dict[str, str]:
     """Environment for child processes: ours, with `trusted_path()`."""
     return {**os.environ, "PATH": trusted_path()}
+
+
+def _has_flag(cmd: List[str], prefix: str) -> bool:
+    """True if argv has a flag token starting with `prefix`. Only the part before `--` is
+    looked at: a user value after it, or inside `--flag=value`, is never a flag."""
+    end = cmd.index("--") if "--" in cmd else len(cmd)
+    return any(t.startswith(prefix) for t in cmd[:end])
 
 
 def require_br() -> str:
@@ -173,24 +202,40 @@ class BeadsBackend:
         # The server's own agent identity. Never taken from a tool argument.
         self.actor = actor
 
+    def beads_dir(self) -> str:
+        """The `.beads` directory br may use. `BEADS_DIR` is set by the client (the same
+        trust as `BEADS_AGENT`), so it is honoured as given. Otherwise it is the
+        workspace's own `.beads`: br's walk up to a parent directory is never used."""
+        env = os.environ.get("BEADS_DIR")
+        if env:
+            return os.path.realpath(env)
+        return os.path.join(os.path.realpath(self.working_dir or "."), ".beads")
+
+    def db_path(self) -> str:
+        return os.path.join(self.beads_dir(), "beads.db")
+
     def workspace_error(self) -> Optional[str]:
         """Why br must not run here, or None.
 
-        br follows `database` and `jsonl_export` in `.beads/metadata.json`. A
-        repo can commit that file and point them at another project's DB, so a
-        value that resolves outside the `.beads` dir is refused.
+        A repo ships `.beads/`, and br follows several things in it that can lead
+        to another project's database. The forced `--db` beats `redirect` and
+        `config.yaml` (`db:`); what it cannot beat is a path that reaches the
+        other database through a symlink, so those are refused here:
+
+        * `.beads` is a symlink (when it is not named by `BEADS_DIR`), or
+          `beads.db` is a symlink;
+        * `.beads/redirect` exists (any content, a dangling link too);
+        * `.beads/metadata.json` points `database` or `jsonl_export` outside `.beads`.
         """
-        beads = os.environ.get("BEADS_DIR")
-        if not beads:
-            d = os.path.realpath(self.working_dir or ".")
-            while True:
-                if os.path.isdir(os.path.join(d, ".beads")):
-                    beads = os.path.join(d, ".beads")
-                    break
-                parent = os.path.dirname(d)
-                if parent == d:
-                    return None
-                d = parent
+        beads = self.beads_dir()
+        if not os.environ.get("BEADS_DIR") and os.path.islink(beads):
+            return "unsafe .beads: it is a symlink"
+        if not os.path.lexists(beads):
+            return None  # not initialised yet: init creates it here, never in a parent
+        if os.path.islink(os.path.join(beads, "beads.db")):
+            return "unsafe .beads: beads.db is a symlink"
+        if os.path.lexists(os.path.join(beads, "redirect")):
+            return "unsafe .beads/redirect: br would use another database"
         meta = safety.load_json_dict(os.path.join(beads, "metadata.json"))
         root = os.path.realpath(beads)
         for key in ("database", "jsonl_export"):
@@ -238,6 +283,10 @@ class BeadsBackend:
         `args` is `(command, [subcommand], positionals..., flags...)` as the
         callers write it. See the module docstring for the rules.
         """
+        return self._build(*args)[1]
+
+    def _build(self, *args: str) -> Tuple[Tuple[str, ...], List[str], List[str]]:
+        """(command key, argv, validated positionals)."""
         toks = list(args)
         for t in toks:
             if not isinstance(t, str) or "\x00" in t or not safety._encodable(t):
@@ -290,12 +339,13 @@ class BeadsBackend:
 
         if want_json:
             flags.append("--json")
+        flags.append("--db=" + self.db_path())  # ours, always; no grammar entry lets a caller set one
         if self.actor and key[0] in ACTOR_CMDS:
             flags.append("--actor=" + safety.check_text(self.actor, "actor", 256, 1))
         cmd = [self.binary, *key, *flags]
         if pos:
             cmd += ["--", *pos]
-        return cmd
+        return key, cmd, pos
 
     def run(
         self,
@@ -306,6 +356,11 @@ class BeadsBackend:
     ) -> Any:
         """Run br. Returns parsed JSON, or {"error", "code"?} on failure.
 
+        This is the one sink for every br call, so the checks that must hold for
+        every tool live here: argv grammar (`_build`), a safe workspace, and the
+        owner rule for commands that change an existing issue (`_OWNED`).
+        A refused owner check returns {"error", "code": "NOT_OWNER"}.
+
         unwrap=True turns br's {"issues": [...], "total": ...} into the list.
         report_nonzero=True returns a JSON report that br prints with a non-zero
         exit code (`br doctor` does when the workspace is degraded) instead of
@@ -313,51 +368,20 @@ class BeadsBackend:
         """
         t = timeout if timeout is not None else self.timeout
         try:
-            cmd = self.build_cmd(*args)
+            key, cmd, pos = self._build(*args)
             bad = self.workspace_error()
             if bad:
                 return {"error": bad, "code": "UNSAFE_WORKSPACE"}
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=t,
-                cwd=self.working_dir,
-                env=trusted_env(),
-            )
-
-            stdout = result.stdout.decode().strip() if result.stdout else ""
-
-            if result.returncode != 0:
-                if report_nonzero:
-                    try:
-                        report = json.loads(stdout)
-                    except json.JSONDecodeError:
-                        report = None
-                    if isinstance(report, dict) and "error" not in report:
-                        return report
-                # br writes structured errors as JSON on stdout.
-                err = _json_error(stdout)
-                msg = _json_error_message(stdout)
-                if not msg:
-                    msg = result.stderr.decode()[:200] if result.stderr else ""
-                out = {"error": msg or "command failed"}
-                if err and err.get("code"):
-                    out["code"] = err["code"]
-                return out
-
-            if not stdout:
-                return {"ok": 1}
-
-            try:
-                data = json.loads(stdout)
-            except json.JSONDecodeError:
-                return {"output": stdout}
-
-            # br wraps list output: {"issues": [...], "total": ...}
-            if unwrap and isinstance(data, dict) and isinstance(data.get("issues"), list):
-                return data["issues"]
-            return data
-
+            guarded = _OWNED.get(key)
+            if guarded is not None:
+                token, err = self._check_owner(key, pos[guarded], t)
+                if err:
+                    return err
+                # The write must hit the issue we just checked: br refuses it if the
+                # issue changed since (a caller's own --if-unchanged is kept).
+                if key in _CONDITIONAL and token and not _has_flag(cmd, "--if-unchanged="):
+                    cmd = self._build(*args, "--if-unchanged", token)[1]
+            return self._exec(cmd, t, unwrap, report_nonzero)
         except ArgError as e:
             return {"error": str(e), "code": "INVALID_ARGUMENT"}
         except subprocess.TimeoutExpired:
@@ -366,3 +390,70 @@ class BeadsBackend:
             return {"error": f"br CLI not found. {INSTALL_HINT}"}
         except Exception as e:
             return {"error": str(e)[:100]}
+
+    def _check_owner(self, key: Tuple[str, ...], ids: List[str], t: float) -> Tuple[Optional[str], Optional[dict]]:
+        """Read `ids` fresh and apply the owner rule. Returns (token, None) when the
+        write may go on (token = the issue's `updated_at` when it is a single issue),
+        or (None, error). Unreadable or odd records fail closed."""
+        ids = list(dict.fromkeys(ids))
+        shown = self._exec(self._build("show", *ids)[1], t, True, False)
+        if isinstance(shown, dict) and "error" not in shown and "id" in shown:
+            shown = [shown]
+        if isinstance(shown, dict) and shown.get("error"):
+            return None, shown
+        records = shown if isinstance(shown, list) else []
+        skip = _UNOWNED_OK.get(key, frozenset())
+        try:
+            if len(records) < len(ids):
+                raise safety.NotOwner("cannot verify the issue owner")
+            for rec in records:
+                if isinstance(rec, dict) and rec.get("status") in skip:
+                    continue
+                safety.assert_owner(rec, self.actor)
+        except safety.NotOwner as e:
+            return None, {"error": str(e), "code": "NOT_OWNER"}
+        token = records[0].get("updated_at") if len(records) == 1 and isinstance(records[0], dict) else None
+        return (token if isinstance(token, str) and token else None), None
+
+    def _exec(self, cmd: List[str], t: float, unwrap: bool, report_nonzero: bool) -> Any:
+        """Run an argv that `_build` made and parse the answer. May raise."""
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=t,
+            cwd=self.working_dir,
+            env=trusted_env(),
+        )
+
+        stdout = result.stdout.decode().strip() if result.stdout else ""
+
+        if result.returncode != 0:
+            if report_nonzero:
+                try:
+                    report = json.loads(stdout)
+                except json.JSONDecodeError:
+                    report = None
+                if isinstance(report, dict) and "error" not in report:
+                    return report
+            # br writes structured errors as JSON on stdout.
+            err = _json_error(stdout)
+            msg = _json_error_message(stdout)
+            if not msg:
+                msg = result.stderr.decode()[:200] if result.stderr else ""
+            out = {"error": msg or "command failed"}
+            if err and err.get("code"):
+                out["code"] = err["code"]
+            return out
+
+        if not stdout:
+            return {"ok": 1}
+
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            return {"output": stdout}
+
+        # br wraps list output: {"issues": [...], "total": ...}
+        if unwrap and isinstance(data, dict) and isinstance(data.get("issues"), list):
+            return data["issues"]
+        return data

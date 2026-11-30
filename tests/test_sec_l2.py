@@ -770,35 +770,41 @@ async def test_c02_update_allows_own_and_unassigned(br_ws):
 
 @pytest.mark.asyncio
 async def test_c02_update_writes_with_if_unchanged(br_ws):
+    """`update` is conditional on the issue the sink checked (the sink adds the token)."""
+    from beads_village.cli_backend import BeadsBackend
+
     iid = new_issue(br_ws, "t")
     seen = []
-    real = iss.br
+    real = BeadsBackend._exec
 
-    async def spy(*a, **k):
-        seen.append(a)
-        return await real(*a, **k)
+    def spy(self, cmd, *a):
+        seen.append(cmd)
+        return real(self, cmd, *a)
 
-    with patch.object(iss, "br", side_effect=spy):
+    with patch.object(BeadsBackend, "_exec", spy):
         r = await call("update", {"id": iid, "note": "n"})
     assert r["ok"] == 1
-    upd = next(a for a in seen if a[0] == "update")
+    upd = next(c for c in seen if c[1] == "update")
     stamp = run_br(br_ws, "show", "--json", "--", iid)[0]["created_at"]
-    assert "--if-unchanged" in upd and upd[upd.index("--if-unchanged") + 1] >= stamp
+    tok = next(t for t in upd if t.startswith("--if-unchanged="))
+    assert tok.split("=", 1)[1] >= stamp
 
 
 @pytest.mark.asyncio
 async def test_c02_update_loses_the_race_instead_of_overwriting(br_ws):
-    """Someone claims the issue between our `show` and our write."""
-    iid = new_issue(br_ws, "contested")
-    real = iss.br
+    """Someone claims the issue between the sink's read and the write."""
+    from beads_village.cli_backend import BeadsBackend
 
-    async def racing(*a, **k):
-        r = await real(*a, **k)
-        if a[0] == "show":
+    iid = new_issue(br_ws, "contested")
+    real = BeadsBackend._exec
+
+    def racing(self, cmd, *a):
+        r = real(self, cmd, *a)
+        if cmd[1] == "show":
             run_br(br_ws, "update", "--json", "--claim", "--actor=other-agent", "--", iid)
         return r
 
-    with patch.object(iss, "br", side_effect=racing):
+    with patch.object(BeadsBackend, "_exec", racing):
         r = await call("update", {"id": iid, "note": "late write"})
     assert r.get("error") and r.get("ok") != 1
     assert not run_br(br_ws, "show", "--json", "--", iid)[0].get("notes")
@@ -960,7 +966,9 @@ def test_r4_normal_metadata_still_works(br_ws):
     assert isinstance(r, list)
 
 
-def test_r4_without_beads_dir_env_br_walks_up_like_br_does(br_ws, monkeypatch):
+def test_r4_without_beads_dir_env_only_the_workspaces_own_beads_counts(br_ws, monkeypatch):
+    """br no longer walks up (the forced --db names the workspace's own .beads): a sub directory
+    has no database of its own, and the parent's metadata is checked only for the parent."""
     monkeypatch.delenv("BEADS_DIR")
     sub = br_ws / "src" / "deep"
     sub.mkdir(parents=True)
@@ -968,7 +976,10 @@ def test_r4_without_beads_dir_env_br_walks_up_like_br_does(br_ws, monkeypatch):
     data = json.loads(meta.read_text())
     data["database"] = "/etc/x.db"
     meta.write_text(json.dumps(data))
-    assert "outside .beads" in BeadsBackend(str(sub)).workspace_error()
+    assert "outside .beads" in BeadsBackend(str(br_ws)).workspace_error()
+    deep = BeadsBackend(str(sub))
+    assert deep.workspace_error() is None
+    assert deep.db_path() == os.path.join(os.path.realpath(str(sub)), ".beads", "beads.db")
 
 
 def test_r6_a_workspace_dir_first_on_path_does_not_hide_the_real_bv(bv_env, monkeypatch, tmp_path):

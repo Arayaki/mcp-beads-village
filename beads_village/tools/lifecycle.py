@@ -128,14 +128,9 @@ async def tool_init(args: dict) -> str:
 
 async def _join_workspace() -> dict:
     """The part of init that touches disk and br. Returns the reply, or {"error", "hint"}."""
-    init_args = ["init"]
-    local_beads = os.path.join(_state.WS, ".beads")
-    if not os.path.isdir(local_beads):
-        # br auto-discovers .beads/ in parent dirs (e.g. ~/.beads). Pin the
-        # database to this workspace so we never write into an ancestor's DB.
-        init_args += ["--db", os.path.join(local_beads, "beads.db")]
-
-    result = await br(*init_args)
+    # The backend always pins the database to this workspace (`--db`), so br never
+    # walks up to an ancestor's `.beads` (e.g. ~/.beads).
+    result = await br("init")
     if result.get("error"):
         err_msg = str(result.get("error", ""))
         if not _ALREADY_INIT_RE.search(err_msg):
@@ -299,13 +294,19 @@ async def tool_claim(_args: dict) -> str:
     return j(out)
 
 
+_OWNER_HINT = (
+    "Your id is BEADS_AGENT. If this is your own claim from an earlier session, "
+    "start with the same BEADS_AGENT (the default agent-<pid> changes on restart) or use reclaim()."
+)
+
+
 async def tool_done(args: dict) -> str:
     """Close task and sync with actionable errors.
 
-    Only the owner closes: the issue is read fresh, `safety.assert_owner` runs on it
-    (unassigned issues are open to anyone), and the close carries `--if-unchanged
-    <updated_at>` so the issue cannot change between the check and the write.
-    `force` skips the acceptance check only, never the ownership check.
+    Only the owner closes. The owner rule is enforced where br is written
+    (`BeadsBackend.run`, code NOT_OWNER; unassigned issues are open to anyone),
+    and the close carries `--if-unchanged <updated_at>` so the issue cannot change
+    between the read and the write. `force` skips the acceptance check only.
     """
     issue_id = args.get("id", S.issue)
     if not issue_id:
@@ -330,18 +331,7 @@ async def tool_done(args: dict) -> str:
                 "hint": f"Failed to read issue '{issue_id}'. Use 'show' to verify issue exists.",
             }
         )
-    try:
-        safety.assert_owner(issue, AGENT)
-    except safety.NotOwner as e:
-        return j(
-            {
-                "ok": 0,
-                "error": str(e),
-                "hint": "Your id is BEADS_AGENT. If this is your own claim from an earlier session, "
-                "start with the same BEADS_AGENT (the default agent-<pid> changes on restart) or use reclaim().",
-            }
-        )
-    token = issue.get("updated_at")
+    token = issue.get("updated_at") if isinstance(issue, dict) else None
     if not isinstance(token, str) or not token:
         return j({"ok": 0, "error": "cannot verify the issue state (no updated_at)"})
 
@@ -361,6 +351,8 @@ async def tool_done(args: dict) -> str:
             )
 
     r = await br("close", issue_id, "--reason", msg, "--if-unchanged", token)
+    if isinstance(r, dict) and r.get("code") == "NOT_OWNER":
+        return j({"ok": 0, "error": r["error"], "hint": _OWNER_HINT})
     if isinstance(r, dict) and r.get("error"):
         changed = r.get("code") == "UPDATE_PRECONDITION_FAILED"
         return j(

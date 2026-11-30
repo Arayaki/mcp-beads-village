@@ -5,6 +5,12 @@ import pytest
 from beads_village.cli_backend import BeadsBackend, require_br
 
 
+def _nodb(cmd):
+    """argv without the forced `--db=` token (it is tested in test_sec_r6.py)."""
+    assert sum(t.startswith("--db=") for t in cmd) == 1
+    return [t for t in cmd if not t.startswith("--db=")]
+
+
 def _fake(rc, stdout=b"", stderr=b""):
     f = MagicMock()
     f.returncode = rc
@@ -31,7 +37,7 @@ def test_run_json():
         result = backend.run("show", "br-1")
 
     assert result == {"id": "br-1", "title": "Test"}
-    cmd = mock_run.call_args[0][0]
+    cmd = _nodb(mock_run.call_args[0][0])
     assert cmd == ["br", "show", "--json", "--", "br-1"]
 
 
@@ -61,7 +67,7 @@ def test_run_reads_json_error_from_stdout():
 
 
 def test_sync_cmds():
-    assert BeadsBackend("/tmp").sync_cmds() == [
+    assert [_nodb(c) for c in BeadsBackend("/tmp").sync_cmds()] == [
         ["br", "sync", "--flush-only", "--json"],
         ["br", "sync", "--import-only", "--json"],
     ]
@@ -69,8 +75,8 @@ def test_sync_cmds():
 
 def test_doctor_cmd_is_check_only_unless_repair():
     b = BeadsBackend("/tmp")
-    assert b.doctor_cmd() == ["br", "doctor", "--json"]
-    assert b.doctor_cmd(repair=True) == ["br", "doctor", "--repair", "--json"]
+    assert _nodb(b.doctor_cmd()) == ["br", "doctor", "--json"]
+    assert _nodb(b.doctor_cmd(repair=True)) == ["br", "doctor", "--repair", "--json"]
 
 
 def test_do_sync_runs_flush_then_import():
@@ -83,10 +89,10 @@ def test_do_sync_runs_flush_then_import():
 
 def test_actor_added_to_write_commands_only():
     b = BeadsBackend("/tmp", actor="agent-7")
-    assert b.build_cmd("update", "x-1", "--claim") == [
+    assert _nodb(b.build_cmd("update", "x-1", "--claim")) == [
         "br", "update", "--claim", "--json", "--actor=agent-7", "--", "x-1",
     ]
-    assert b.build_cmd("list") == ["br", "list", "--json"]
+    assert _nodb(b.build_cmd("list")) == ["br", "list", "--json"]
 
 
 def test_no_actor_when_unset():
