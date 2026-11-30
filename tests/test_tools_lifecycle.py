@@ -33,7 +33,7 @@ def reset_state(tmp_path):
 @pytest.mark.asyncio
 async def test_init_creates_directories(tmp_path):
     with patch(
-        "beads_village.tools.lifecycle.bd",
+        "beads_village.tools.lifecycle.br",
         new_callable=AsyncMock,
         return_value={"ok": 1},
     ):
@@ -58,7 +58,7 @@ async def test_claim_no_tasks_returns_hint():
         return_value=mock_backend,
     ):
         with patch(
-            "beads_village.tools.lifecycle.bd",
+            "beads_village.tools.lifecycle.br",
             new_callable=AsyncMock,
             return_value=[],
         ):
@@ -80,7 +80,7 @@ async def test_done_clears_state_and_increments():
         return_value=mock_backend,
     ):
         with patch(
-            "beads_village.tools.lifecycle.bd",
+            "beads_village.tools.lifecycle.br",
             new_callable=AsyncMock,
             return_value={"ok": 1},
         ):
@@ -100,7 +100,7 @@ async def test_done_clears_state_and_increments():
 @pytest.mark.asyncio
 async def test_init_does_not_auto_launch_tui_even_if_requested(tmp_path):
     with patch(
-        "beads_village.tools.lifecycle.bd",
+        "beads_village.tools.lifecycle.br",
         new_callable=AsyncMock,
         return_value={"ok": 1},
     ):
@@ -119,27 +119,17 @@ async def test_init_does_not_auto_launch_tui_even_if_requested(tmp_path):
                     assert result["tui_started"] is False
 
 
-class _FakeBackend:
-    def __init__(self, binary):
-        self.binary = binary
-        self.working_dir = st.WS
-
-
-def _init_patches(bd_mock, binary="br"):
+def _init_patches(br_mock):
     return [
-        patch("beads_village.tools.lifecycle.bd", bd_mock),
-        patch(
-            "beads_village.tools.lifecycle._get_backend",
-            return_value=_FakeBackend(binary),
-        ),
+        patch("beads_village.tools.lifecycle.br", br_mock),
         patch("beads_village.tools.lifecycle.register_agent", return_value={}),
         patch("beads_village.tools.lifecycle.send_msg", new_callable=AsyncMock),
         patch("beads_village.tools.lifecycle.get_registry"),
     ]
 
 
-async def _run_init(tmp_path, bd_mock, binary="br"):
-    ps = _init_patches(bd_mock, binary)
+async def _run_init(tmp_path, br_mock):
+    ps = _init_patches(br_mock)
     for p in ps:
         p.start()
     try:
@@ -150,27 +140,20 @@ async def _run_init(tmp_path, bd_mock, binary="br"):
 
 
 @pytest.mark.asyncio
-async def test_init_br_pins_db_to_workspace(tmp_path):
-    bd_mock = AsyncMock(return_value={"ok": 1})
-    await _run_init(tmp_path, bd_mock, "br")
-    args = bd_mock.await_args.args
+async def test_init_pins_db_to_workspace(tmp_path):
+    br_mock = AsyncMock(return_value={"ok": 1})
+    await _run_init(tmp_path, br_mock)
+    args = br_mock.await_args.args
     assert args[0] == "init"
     assert args[1:] == ("--db", os.path.join(str(tmp_path), ".beads", "beads.db"))
 
 
 @pytest.mark.asyncio
-async def test_init_br_existing_local_beads_uses_plain_init(tmp_path):
+async def test_init_existing_local_beads_uses_plain_init(tmp_path):
     os.makedirs(tmp_path / ".beads")
-    bd_mock = AsyncMock(return_value={"ok": 1})
-    await _run_init(tmp_path, bd_mock, "br")
-    assert bd_mock.await_args.args == ("init",)
-
-
-@pytest.mark.asyncio
-async def test_init_bd_uses_plain_init(tmp_path):
-    bd_mock = AsyncMock(return_value={"ok": 1})
-    await _run_init(tmp_path, bd_mock, "bd")
-    assert bd_mock.await_args.args == ("init",)
+    br_mock = AsyncMock(return_value={"ok": 1})
+    await _run_init(tmp_path, br_mock)
+    assert br_mock.await_args.args == ("init",)
 
 
 @pytest.mark.asyncio
@@ -201,13 +184,13 @@ async def test_claim_filters_by_role_using_labels():
         {"id": "x-2", "title": "fe work", "priority": 2, "labels": ["fe"]},
     ]
 
-    async def fake_bd(*args, **kw):
+    async def fake_br(*args, **kw):
         return issues if args and args[0] == "ready" else {"ok": 1}
 
     _lc.S.role = "fe"
     mock_backend = type("MockBackend", (), {"do_sync": lambda self: {"ok": 1}})()
     with patch("beads_village.tools.lifecycle._get_backend", return_value=mock_backend), \
-         patch("beads_village.tools.lifecycle.bd", side_effect=fake_bd), \
+         patch("beads_village.tools.lifecycle.br", side_effect=fake_br), \
          patch("beads_village.tools.lifecycle.send_msg", new_callable=AsyncMock), \
          patch("beads_village.tools.lifecycle.get_registry"):
         result = json.loads(await tool_claim({}))

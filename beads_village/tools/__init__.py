@@ -489,10 +489,10 @@ TOOLS = {
             "openWorldHint": True,
         },
     },
-    # --- br-only tools (beads_rust) ---
+    # --- extra br tools ---
     "search": {
         "fn": tool_search,
-        "desc": "Full-text search issues by query. (br only, returns error on bd)",
+        "desc": "Full-text search issues by query.",
         "input": {
             "type": "object",
             "properties": {
@@ -518,7 +518,7 @@ TOOLS = {
     },
     "stale": {
         "fn": tool_stale,
-        "desc": "Find stale issues not updated in N days. (br only)",
+        "desc": "Find stale issues not updated in N days.",
         "input": {
             "type": "object",
             "properties": {
@@ -539,7 +539,7 @@ TOOLS = {
     },
     "changelog": {
         "fn": tool_changelog,
-        "desc": "Generate changelog from closed issues. (br only)",
+        "desc": "Generate changelog from closed issues.",
         "input": {
             "type": "object",
             "properties": {
@@ -560,7 +560,7 @@ TOOLS = {
     },
     "graph": {
         "fn": tool_graph,
-        "desc": "Visualize dependency graph. (br only)",
+        "desc": "Visualize dependency graph.",
         "input": {
             "type": "object",
             "properties": {
@@ -582,7 +582,7 @@ TOOLS = {
     },
     "defer": {
         "fn": tool_defer,
-        "desc": "Defer issues (schedule for later). (br only)",
+        "desc": "Defer issues (schedule for later).",
         "input": {
             "type": "object",
             "properties": {
@@ -607,7 +607,7 @@ TOOLS = {
     },
     "undefer": {
         "fn": tool_undefer,
-        "desc": "Undefer issues (make ready again). (br only)",
+        "desc": "Undefer issues (make ready again).",
         "input": {
             "type": "object",
             "properties": {

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List
 
 from .. import state as _state
+from ..cli_backend import INSTALL_HINT
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
 from ..helpers import j, path_hash
 from ..agent_registry import get_registry, AgentInfo
@@ -14,29 +15,28 @@ from .reservations import cleanup_expired_reservations
 
 _backend = None
 
-# Matches only a real "workspace already set up" error, e.g. br's
-# ALREADY_INITIALIZED code or bd's "already initialized". A loose "already"
+# Matches only a real "workspace already set up" error (br's
+# ALREADY_INITIALIZED code). A loose "already"
 # check also matched unrelated failures like "recovery already failed".
 _ALREADY_INIT_RE = re.compile(r"already[ _]initiali[sz]ed", re.IGNORECASE)
 
 
 def _issue_tags(issue: dict) -> List[str]:
-    """Role tags of an issue. bd and br both return them as "labels"."""
+    """Role tags of an issue. br returns them as "labels"."""
     return issue.get("labels") or issue.get("tags") or []
 
 
 def _get_backend():
-    from ..cli_backend import BeadsBackend, detect_backend
+    from ..cli_backend import BeadsBackend
 
     global _backend
     if _backend is None or _backend.working_dir != _state.WS:
-        backend_type = detect_backend()
-        _backend = BeadsBackend(backend_type, working_dir=_state.WS)
+        _backend = BeadsBackend(working_dir=_state.WS)
     return _backend
 
 
-async def bd(*args, timeout: float = 30.0) -> dict:
-    """Run beads CLI command. Uses detected backend (bd or br)."""
+async def br(*args, timeout: float = 30.0) -> dict:
+    """Run a br command in the current workspace."""
     return _get_backend().run(*args, timeout=timeout)
 
 
@@ -103,23 +103,19 @@ async def tool_init(args: dict) -> str:
 
     init_args = ["init"]
     local_beads = os.path.join(_state.WS, ".beads")
-    try:
-        is_br = _get_backend().binary == "br"
-    except FileNotFoundError:
-        is_br = False  # bd() below reports the missing CLI
-    if is_br and not os.path.isdir(local_beads):
+    if not os.path.isdir(local_beads):
         # br auto-discovers .beads/ in parent dirs (e.g. ~/.beads). Pin the
         # database to this workspace so we never write into an ancestor's DB.
         init_args += ["--db", os.path.join(local_beads, "beads.db")]
 
-    result = await bd(*init_args)
+    result = await br(*init_args)
     if result.get("error"):
         err_msg = str(result.get("error", ""))
         if not _ALREADY_INIT_RE.search(err_msg):
             return j(
                 {
                     "error": err_msg,
-                    "hint": "Ensure beads CLI is installed. Recommended: br (Rust) via cargo install --git https://github.com/Dicklesworthstone/beads_rust ; alternative: bd (Go) via go install github.com/steveyegge/beads/cmd/bd@latest",
+                    "hint": INSTALL_HINT,
                 }
             )
 
@@ -188,7 +184,7 @@ async def tool_claim(_args: dict) -> str:
     """
     _get_backend().do_sync()
 
-    r = await bd("ready")
+    r = await br("ready")
 
     if isinstance(r, dict) and r.get("error"):
         return j(
@@ -230,7 +226,7 @@ async def tool_claim(_args: dict) -> str:
     issue = issues[0]
     issue_id = issue.get("id", "")
 
-    await bd("update", issue_id, "--status", "in_progress")
+    await br("update", issue_id, "--status", "in_progress")
 
     S.issue = issue_id
     S.current_task = issue_id
@@ -268,7 +264,7 @@ async def tool_done(args: dict) -> str:
 
     msg = args.get("msg", "completed")
 
-    r = await bd("close", issue_id, "--reason", msg)
+    r = await br("close", issue_id, "--reason", msg)
     if isinstance(r, dict) and r.get("error"):
         return j(
             {
@@ -305,3 +301,4 @@ async def tool_done(args: dict) -> str:
             "hint": "Task completed. Restart session for best performance (1 task = 1 session pattern).",
         }
     )
+

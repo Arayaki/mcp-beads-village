@@ -1,35 +1,34 @@
-import enum
+"""Thin wrapper around the `br` CLI (beads_rust)."""
+
 import json
-import os
 import shutil
 import subprocess
 from typing import Any, Dict, List
 
+BINARY = "br"
+INSTALL_HINT = (
+    "Install br (beads_rust): "
+    "cargo install --git https://github.com/Dicklesworthstone/beads_rust"
+)
 
-class BackendType(enum.Enum):
-    BD = "bd"
-    BR = "br"
+# Commands that get --json appended for structured output.
+JSON_CMDS = {"list", "ready", "show", "create", "doctor", "close", "update", "init"}
+
+# br sync needs an explicit mode; bare `br sync` fails.
+SYNC_CMDS = [
+    [BINARY, "sync", "--flush-only", "--json"],  # DB -> JSONL
+    [BINARY, "sync", "--import-only", "--json"],  # JSONL -> DB
+]
+# br has no age-based cleanup; doctor --repair is the closest maintenance step.
+DOCTOR_CMD = [BINARY, "doctor", "--repair", "--json"]
 
 
-def detect_backend() -> BackendType:
-    env = os.environ.get("BEADS_BACKEND", "").strip().lower()
-    if env:
-        if env == "br" and shutil.which("br"):
-            return BackendType.BR
-        if env == "bd" and shutil.which("bd"):
-            return BackendType.BD
-        if shutil.which(env):
-            return BackendType(env)
-
-    if shutil.which("br"):
-        return BackendType.BR
-    if shutil.which("bd"):
-        return BackendType.BD
-
-    raise FileNotFoundError(
-        "No beads CLI found. Install br (Rust, recommended): cargo install --git https://github.com/Dicklesworthstone/beads_rust "
-        "or bd (Go): go install github.com/steveyegge/beads/cmd/bd@latest"
-    )
+def require_br() -> str:
+    """Return the br path, or raise FileNotFoundError with an install hint."""
+    path = shutil.which(BINARY)
+    if not path:
+        raise FileNotFoundError(f"br CLI not found. {INSTALL_HINT}")
+    return path
 
 
 def _json_error_message(stdout: str) -> str:
@@ -49,60 +48,24 @@ def _json_error_message(stdout: str) -> str:
 
 
 class BeadsBackend:
-    def __init__(
-        self, backend_type: BackendType, working_dir: str, timeout: float = 30.0
-    ):
-        self.backend_type = backend_type
-        self.binary = backend_type.value
+    """Runs br commands in one workspace."""
+
+    binary = BINARY
+
+    def __init__(self, working_dir: str, timeout: float = 30.0):
         self.working_dir = working_dir
         self.timeout = timeout
 
-    def translate_sync(self) -> List[List[str]]:
-        """Translate sync to backend-specific commands.
+    def sync_cmds(self) -> List[List[str]]:
+        return [list(c) for c in SYNC_CMDS]
 
-        BD: dolt pull + dolt push (Dolt version control)
-        BR: sync --flush-only (export DB->JSONL) + sync --import-only (import JSONL->DB)
-            br sync requires explicit mode; bare `br sync` fails.
-        """
-        if self.backend_type == BackendType.BD:
-            return [[self.binary, "dolt", "pull"], [self.binary, "dolt", "push"]]
-        return [
-            [self.binary, "sync", "--flush-only", "--json"],
-            [self.binary, "sync", "--import-only", "--json"],
-        ]
-
-    def translate_cleanup(self, days: int = 2) -> List[str]:
-        """Translate cleanup to backend-specific commands.
-
-        BD: admin cleanup --older-than Nd (age-based issue removal)
-        BR: doctor --repair (no age-based cleanup exists; runs diagnostics + repair)
-            The days arg is kept for API compat but ignored by br.
-        """
-        if self.backend_type == BackendType.BD:
-            return [
-                self.binary,
-                "admin",
-                "cleanup",
-                "--older-than",
-                f"{days}d",
-                "--json",
-            ]
-        return [self.binary, "doctor", "--repair", "--json"]
-
-    def translate_doctor(self) -> List[str]:
-        """Translate doctor to backend-specific commands.
-
-        BD: doctor --fix
-        BR: doctor --repair (br uses --repair, not --fix)
-        """
-        if self.backend_type == BackendType.BD:
-            return [self.binary, "doctor", "--fix", "--json"]
-        return [self.binary, "doctor", "--repair", "--json"]
+    def doctor_cmd(self) -> List[str]:
+        return list(DOCTOR_CMD)
 
     def do_sync(self) -> Dict[str, Any]:
-        """Run all sync commands for this backend. Convenience wrapper."""
+        """Run flush + import. Never raises."""
         results = []
-        for cmd in self.translate_sync():
+        for cmd in self.sync_cmds():
             try:
                 r = subprocess.run(
                     cmd,
@@ -115,23 +78,11 @@ class BeadsBackend:
                 results.append({"cmd": cmd, "ok": False})
         return {"ok": 1, "results": results}
 
-    def run(self, *args: str, timeout: float | None = None) -> Dict[str, Any]:
+    def run(self, *args: str, timeout: float | None = None) -> Any:
         t = timeout if timeout is not None else self.timeout
         try:
             cmd = [self.binary, *args]
-            # Commands that should auto-append --json for structured output.
-            # Both bd and br support --json as a global flag on these commands.
-            json_cmds = {
-                "list",
-                "ready",
-                "show",
-                "create",
-                "doctor",
-                "close",
-                "update",
-                "init",
-            }
-            if args and args[0] in json_cmds and "--json" not in args:
+            if args and args[0] in JSON_CMDS and "--json" not in args:
                 cmd.append("--json")
 
             result = subprocess.run(
@@ -144,7 +95,7 @@ class BeadsBackend:
             stdout = result.stdout.decode().strip() if result.stdout else ""
 
             if result.returncode != 0:
-                # br >= 0.7 writes structured errors as JSON on stdout.
+                # br writes structured errors as JSON on stdout.
                 msg = _json_error_message(stdout)
                 if not msg:
                     msg = result.stderr.decode()[:200] if result.stderr else ""
@@ -158,7 +109,7 @@ class BeadsBackend:
             except json.JSONDecodeError:
                 return {"output": stdout}
 
-            # br >= 0.7 wraps list output: {"issues": [...], "total": ...}
+            # br wraps list output: {"issues": [...], "total": ...}
             if isinstance(data, dict) and isinstance(data.get("issues"), list):
                 return data["issues"]
             return data
@@ -166,6 +117,6 @@ class BeadsBackend:
         except subprocess.TimeoutExpired:
             return {"error": "timeout"}
         except FileNotFoundError:
-            return {"error": f"{self.binary} CLI not found"}
+            return {"error": f"br CLI not found. {INSTALL_HINT}"}
         except Exception as e:
             return {"error": str(e)[:100]}

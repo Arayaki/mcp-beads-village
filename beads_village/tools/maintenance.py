@@ -7,7 +7,8 @@ from typing import List
 from .. import state as _state
 from ..state import AGENT, S, agent_registry_dir
 from ..helpers import j
-from .lifecycle import _get_backend, bd
+from ..cli_backend import _json_error_message
+from .lifecycle import _get_backend, br
 from .reservations import get_active_reservations
 
 
@@ -78,7 +79,7 @@ async def tool_cleanup(args: dict) -> str:
     """Cleanup old closed issues (run every few days)."""
     days = args.get("days", 2)
     backend = _get_backend()
-    cmd = backend.translate_cleanup(days=days)
+    cmd = backend.doctor_cmd()
 
     try:
         result = subprocess.run(
@@ -86,8 +87,10 @@ async def tool_cleanup(args: dict) -> str:
         )
         stdout = result.stdout.decode().strip() if result.stdout else ""
         if result.returncode != 0:
-            stderr = result.stderr.decode()[:200] if result.stderr else ""
-            return j({"ok": 0, "error": stderr or "cleanup failed"})
+            err = _json_error_message(stdout) or (
+                result.stderr.decode()[:200] if result.stderr else ""
+            )
+            return j({"ok": 0, "error": err or "cleanup failed"})
         try:
             r = json.loads(stdout) if stdout else {}
         except json.JSONDecodeError:
@@ -95,7 +98,7 @@ async def tool_cleanup(args: dict) -> str:
     except Exception as e:
         return j({"ok": 0, "error": str(e)[:100]})
 
-    for sync_cmd in backend.translate_sync():
+    for sync_cmd in backend.sync_cmds():
         try:
             subprocess.run(
                 sync_cmd,
@@ -110,12 +113,9 @@ async def tool_cleanup(args: dict) -> str:
 
 
 async def tool_doctor(_args: dict) -> str:
-    """Check and fix beads health.
-
-    Uses backend-specific flags: bd uses --fix, br uses --repair.
-    """
+    """Check and fix beads health (br doctor --repair)."""
     backend = _get_backend()
-    cmd = backend.translate_doctor()
+    cmd = backend.doctor_cmd()
     try:
         result = subprocess.run(
             cmd,
@@ -125,8 +125,10 @@ async def tool_doctor(_args: dict) -> str:
         )
         stdout = result.stdout.decode().strip() if result.stdout else ""
         if result.returncode != 0:
-            stderr = result.stderr.decode()[:200] if result.stderr else ""
-            return j({"ok": 0, "error": stderr or "doctor failed"})
+            err = _json_error_message(stdout) or (
+                result.stderr.decode()[:200] if result.stderr else ""
+            )
+            return j({"ok": 0, "error": err or "doctor failed"})
         try:
             r = json.loads(stdout) if stdout else {"ok": 1}
         except json.JSONDecodeError:
@@ -140,7 +142,7 @@ async def tool_sync(_args: dict) -> str:
     """Sync beads with git."""
     backend = _get_backend()
     results = []
-    for cmd in backend.translate_sync():
+    for cmd in backend.sync_cmds():
         try:
             r = subprocess.run(
                 cmd,
@@ -173,7 +175,7 @@ async def tool_status(args: dict) -> str:
 
     update_agent_heartbeat()
 
-    lst = await bd("list", "--status", "open")
+    lst = await br("list", "--status", "open")
     open_count = len(lst) if isinstance(lst, list) else 0
 
     reservations = get_active_reservations()

@@ -28,7 +28,7 @@ async def test_ls_returns_paginated():
         {"id": "bd-2", "title": "Task 2", "priority": 2, "status": "open"},
     ]
     with patch(
-        "beads_village.tools.issues.bd",
+        "beads_village.tools.issues.br",
         new_callable=AsyncMock,
         return_value=mock_issues,
     ):

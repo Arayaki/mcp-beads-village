@@ -1,6 +1,6 @@
 from ..state import S
 from ..helpers import j
-from .lifecycle import bd
+from .lifecycle import br
 from .messaging import send_msg
 
 
@@ -63,7 +63,7 @@ async def tool_add(args: dict) -> str:
         for dep in deps:
             cmd_args.extend(["--deps", dep])
 
-    r = await bd(*cmd_args)
+    r = await br(*cmd_args)
 
     if isinstance(r, dict) and r.get("error"):
         return j(
@@ -85,7 +85,7 @@ async def tool_add(args: dict) -> str:
         )
 
     if parent and new_id and not deps:
-        await bd("dep", "add", new_id, parent, "--type", "discovered-from")
+        await br("dep", "add", new_id, parent, "--type", "discovered-from")
 
     return j(
         {
@@ -139,7 +139,7 @@ async def tool_assign(args: dict) -> str:
     role = role.lower().strip()
     notify = args.get("notify", True)
 
-    issue = await bd("show", issue_id)
+    issue = await br("show", issue_id)
     if isinstance(issue, dict) and issue.get("error"):
         return j(
             {
@@ -148,7 +148,7 @@ async def tool_assign(args: dict) -> str:
             }
         )
 
-    r = await bd("update", issue_id, "--add-label", role)
+    r = await br("update", issue_id, "--add-label", role)
     if isinstance(r, dict) and r.get("error"):
         pass
 
@@ -183,7 +183,7 @@ async def tool_ls(args: dict) -> str:
     offset = args.get("offset", 0)
 
     if status == "ready":
-        r = await bd("ready")
+        r = await br("ready")
 
         if isinstance(r, dict) and r.get("error"):
             return j(
@@ -228,7 +228,7 @@ async def tool_ls(args: dict) -> str:
             }
         )
 
-    r = await bd("list", "-s", "open", "-s", "closed", "-s", "in_progress") if status == "all" else await bd("list", "--status", status)
+    r = await br("list", "-s", "open", "-s", "closed", "-s", "in_progress") if status == "all" else await br("list", "--status", status)
 
     if isinstance(r, dict) and r.get("error"):
         return j(
@@ -279,7 +279,7 @@ async def tool_show(args: dict) -> str:
             }
         )
 
-    r = await bd("show", issue_id)
+    r = await br("show", issue_id)
 
     if isinstance(r, dict) and r.get("error"):
         return j(

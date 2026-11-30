@@ -912,11 +912,11 @@ class BeadsVillageDashboard(App):
         return activity[:50]  # Return last 50 activities
     
     def get_task_by_id(self, task_id: str, workspace: str = None) -> dict:
-        """Get task details by ID using bd show"""
+        """Get task details by ID using br show"""
         try:
             cwd = workspace or self.workspace
             result = subprocess.run(
-                ['bd', 'show', task_id, '--json'],
+                ['br', 'show', task_id, '--json'],
                 capture_output=True,
                 text=True,
                 cwd=cwd,
@@ -924,7 +924,7 @@ class BeadsVillageDashboard(App):
             )
             if result.returncode == 0:
                 data = json.loads(result.stdout)
-                # bd show returns a list, get first item
+                # br show returns a list, get first item
                 if isinstance(data, list) and len(data) > 0:
                     return data[0]
                 elif isinstance(data, dict):
@@ -958,7 +958,7 @@ class BeadsVillageDashboard(App):
             import json
             
             result = subprocess.run(
-                ['bd', 'list', '--json', '--limit', '50'],
+                ['br', 'list', '--json', '--limit', '50'],
                 capture_output=True,
                 text=True,
                 cwd=self.workspace,
@@ -969,6 +969,9 @@ class BeadsVillageDashboard(App):
                 return
             
             tasks = json.loads(result.stdout)
+            # br wraps list output: {"issues": [...], "total": ...}
+            if isinstance(tasks, dict):
+                tasks = tasks.get('issues', [])
             
             # Group by status
             by_status = {

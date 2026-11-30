@@ -1,36 +1,20 @@
-"""
-BR-only tools: features available exclusively with beads_rust (br) backend.
+"""Extra br tools: search, stale, changelog, graph, defer, undefer."""
 
-These tools gracefully return an error hint when the active backend is bd (Go).
-"""
-
-from ..cli_backend import BackendType, detect_backend, BeadsBackend
+from ..cli_backend import BeadsBackend, INSTALL_HINT, require_br
 from ..helpers import j
 from ..state import WS
 
 
 def _get_backend() -> BeadsBackend:
-    return BeadsBackend(detect_backend(), working_dir=WS)
+    return BeadsBackend(working_dir=WS)
 
 
 def _require_br() -> str | None:
-    """Return error JSON if backend is not br, else None."""
+    """Return error JSON if br is missing, else None."""
     try:
-        bt = detect_backend()
+        require_br()
     except FileNotFoundError:
-        return j(
-            {
-                "error": "No beads CLI found",
-                "hint": "Install br: cargo install --git https://github.com/Dicklesworthstone/beads_rust",
-            }
-        )
-    if bt != BackendType.BR:
-        return j(
-            {
-                "error": "This feature requires br (beads_rust)",
-                "hint": "Install: cargo install --git https://github.com/Dicklesworthstone/beads_rust",
-            }
-        )
+        return j({"error": "br CLI not found", "hint": INSTALL_HINT})
     return None
 
 
