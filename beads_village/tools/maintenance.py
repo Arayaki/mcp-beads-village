@@ -78,6 +78,12 @@ def discover_workspaces() -> List[dict]:
 async def tool_cleanup(args: dict) -> str:
     """Cleanup old closed issues (run every few days)."""
     days = args.get("days", 2)
+    try:
+        from ..context_store import prune
+
+        prune()  # stored tool output older than 7 days
+    except Exception:
+        pass
     backend = _get_backend()
     cmd = backend.doctor_cmd()
 
@@ -218,8 +224,12 @@ async def tool_status(args: dict) -> str:
 
     update_agent_heartbeat()
 
-    lst = await br("list", "--status", "open")
-    open_count = len(lst) if isinstance(lst, list) else 0
+    # Only the count is needed: ask br for one row and read the total.
+    lst = await br("list", "--status", "open", "--limit", "1", unwrap=False)
+    if isinstance(lst, dict) and "total" in lst:
+        open_count = lst["total"]
+    else:
+        open_count = len(lst) if isinstance(lst, list) else 0
 
     reservations = get_active_reservations()
 
@@ -258,6 +268,11 @@ async def tool_status(args: dict) -> str:
         workspaces = discover_workspaces()
         result["team_agents"] = len(all_agents)
         result["workspaces"] = len(workspaces)
+
+    if args.get("include_stats"):
+        from ..context_store import stats
+
+        result["stats"] = stats()
 
     if include_bv:
         from .bv_tools import _get_bv

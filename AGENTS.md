@@ -139,7 +139,14 @@ Task done?
 - `defer(ids, until?)` — Schedule issues for later
 - `undefer(ids)` — Make deferred issues ready again
 
-**Tool count**: 32 (bv_* hidden when `bv` is not installed)
+### Context saving
+- Results over 4 KB are stored, not returned: you get `{stored, matches, titles}`. Pass `intent="what you need"` to any tool to pick the best chunks, `full=true` for everything
+- `find(query, ref?, seq?)` — search stored output; `ref`+`seq` fetches one chunk
+- `resume()` — ≤2 KB: current task, acceptance left, last note, locks, unread, recent errors. Call after compaction or a restart
+- `batch(ops, queries)` — gather and ask in one call; only matching chunks return
+- `status(include_stats=true)` — bytes raw vs sent per tool
+
+**Tool count**: 34 (bv_* hidden when `bv` is not installed)
 
 **Guides (MCP resources)**: `beads://workflow/overview`, `beads://workflow/task-creation`, `beads://workflow/coordination`
 

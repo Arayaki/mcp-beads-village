@@ -46,7 +46,8 @@ async def test_batch_continue_and_clip():
         r = json.loads(await bt.tool_batch(
             {"ops": ["show", {"tool": "ls"}], "stop_on_error": False, "max_chars": 50}))
     assert r["ran"] == 2 and r["failed"] == 1
-    assert r["results"][1]["result"]["truncated"] is True
+    clip = r["results"][1]["result"]
+    assert clip["chars"] > 50 and "chars cut" in clip["clipped"]
 
 
 @pytest.mark.asyncio

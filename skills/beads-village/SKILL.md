@@ -55,7 +55,9 @@ digraph lifecycle {
 | `claim()` | Atomically claim best ready task | Auto-filtered by role |
 | `reclaim(id?)` | List / take over stale claims | Only abandoned claims are taken |
 | `update(plan?, note?, check?)` | Plan + progress + acceptance | Write the plan before coding |
-| `batch(ops)` | Several tools in one call | Saves turns and tokens |
+| `batch(ops, queries?)` | Several tools in one call | With queries only matching chunks return |
+| `resume()` | Where was I | After compaction or restart |
+| `find(query, ref?)` | Search stored big output | Results >4 KB are stored, not returned |
 | `reserve(paths, reason?, ttl?, mode?, region?)` | Lock files or globs | `src/auth/**`; `mode`: exclusive/shared, `region`: edit scope hint |
 | `release(paths?)` | Unlock files | Empty = release all |
 | `done(id, msg?)` | Complete task | Auto-releases locks |

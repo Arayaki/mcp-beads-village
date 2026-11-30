@@ -1,6 +1,7 @@
 from .lifecycle import tool_init, tool_claim, tool_done
 from .issues import tool_add, tool_assign, tool_ls, tool_show, tool_update
 from .batch import tool_batch
+from .context import tool_find, tool_resume
 from .reservations import tool_reserve, tool_release, tool_reservations
 from .coordination import tool_reclaim
 from .messaging import tool_msg, tool_inbox, tool_search_messages, tool_ack_message
@@ -257,7 +258,7 @@ TOOLS = {
     },
     "batch": {
         "fn": tool_batch,
-        "desc": "Run up to 20 tools in one call, in order; shares session state. Saves turns. Example ops: [{tool:'init'},{tool:'claim'},{tool:'reserve',args:{paths:['src/**']}}]",
+        "desc": "Run up to 20 tools in one call (shared session state). With queries, results are indexed and only matching chunks return. Ex: ops=[{tool:'init'},{tool:'claim'}]",
         "input": {
             "type": "object",
             "properties": {
@@ -273,12 +274,37 @@ TOOLS = {
                     },
                     "description": "Tool calls to run in order",
                 },
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Questions to answer from the results; returns only matching chunks",
+                },
                 "stop_on_error": {"type": "boolean", "description": "Stop at first error (default: true)"},
                 "max_chars": {"type": "integer", "description": "Clip each result (default: 2000, 0=off)"},
             },
             "required": ["ops"],
         },
         "annotations": {"destructiveHint": False, "openWorldHint": True},
+    },
+    "find": {
+        "fn": tool_find,
+        "desc": "Search output that was kept out of context (any result over 4 KB is stored). ref+seq fetches one chunk.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What you need"},
+                "ref": {"type": "integer", "description": "Stored output id (from 'stored')"},
+                "seq": {"type": "integer", "description": "Chunk number, with ref"},
+                "limit": {"type": "integer", "description": "Max hits (default 5)"},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    "resume": {
+        "fn": tool_resume,
+        "desc": "Where was I? <=2 KB: current task, acceptance left, plan, my locks, unread, last errors. Use after compaction or restart.",
+        "input": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     "reclaim": {
         "fn": tool_reclaim,
@@ -475,6 +501,10 @@ TOOLS = {
                 "include_agents": {
                     "type": "boolean",
                     "description": "Include detailed agent/workspace info (replaces discover)",
+                },
+                "include_stats": {
+                    "type": "boolean",
+                    "description": "Bytes raw vs sent per tool (context saved)",
                 },
                 "include_bv": {
                     "type": "boolean",
@@ -719,6 +749,8 @@ __all__ = [
     "tool_show",
     "tool_update",
     "tool_batch",
+    "tool_find",
+    "tool_resume",
     "tool_reserve",
     "tool_release",
     "tool_reservations",
@@ -768,6 +800,7 @@ _OUTPUT_SCHEMAS = {
     "status": _obj(agent=_S, ws=_S, team=_S, open=_I, reserved=_I),
 }
 
+_OUTPUT_SCHEMAS["resume"] = _obj(agent={"type": "object"}, tasks={"type": "array", "items": {"type": "object"}}, ac_left={"type": "array", "items": _S}, more={"type": "array", "items": _S})
 _OUTPUT_SCHEMAS["update"] = _obj(ok=_I, id=_S, ac_left={"type": "array", "items": _S})
 _OUTPUT_SCHEMAS["batch"] = _obj(ok=_I, ran=_I, of=_I, failed=_I, results={"type": "array", "items": {"type": "object"}})
 _OUTPUT_SCHEMAS["done"] = _obj(ok=_I, done=_I, ac_left={"type": "array", "items": _S})
@@ -779,3 +812,9 @@ for _name, _schema in _OUTPUT_SCHEMAS.items():
 # them from tools/list when the binary is missing (they still answer if called).
 for _name in ("bv_insights", "bv_plan", "bv_priority", "bv_diff"):
     TOOLS[_name]["requires"] = "bv"
+
+# Output gate params (read by the server for every tool; advertised on the
+# tools most likely to return big results to keep tools/list small).
+_INTENT = {"type": "string", "description": "What you need; results over 4 KB return only matching parts"}
+for _name in ("ls", "show", "search", "changelog", "graph", "inbox"):
+    TOOLS[_name]["input"].setdefault("properties", {})["intent"] = _INTENT

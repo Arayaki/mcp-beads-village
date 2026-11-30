@@ -48,7 +48,9 @@ def _instructions() -> str:
 
 WORKFLOW: init() → claim() → update(plan) → reserve() → work → done() → restart session
 
-SAVE TURNS: batch(ops=[...]) runs several tools in one call
+SAVE TURNS: batch(ops=[...], queries?) runs several tools in one call
+
+SAVE CONTEXT: results over 4 KB are stored, not returned. Any tool takes intent="what you need" (best chunks) or full=true. find(query, ref) for more. resume() after compaction
 
 GUIDE: read resource beads://workflow/overview
 
@@ -116,6 +118,37 @@ def _tool_defs() -> list:
     return tools
 
 
+# Tools that already budget their own output.
+_UNGATED = {"find", "resume"}
+
+
+def _gate(name: str, text: str, intent: str, full: bool) -> str:
+    """Run, then replace: big results go to the FTS5 store, not the context.
+
+    The agent gets the chunks that best match `intent` (or the first ones),
+    a ref, and how to fetch more. Every call is journaled for stats/resume.
+    """
+    from . import context_store as cs
+
+    out, stored = text, False
+    try:
+        if not full and name not in _UNGATED:
+            rep = cs.replace_large(name, text, intent)
+            if rep is not None:
+                out, stored = j(rep), True
+        err = ""
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and data.get("error") and data.get("ok") != 1:
+                err = str(data["error"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+        cs.log_call(name, len(text.encode()), len(out.encode()), stored, err)
+    except Exception:
+        return text  # the store must never break a tool call
+    return out
+
+
 def _heartbeat() -> None:
     """Mark this agent alive after every tool call (liveness for reclaim).
 
@@ -159,9 +192,16 @@ async def _call_tool(req_id: Any, params: dict) -> dict:
         )
 
     try:
+        # Output gate controls, read by the server, not by the tool.
+        args = dict(args)
+        intent = str(args.pop("intent", "") or "")
+        full = bool(args.pop("full", False))
+        if name == "batch" and not intent and args.get("queries"):
+            intent = " ".join(map(str, args["queries"]))
+
         result = await TOOLS[name]["fn"](args)
         _heartbeat()
-        return {"jsonrpc": "2.0", "id": req_id, "result": _tool_result(result)}
+        return {"jsonrpc": "2.0", "id": req_id, "result": _tool_result(_gate(name, result, intent, full))}
     except Exception as e:
         return {
             "jsonrpc": "2.0",

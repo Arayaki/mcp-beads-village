@@ -144,7 +144,8 @@ Choose the right documentation for your AI model:
 | Category | Tools | Description |
 |----------|-------|-------------|
 | **Lifecycle** | `init`, `claim`, `update`, `done`, `reclaim` | Task workflow (atomic claim, plan + acceptance criteria, stale-claim takeover) |
-| **Batch** | `batch` | Run up to 20 tools in one call to save turns and tokens |
+| **Batch** | `batch` | Run up to 20 tools in one call; with `queries`, only matching chunks come back |
+| **Context** | `find`, `resume` | Search output kept out of context; 2 KB "where was I" block after compaction/restart |
 | **Issues** | `add`, `assign`, `ls`, `show` | Task management (`ls` supports `status="ready"`) |
 | **Files** | `reserve`, `release`, `reservations` | Conflict prevention (globs like `src/auth/**`, shared/exclusive locks, region hints) |
 | **Messages** | `msg`, `inbox`, `search_messages`, `ack_message` | SQLite-backed messaging with FTS5 search and ack tracking |
@@ -370,7 +371,12 @@ npx beads-village --help
 - Tool results carry `structuredContent`; core tools declare `outputSchema`; tool errors set `isError`
 - Agent heartbeat is refreshed on every tool call
 
-- New `batch(ops=[...])` tool runs several tools in one call (shared session state), like context-mode's batch execute
+- Context saving, adapted from [context-mode](https://github.com/mksglu/context-mode):
+  - Run, then replace: any tool result over 4 KB is chunked into a local SQLite FTS5 index (`.mail/context.db`); the agent gets the chunks that best match `intent=` (BM25), a `ref`, and `find(query, ref)` for the rest. `full=true` bypasses
+  - `batch(ops, queries)`: gather and ask in one round trip; only the chunks that answer the queries return. Without queries, results are clipped head 60% + tail 40%
+  - `resume()`: deterministic 2 KB state block (task, acceptance left, last note, locks, unread, recent errors), whole items or pointers, never cut text. Finds open claims by assignee after a restart
+  - Every call is journaled; `status(include_stats=true)` shows raw vs sent bytes per tool
+- New `batch(ops=[...])` tool runs several tools in one call (shared session state)
 - Acceptance criteria: `add(ac=[...])`, `update(plan, note, check, ac)`; `done()` refuses while items are unticked (`force=true` overrides)
 - Workflow guides as MCP resources: `beads://workflow/overview`, `/task-creation`, `/coordination`
 - `inbox()` hides own, duplicate, and low-importance notices by default (`all=true` shows them)

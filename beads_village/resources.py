@@ -17,6 +17,12 @@ One task = one session = one small, reviewable change.
 7. restart the session for the next task
 
 Save turns: batch(ops=[{tool:"init"},{tool:"claim"},{tool:"reserve",args:{paths:[...]}}])
+Gather + ask in one call: batch(ops=[show x-1, show x-2], queries=["blocked by"])
+
+Save context: any result over 4 KB is stored in a local index, not returned.
+You get the best-matching chunks (pass intent="what you need"), a ref, and
+find(query, ref) for the rest. full=true returns everything.
+Lost your place (compaction, restart)? resume() gives a 2 KB state block.
 
 Stuck work: reclaim() lists stale claims; reclaim(id) takes over an
 abandoned one (owner offline, no live lock). Never duplicate it.
