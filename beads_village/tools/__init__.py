@@ -827,7 +827,7 @@ TOOLS = {
     },
     "defer": {
         "fn": tool_defer,
-        "desc": "Defer issues (schedule for later).",
+        "desc": "Defer issues (schedule for later). Owner only: refused if any id is claimed by another agent.",
         "input": {
             "type": "object",
             "properties": {
@@ -857,7 +857,7 @@ TOOLS = {
     },
     "undefer": {
         "fn": tool_undefer,
-        "desc": "Undefer issues (make ready again).",
+        "desc": "Undefer issues (make ready again). Owner only: refused if any id is claimed by another agent.",
         "input": {
             "type": "object",
             "properties": {

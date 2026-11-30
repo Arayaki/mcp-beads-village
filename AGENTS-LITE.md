@@ -28,7 +28,7 @@
 - `show(id)` — Get issue details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing; paths may be globs like `src/auth/**` (mode: exclusive/shared, region: edit scope hint; 1-50 paths, ttl 1-3600 s, max 100 locks per agent)
+- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing; paths may be globs like `src/auth/**` (mode: exclusive/shared, region: edit scope hint; 1-50 paths, ttl 1-3600 s, max 100 locks per agent; the whole workspace (`.`, `**`) is refused)
 - `release(paths?)` — Unlock (empty=all)
 - `reservations()` — Check active locks (shows mode/region)
 
@@ -53,7 +53,7 @@
 - `stale(days?, status?)` — Find stale issues
 - `changelog(since?, since_tag?)` — Generate changelog
 - `graph(issue?, all?, compact?)` — Dependency graph
-- `defer(ids, until?)` / `undefer(ids)` — Schedule for later
+- `defer(ids, until?)` / `undefer(ids)` — Schedule for later (owner only: refused if any id is claimed by another agent)
 
 ## Quick Facts
 

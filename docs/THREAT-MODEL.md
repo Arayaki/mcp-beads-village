@@ -30,10 +30,17 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
 ## Decisions
 
 1. **Ownership.** An issue's owner is the `br` assignee, set by `claim` through
-   `--actor`. A tool argument never carries an agent id. `done`/`update` read a
-   fresh `br show`, call `safety.assert_owner`, then write with
-   `--if-unchanged <updated_at>`. Unassigned issues stay open to everyone.
-   Taking over another agent's claim goes through `reclaim` only. The default id
+   `--actor`. A tool argument never carries an agent id. The rule is enforced in
+   the one place that writes `br`, `BeadsBackend.run` (`cli_backend._OWNED`):
+   for `update`, `close`, `defer`, `undefer`, `delete` and `dep add` (first id)
+   it reads the issues fresh, calls `safety.assert_owner` on each, and refuses
+   the whole call with code `NOT_OWNER` if one is another agent's. For `update`
+   and `close` it also adds `--if-unchanged <updated_at>` from that read, so the
+   check and the write cannot race. Tools do not check by hand, so a new tool
+   cannot skip it. Unassigned issues stay open to everyone. `delete` skips an
+   already closed issue (cleanup of old closed issues is maintenance).
+   Taking over another agent's claim goes through `reclaim` only
+   (`coordination reclaim` is the one exempt command). The default id
    `agent-<pid>` changes on restart: set `BEADS_AGENT` to keep ownership.
 2. **Workspace.** `init(ws=)` stays. `safety.resolve_ws` resolves with realpath;
    the target must exist and be inside the startup `BEADS_WS` or a root in
@@ -45,7 +52,10 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    path, a file name or an argv token.
 4. **argv.** A user value that becomes a `br`/`bv` positional must not start
    with `-` (`argv_arg`, `argv_ids`). `cli_backend` also puts `--` before user
-   positionals and always appends its own `--actor`. Spike on br 0.7.6: `--`
+   positionals and always appends its own `--actor` and its own
+   `--db=<workspace>/.beads/beads.db` (`$BEADS_DIR/beads.db` when the client set
+   that variable). No grammar entry accepts `--db`, so no caller can set one.
+   The workspace's `.beads` is never searched upward. Spike on br 0.7.6: `--`
    works for show, update, close, defer, undefer, graph, dep.
 5. **Files from the repo are untrusted.** Read them with `load_json_dict`
    (size cap, no symlink, no FIFO, never raises) and `skip_bad` per entry.
@@ -63,7 +73,14 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    Rejected calls return `isError` with code -32602 and a fixed message that
    never echoes the value. Other exceptions return `internal error`; the detail
    goes to the server log (stderr) only.
-9. **Never run what the repo ships.** No binary under the workspace is
+9. **A repo cannot point `br` at another database.** `br` follows
+   `.beads/redirect`, `config.yaml` `db:` and a symlinked `.beads` to other
+   projects' data. The forced `--db` wins over `redirect` and `db:` (a
+   `config.yaml` `db:` is ignored by design). `workspace_error` refuses what the
+   flag cannot beat: a symlinked `.beads` (unless the client named it with
+   `BEADS_DIR`), a symlinked `beads.db`, a `.beads/redirect` file of any
+   content, and `metadata.json` paths outside `.beads`.
+10. **Never run what the repo ships.** No binary under the workspace is
    executed (`bv` comes from PATH or an explicit env var set by the client), and the launcher must not put
    the workspace first on `sys.path`.
 
@@ -75,12 +92,33 @@ The Windows branch of `file_lock` is untested.
 
 Known limits:
 
+- **Owner check window.** `update` and `close` are tied to the checked issue by
+  `--if-unchanged`. `defer`, `undefer`, `delete` and `dep add` have no such
+  flag in br 0.7.6, so another process can change the claim between the sink's
+  read and the write (a few milliseconds). `create --deps blocks:<id>` adds a
+  dependency to an issue another agent owns and is not guarded.
+- **A closed issue can be deleted by anyone** through `cleanup(issues=true)`
+  (it has no claim left). `assign` now needs the issue to be unassigned or yours.
+- **Whole-workspace locks.** `.`, `**`, `**/*`, `*/**` (no literal character and
+  a `**`) are refused. Wide locks like `**/*.py` or `[!x]**`, or many directory
+  locks, are still granted: at most 100 per agent, ttl 1 hour, advisory.
+- **More than 1000 live lock files** (about 11 agent ids at the quota of 100, or a
+  hostile repo) close `reserve` until files expire (at most 1 hour). Expired files
+  are removed first and the error names the agent ids holding the most. Reads work.
+- **Lock scan cost.** A lock whose literal prefix matches the requested path (or
+  that starts with a wildcard) is matched by a small automaton, with a lazy
+  transition cache per pattern. Worst case measured: 980 locks of 1000
+  characters, 8 wildcards each, against a 1000 character path: about 0.3 s under the
+  flock (it was about 1.2 s). The event loop is blocked meanwhile.
+- **Store size.** `context.db` is capped at 40 MiB of pages plus a 4 MiB WAL (the
+  16 MiB text cap alone allowed about 46 MB plus a 49 MB WAL). The oldest outputs go
+  first. A same-user process can still fill the disk another way.
 - **Stored output and mail are per agent id, and the id is self-chosen.** The
   context store and the mail databases live in `~/.beads-village/` (outside the
   repo), so a repo cannot ship one. Another same-user process can still write rows
   tagged with your agent id.
-- **`assign` has no owner check.** It only adds a role label; `leader` is
-  self-granted.
+- **`assign` is gated by `leader`, which is self-granted.** It only adds a role
+  label, and since round 6 it is refused on an issue another agent has claimed.
 - **Installer trust.** The setup wizard verifies the sha256 of the pinned
   `install.sh`; that script then trusts GitHub release assets. A project `.npmrc`,
   a local `node_modules/beads-village` and pyenv/asdf shims that read

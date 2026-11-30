@@ -104,7 +104,7 @@ Task done?
 
 ### Issues
 - `add(title, desc?, typ?, pri?, tags?, parent?, deps?, ac?)` → `{id, t, p, typ, tags}` — Create issue; `ac` = acceptance checklist
-- `assign(id, role, notify?)` → `{ok, id, role}` — Add a role label to an issue and notify the team. Leader only by convention (`init(leader=true)`; self-granted, not a security boundary). Returns `error` if `br` fails
+- `assign(id, role, notify?)` → `{ok, id, role}` — Add a role label to an issue and notify the team. Leader only by convention (`init(leader=true)`; self-granted, not a security boundary). Refused with `NOT_OWNER` if the issue is claimed by another agent (use `reclaim`). Returns `error` if `br` fails
 - `ls(status?, limit?, offset?)` → issue list — Filter: open/closed/ready/in_progress/all
 - `show(id)` → full issue object — Get details
 
@@ -112,8 +112,9 @@ Task done?
 - `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing. `paths` may be files, dirs, or globs (`src/auth/**`)
   - Limits: 1-50 paths per call, each at most 1024 characters, at most 8 wildcards per pattern; `ttl` 1-3600 seconds (default 600); at most 100 active locks per agent. Out of range is an error, not a clamp
   - Paths must stay inside the workspace. A symlink is resolved first, so a link and its target are one lock; a link that leaves the workspace is refused
+  - A lock on the whole workspace is refused (`.`, `**`, `**/*`, `*/**`: a pattern with no literal character that contains `**`). Reserve the directories you edit
   - A directory lock (`src`) also conflicts with a glob that can match inside it (`**/x.py`). `*` stays within one directory level
-  - Locks are advisory, and a lock file cannot last longer than 1 hour whatever it says. A directory holding more than 1000 lock files fails closed with an error (`cleanup` recovers it)
+  - Locks are advisory, and a lock file cannot last longer than 1 hour whatever it says. A directory holding more than 1000 lock files first drops the expired ones; if it is still over 1000 live files, `reserve` fails closed with an error that names the agent ids holding the most files (they can `release()`; a file expires within 1 hour)
   - A busy lock file gives `lock busy, try again`: retry
   - `mode`: `"exclusive"` (default) or `"shared"` (concurrent access with region hints)
   - `region`: edit scope hint (e.g., `"auth middleware lines 50-120"`)
@@ -157,6 +158,7 @@ Task done?
 - `graph(issue?, all?, compact?)` — Visualize dependency graph
 - `defer(ids, until?)` — Schedule issues for later (`ids` is a list of 1-50 issue ids; `until` is a time such as `+1h`, `tomorrow` or `2026-01-15`)
 - `undefer(ids)` — Make deferred issues ready again
+  - `defer` and `undefer` are owner-only like `update`: if any id is claimed by another agent (`code: NOT_OWNER`) nothing is deferred. Unassigned issues stay open to everyone
 
 ### Context saving
 - Results over 4 KB are stored, not returned: you get `{stored, matches, titles}`. Pass `intent="what you need"` to any tool to pick the best chunks, `full=true` for everything
@@ -164,7 +166,7 @@ Task done?
 - `resume()` — ≤2 KB: current task, acceptance left, last note, locks, unread, recent errors. Call after compaction or a restart
 - `batch(ops, queries)` — gather and ask in one call; only matching chunks return
 - `status(include_stats=true)` — bytes raw vs sent per tool
-- Limits: one output is indexed up to 1 MiB (the last chunk reads `[truncated]`; `full=true` still returns everything), 16 MiB in total, 2000 outputs, 7 days. If the store cannot be used safely, a big result comes back as `{warning, bytes, head, hint}` (first 2.4 KB) instead of whole: use `full=true`
+- Limits: one output is indexed up to 1 MiB (the last chunk reads `[truncated]`; `full=true` still returns everything), 16 MiB in total, 2000 outputs, 7 days. The db file is capped as well (40 MiB of pages, WAL cut back to 4 MiB; oldest outputs go first). If the store cannot be used safely, a big result comes back as `{warning, bytes, head, hint}` (first 2.4 KB) instead of whole: use `full=true`
 - `intent` and `full` are accepted by every tool except `find` and `resume`, but not inside `batch` ops. `full` must be the JSON boolean `true`, not the string `"true"`
 
 **Tool count**: 34 (bv_* hidden when `bv` is not installed)
@@ -204,7 +206,7 @@ Set by the MCP client in the server's environment. They are read once at start.
 | `BEADS_ALLOW_ANY_WS` | off | `1` lets `init(ws=...)` use any existing directory. Escape hatch for multi-workspace setups |
 | `BEADS_VILLAGE_BASE` | `~/.beads-village` | Where team data lives. Must not be a symlink |
 | `BEADS_BV` | none | Absolute path to a `bv` binary outside the workspace |
-| `BEADS_DIR` | none | `br`'s own variable, passed through. `br` is refused if `.beads/metadata.json` points outside `.beads` |
+| `BEADS_DIR` | none | `br`'s own variable, passed through. Every `br` call gets `--db=<BEADS_DIR or workspace>/.beads/beads.db`, which nothing in the repo can override. `br` is refused if `.beads` is a symlink (unless named by `BEADS_DIR`), `beads.db` is a symlink, `.beads/redirect` exists, or `.beads/metadata.json` points outside `.beads`. `db:` in `.beads/config.yaml` is ignored |
 
 ---
 
