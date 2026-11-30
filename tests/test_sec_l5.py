@@ -244,10 +244,10 @@ def test_e5_line_exactly_at_the_limit_is_still_served():
     assert [r["id"] for r in rep] == [1, 2] and "result" in rep[0]
 
 
-def test_e5_memory_stays_flat_for_a_huge_line():
-    if not sys.platform.startswith("linux"):
-        pytest.skip("ru_maxrss in KiB is Linux only")
+def _server_peak_rss_mb(huge_mib):
+    """Peak RSS (MB) of a server child fed `huge_mib` MiB on one line, then a ping."""
     import resource  # noqa: F401  (Linux only)
+    import threading
 
     with tempfile.TemporaryDirectory(prefix="bv-l5-") as root:
         root = os.path.realpath(root)
@@ -256,13 +256,12 @@ def test_e5_memory_stays_flat_for_a_huge_line():
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             cwd=root, env=_env(root),
         )
-        import threading
 
         def feed():
             try:
                 chunk = b"a" * (1 << 20)
                 p.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping","x":"')
-                for _ in range(96):  # 96 MiB, 12x the cap
+                for _ in range(huge_mib):
                     p.stdin.write(chunk)
                 p.stdin.write(b'"}\n' + _ping(2))
                 p.stdin.close()
@@ -275,9 +274,21 @@ def test_e5_memory_stays_flat_for_a_huge_line():
         t.join()
         _, status, ru = os.wait4(p.pid, 0)
         p.returncode = 0
-        assert [json.loads(x).get("id") for x in out.splitlines()] == [None, 2]
-        # Before the fix this was ~1.1 GB per 100 MB. 120 MB leaves room for the interpreter.
-        assert ru.ru_maxrss / 1024 < 120, f"{ru.ru_maxrss / 1024:.0f} MB"
+        assert [json.loads(x).get("id") for x in out.splitlines()] == ([None, 2] if huge_mib > 8 else [1, 2])
+        return ru.ru_maxrss / 1024
+
+
+def test_e5_memory_stays_flat_for_a_huge_line():
+    if not sys.platform.startswith("linux"):
+        pytest.skip("ru_maxrss in KiB is Linux only")
+    # A forked child's ru_maxrss starts at the PARENT's RSS, so an absolute bound depends on how
+    # big the pytest process is when this test runs (it flaked at 123 MB in the full merged suite
+    # and was 60 MB alone). Compare with a small-line run measured the same way instead.
+    base = _server_peak_rss_mb(1)
+    huge = _server_peak_rss_mb(96)  # 96 MiB, 12x the cap
+    # Before the fix this was ~1.1 GB per 100 MB. The old absolute bound (120 MB) left 60 MB
+    # over a ~60 MB interpreter; keep that headroom.
+    assert huge - base < 60, f"{huge:.0f} MB vs {base:.0f} MB for a small line"
 
 
 def test_e5_read_line_never_asks_for_more_than_the_cap():
