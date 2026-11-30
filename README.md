@@ -143,9 +143,9 @@ Choose the right documentation for your AI model:
 
 | Category | Tools | Description |
 |----------|-------|-------------|
-| **Lifecycle** | `init`, `claim`, `done` | Task workflow |
+| **Lifecycle** | `init`, `claim`, `done`, `reclaim` | Task workflow (atomic claim, stale-claim takeover) |
 | **Issues** | `add`, `assign`, `ls`, `show` | Task management (`ls` supports `status="ready"`) |
-| **Files** | `reserve`, `release`, `reservations` | Conflict prevention (shared/exclusive locks, region hints) |
+| **Files** | `reserve`, `release`, `reservations` | Conflict prevention (globs like `src/auth/**`, shared/exclusive locks, region hints) |
 | **Messages** | `msg`, `inbox`, `search_messages`, `ack_message` | SQLite-backed messaging with FTS5 search and ack tracking |
 | **Status** | `status` | Team visibility (use `include_agents=true` for discovery) |
 | **Maintenance** | `sync`, `cleanup`, `doctor` | Housekeeping |
@@ -359,6 +359,18 @@ npx beads-village --help
 - Unknown tool now returns `-32602` (Invalid params), per spec
 - Notifications never get a response
 - `serverInfo.version` and the tool count in `instructions` now come from the code (were hardcoded `2.0` / `21`)
+
+**Features:**
+- `claim()` is atomic (`br update --claim`): two agents can never own the same task; a lost race moves to the next candidate
+- `claim()` ranks work with `br scheduler` (priority + dependency impact) instead of taking the first ready task
+- Every write records the agent as `--actor` in br's audit trail
+- New `reclaim()` tool: lists stale claims and takes over abandoned ones via `br coordination`, using live reservations and agent heartbeats as evidence
+- `reserve()` accepts directories and globs (`*`, `**`, `?`); overlapping patterns conflict. Check + write runs under a cross-process lock
+- Tool results carry `structuredContent`; core tools declare `outputSchema`; tool errors set `isError`
+- Agent heartbeat is refreshed on every tool call
+
+**Performance:**
+- `claim()` makes 2 br calls instead of 4, `done()` 1 instead of 3 (br auto-flushes, so the extra `sync` was redundant)
 
 **Breaking:**
 - Dropped the `bd` (Go) backend and `BEADS_BACKEND`. Only `br` (beads_rust) is supported

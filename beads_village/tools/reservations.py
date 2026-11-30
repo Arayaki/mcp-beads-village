@@ -1,7 +1,10 @@
 """File reservations with shared/exclusive locks, region hints, and auto-notifications."""
 
+import contextlib
 import json
 import os
+import re
+import sys
 import tempfile
 from datetime import datetime, timedelta
 from typing import Optional, List
@@ -90,10 +93,77 @@ def _regions_overlap(region_a: str, region_b: str) -> bool:
     return False
 
 
+_GLOB_CHARS = set("*?[")
+
+
+def _has_glob(p: str) -> bool:
+    return any(c in _GLOB_CHARS for c in p)
+
+
+def _glob_regex(pattern: str) -> "re.Pattern":
+    """Glob -> regex. `**` spans dirs, `*` and `?` stay inside one segment."""
+    out = []
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                out.append(pattern[i : end + 1])
+                i = end + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def _literal_prefix(p: str) -> str:
+    """Path part before the first glob char."""
+    for i, c in enumerate(p):
+        if c in _GLOB_CHARS:
+            return p[:i]
+    return p
+
+
+def paths_overlap(a: str, b: str) -> bool:
+    """True if two reserved paths or glob patterns can touch the same file.
+
+    - Same path, or one is a directory that contains the other.
+    - A plain path that matches the other's glob.
+    - Two globs whose fixed prefixes nest (conservative: may over-report).
+    """
+    a, b = a.rstrip("/"), b.rstrip("/")
+    if a == b or a == "." or b == ".":
+        return True
+    ga, gb = _has_glob(a), _has_glob(b)
+    if not ga and not gb:
+        return a.startswith(b + "/") or b.startswith(a + "/")
+    if ga and not gb:
+        return bool(_glob_regex(a).match(b)) or _literal_prefix(a).startswith(b + "/")
+    if gb and not ga:
+        return bool(_glob_regex(b).match(a)) or _literal_prefix(b).startswith(a + "/")
+    pa, pb = _literal_prefix(a), _literal_prefix(b)
+    return pa.startswith(pb) or pb.startswith(pa)
+
+
 def _get_all_reservations_for_path(path: str) -> List[dict]:
-    """Get all active reservations for a specific path (may be multiple for shared)."""
+    """Active reservations whose path or pattern overlaps `path`."""
     d = reservation_dir()
-    h = path_hash(path)
     now = datetime.now()
     result = []
 
@@ -101,15 +171,13 @@ def _get_all_reservations_for_path(path: str) -> List[dict]:
         for fname in os.listdir(d):
             if not fname.endswith(".json"):
                 continue
-            # Check both exact hash and shared-lock files (hash_N.json)
-            base = fname.replace(".json", "")
-            if base != h and not base.startswith(h + "_"):
-                continue
             fp = os.path.join(d, fname)
             try:
                 with open(fp, encoding="utf-8") as f:
                     res = json.load(f)
-                if datetime.fromisoformat(res["expires"]) > now:
+                if datetime.fromisoformat(res["expires"]) > now and paths_overlap(
+                    path, res.get("path", "")
+                ):
                     res["_file"] = fname
                     result.append(res)
             except (json.JSONDecodeError, OSError, KeyError, ValueError):
@@ -118,6 +186,37 @@ def _get_all_reservations_for_path(path: str) -> List[dict]:
         pass
 
     return result
+
+
+@contextlib.contextmanager
+def _reserve_lock():
+    """Cross-process lock so conflict check + write is one atomic step."""
+    lock_path = os.path.join(reservation_dir(), ".lock")
+    f = open(lock_path, "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        finally:
+            f.close()
 
 
 def _check_conflict(path: str, requester: str, mode: str, region: str) -> Optional[dict]:
@@ -167,7 +266,7 @@ def _notify(subject: str, body: str = "", to: str = "all", thread_id: str = "res
         pass  # Notifications are best-effort
 
 
-def try_atomic_reserve(path: str, reservation: dict) -> tuple:
+def _try_reserve_unlocked(path: str, reservation: dict) -> tuple:
     """Atomically try to create or take over a reservation file.
 
     For shared mode, allows multiple reservation files per path.
@@ -222,6 +321,12 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
         pass
 
     return _write_reservation(res_file, reservation)
+
+
+def try_atomic_reserve(path: str, reservation: dict) -> tuple:
+    """Check conflicts and write the reservation under one lock."""
+    with _reserve_lock():
+        return _try_reserve_unlocked(path, reservation)
 
 
 def cleanup_expired_reservations():

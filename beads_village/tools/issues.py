@@ -228,7 +228,7 @@ async def tool_ls(args: dict) -> str:
             }
         )
 
-    r = await br("list", "-s", "open", "-s", "closed", "-s", "in_progress") if status == "all" else await br("list", "--status", status)
+    r = await br("list", "--status", status)  # br accepts "all"
 
     if isinstance(r, dict) and r.get("error"):
         return j(

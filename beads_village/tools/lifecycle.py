@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional, List
 
 from .. import state as _state
@@ -31,7 +31,7 @@ def _get_backend():
 
     global _backend
     if _backend is None or _backend.working_dir != _state.WS:
-        _backend = BeadsBackend(working_dir=_state.WS)
+        _backend = BeadsBackend(working_dir=_state.WS, actor=AGENT)
     return _backend
 
 
@@ -176,25 +176,58 @@ async def tool_init(args: dict) -> str:
     )
 
 
-async def tool_claim(_args: dict) -> str:
-    """Claim next ready task (highest priority first) with actionable errors.
+# How many ranked candidates claim() tries before giving up on races.
+_MAX_CLAIM_ATTEMPTS = 5
 
-    If agent has a role set, will prioritize tasks with matching tags.
-    Tasks with tags that don't match agent's role are filtered out.
+
+def _role_ok(issue: dict) -> bool:
+    """True if the issue is untagged or tagged with this agent's role."""
+    if not S.role:
+        return True
+    tags = _issue_tags(issue)
+    return not tags or S.role in [t.lower() for t in tags]
+
+
+async def _ranked_ready() -> list:
+    """Ready, unclaimed issues, best first.
+
+    Uses `br scheduler` (priority + dependency impact + stale-claim evidence).
+    Falls back to `br ready --unassigned` if the scheduler is unavailable.
     """
-    _get_backend().do_sync()
-
-    r = await br("ready")
-
+    r = await br("scheduler")
+    if isinstance(r, dict) and isinstance(r.get("recommendations"), list):
+        out = []
+        for rec in r["recommendations"]:
+            issue = dict(rec.get("issue") or {})
+            if issue.get("assignee"):
+                continue
+            issue["_score"] = rec.get("score")
+            out.append(issue)
+        return out
+    r = await br("ready", "--unassigned")
     if isinstance(r, dict) and r.get("error"):
+        return r
+    return r if isinstance(r, list) else []
+
+
+async def tool_claim(_args: dict) -> str:
+    """Atomically claim the best ready task for this agent.
+
+    Ranking comes from `br scheduler`. Each candidate is taken with
+    `br update --claim` (assignee + in_progress in one transaction), so two
+    agents can never own the same task. A lost race moves on to the next one.
+    """
+    issues = await _ranked_ready()
+
+    if isinstance(issues, dict):
         return j(
             {
-                "error": r["error"],
+                "error": issues["error"],
                 "hint": "Run 'init' first to initialize workspace, or 'doctor' to fix issues.",
             }
         )
 
-    if not r or (isinstance(r, list) and len(r) == 0):
+    if not issues:
         return j(
             {
                 "ok": 0,
@@ -203,31 +236,45 @@ async def tool_claim(_args: dict) -> str:
             }
         )
 
-    issues = r if isinstance(r, list) else [r]
+    matching = [i for i in issues if _role_ok(i)]
+    if not matching:
+        return j(
+            {
+                "ok": 0,
+                "msg": f"no tasks for role '{S.role}'",
+                "hint": f"No tasks with tag '{S.role}' or untagged tasks. Use 'ls' with status='ready' to see all.",
+                "total_ready": len(issues),
+            }
+        )
 
-    if S.role:
-        matching_issues = []
-        for issue in issues:
-            tags = _issue_tags(issue)
-            if not tags or S.role in [t.lower() for t in tags]:
-                matching_issues.append(issue)
-
-        if not matching_issues:
+    issue = None
+    lost = []
+    for cand in matching[:_MAX_CLAIM_ATTEMPTS]:
+        r = await br("update", cand.get("id", ""), "--claim")
+        if isinstance(r, dict) and r.get("error"):
+            if r.get("code") == "CLAIM_CONFLICT":
+                lost.append(cand.get("id", ""))
+                continue
             return j(
                 {
-                    "ok": 0,
-                    "msg": f"no tasks for role '{S.role}'",
-                    "hint": f"No tasks with tag '{S.role}' or untagged tasks. Use 'ready' to see all available tasks.",
-                    "total_ready": len(issues),
+                    "error": r["error"],
+                    "hint": "Claim failed. Run 'doctor' to check workspace health.",
                 }
             )
-        issues = matching_issues
+        issue = cand
+        break
 
-    issue = issues[0]
+    if issue is None:
+        return j(
+            {
+                "ok": 0,
+                "msg": "all candidates were claimed by other agents",
+                "lost": lost,
+                "hint": "Call 'claim' again.",
+            }
+        )
+
     issue_id = issue.get("id", "")
-
-    await br("update", issue_id, "--status", "in_progress")
-
     S.issue = issue_id
     S.current_task = issue_id
 
@@ -239,16 +286,17 @@ async def tool_claim(_args: dict) -> str:
         f"claimed:{issue_id}", f"{issue.get('title', '')}{role_info}", importance="high"
     )
 
-    return j(
-        {
-            "id": issue_id,
-            "t": issue.get("title", ""),
-            "p": issue.get("priority", 2),
-            "s": "in_progress",
-            "tags": _issue_tags(issue),
-            "hint": "Task claimed. Use 'reserve' before editing files, then 'done' when complete.",
-        }
-    )
+    out = {
+        "id": issue_id,
+        "t": issue.get("title", ""),
+        "p": issue.get("priority", 2),
+        "s": "in_progress",
+        "tags": _issue_tags(issue),
+        "hint": "Task claimed. Use 'reserve' before editing files, then 'done' when complete.",
+    }
+    if issue.get("_score") is not None:
+        out["score"] = issue["_score"]
+    return j(out)
 
 
 async def tool_done(args: dict) -> str:
@@ -282,8 +330,6 @@ async def tool_done(args: dict) -> str:
                 except Exception:
                     pass
         S.reserved_files.clear()
-
-    _get_backend().do_sync()
 
     await send_msg(f"done:{issue_id}", msg, importance="high")
 

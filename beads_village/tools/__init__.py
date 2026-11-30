@@ -1,6 +1,7 @@
 from .lifecycle import tool_init, tool_claim, tool_done
 from .issues import tool_add, tool_assign, tool_ls, tool_show
 from .reservations import tool_reserve, tool_release, tool_reservations
+from .coordination import tool_reclaim
 from .messaging import tool_msg, tool_inbox, tool_search_messages, tool_ack_message
 from .maintenance import tool_cleanup, tool_doctor, tool_sync, tool_status
 from .bv_tools import (
@@ -58,7 +59,7 @@ TOOLS = {
     },
     "claim": {
         "fn": tool_claim,
-        "desc": "Claim next ready task. Filters by role if set. Auto-syncs, marks in_progress.",
+        "desc": "Atomically claim the best ready task (ranked by br scheduler). Filters by role if set. Never double-assigns.",
         "input": {"type": "object", "properties": {}, "required": []},
         "annotations": {
             "readOnlyHint": False,
@@ -223,16 +224,36 @@ TOOLS = {
             "openWorldHint": True,
         },
     },
+    "reclaim": {
+        "fn": tool_reclaim,
+        "desc": "List stale in-progress claims, or take over an abandoned one (id). Uses br coordination with live reservation + agent evidence.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Issue to take over. Omit to just list claims.",
+                }
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+    },
     "reserve": {
         "fn": tool_reserve,
-        "desc": "Lock files for editing. Prevents conflicts.",
+        "desc": "Lock files or glob patterns (e.g. src/auth/**) for editing. Overlapping patterns conflict.",
         "input": {
             "type": "object",
             "properties": {
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Files to lock",
+                    "description": "Files, directories, or globs (*, **, ?) to lock",
                 },
                 "ttl": {
                     "type": "integer",
@@ -642,6 +663,7 @@ __all__ = [
     "tool_reserve",
     "tool_release",
     "tool_reservations",
+    "tool_reclaim",
     "tool_msg",
     "tool_inbox",
     "tool_search_messages",
@@ -662,3 +684,31 @@ __all__ = [
     "tool_defer",
     "tool_undefer",
 ]
+
+
+# Output schemas for tools that always return a JSON object. Kept loose
+# (no "required") so error objects ({"error", "hint"}) also conform.
+def _obj(**props):
+    return {"type": "object", "properties": props}
+
+
+_S = {"type": "string"}
+_I = {"type": "integer"}
+_B = {"type": "boolean"}
+_ERR = {"error": _S, "hint": _S}
+_ISSUE_ROW = _obj(id=_S, t=_S, p=_I, s=_S)
+
+_OUTPUT_SCHEMAS = {
+    "init": _obj(ok=_I, agent=_S, ws=_S, team=_S, role={"type": ["string", "null"]}, is_leader=_B, **_ERR),
+    "claim": _obj(ok=_I, id=_S, t=_S, p=_I, s=_S, tags={"type": "array", "items": _S}, score={"type": "number"}, msg=_S, **_ERR),
+    "done": _obj(ok=_I, done=_I, **_ERR),
+    "add": _obj(id=_S, t=_S, p=_I, typ=_S, tags={"type": "array", "items": _S}, **_ERR),
+    "ls": _obj(items={"type": "array", "items": _ISSUE_ROW}, total=_I, count=_I, offset=_I, has_more=_B, **_ERR),
+    "reserve": _obj(granted={"type": "array", "items": _S}, conflicts={"type": "array", "items": {"type": "object"}}, expires={"type": ["string", "null"]}, **_ERR),
+    "release": _obj(released={"type": "array", "items": _S}, **_ERR),
+    "reclaim": _obj(ok=_I, id=_S, claims={"type": "array", "items": {"type": "object"}}, reclaimable={"type": "array", "items": _S}, **_ERR),
+    "status": _obj(agent=_S, ws=_S, team=_S, open=_I, reserved=_I, **_ERR),
+}
+
+for _name, _schema in _OUTPUT_SCHEMAS.items():
+    TOOLS[_name]["output"] = _schema

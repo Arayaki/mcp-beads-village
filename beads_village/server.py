@@ -47,7 +47,9 @@ def _instructions() -> str:
 
 WORKFLOW: init() → claim() → reserve() → work → done() → restart session
 
-RULES: init first | reserve before edit | add issues for >2min work
+RULES: init first | reserve before edit (globs ok: src/auth/**) | add issues for >2min work
+
+STALE: reclaim() lists stuck claims | reclaim(id) takes over an abandoned one
 
 RESPONSE: id=ID, t=title, p=pri(0-4), s=status, f=from, b=body
 
@@ -76,8 +78,40 @@ def _tool_defs() -> list:
         tool_def = {"name": k, "description": v["desc"], "inputSchema": v["input"]}
         if "annotations" in v:
             tool_def["annotations"] = v["annotations"]
+        if "output" in v:
+            tool_def["outputSchema"] = v["output"]
         tools.append(tool_def)
     return tools
+
+
+def _heartbeat() -> None:
+    """Mark this agent alive after every tool call (liveness for reclaim).
+
+    No-op until init() has registered the agent.
+    """
+    try:
+        from . import state
+        from .agent_registry import get_registry
+
+        get_registry(state.WS).heartbeat(state.AGENT)
+    except Exception:
+        pass
+
+
+def _tool_result(text: str) -> dict:
+    """Text content plus structuredContent; isError when the tool reports one."""
+    result: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return result
+    if isinstance(data, dict):
+        result["structuredContent"] = data
+        if data.get("error") and data.get("ok") != 1:
+            result["isError"] = True
+    elif isinstance(data, list):
+        result["structuredContent"] = {"items": data}
+    return result
 
 
 async def _call_tool(req_id: Any, params: dict) -> dict:
@@ -94,11 +128,8 @@ async def _call_tool(req_id: Any, params: dict) -> dict:
 
     try:
         result = await TOOLS[name]["fn"](args)
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {"content": [{"type": "text", "text": result}]},
-        }
+        _heartbeat()
+        return {"jsonrpc": "2.0", "id": req_id, "result": _tool_result(result)}
     except Exception as e:
         return {
             "jsonrpc": "2.0",

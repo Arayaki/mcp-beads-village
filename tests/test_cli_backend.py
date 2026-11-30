@@ -54,7 +54,10 @@ def test_run_reads_json_error_from_stdout():
     out = b'{"error":{"code":"ALREADY_INITIALIZED","message":"Already initialized"}}'
     with patch("subprocess.run", return_value=_fake(2, out)):
         r = b.run("init")
-    assert r == {"error": "ALREADY_INITIALIZED: Already initialized"}
+    assert r == {
+        "error": "ALREADY_INITIALIZED: Already initialized",
+        "code": "ALREADY_INITIALIZED",
+    }
 
 
 def test_sync_cmds():
@@ -74,3 +77,15 @@ def test_do_sync_runs_flush_then_import():
         result = b.do_sync()
     assert result["ok"] == 1
     assert [c[0][0] for c in mock_run.call_args_list] == b.sync_cmds()
+
+
+def test_actor_added_to_write_commands_only():
+    b = BeadsBackend("/tmp", actor="agent-7")
+    assert b.build_cmd("update", "x-1", "--claim") == [
+        "br", "update", "x-1", "--claim", "--json", "--actor", "agent-7",
+    ]
+    assert b.build_cmd("list") == ["br", "list", "--json"]
+
+
+def test_no_actor_when_unset():
+    assert "--actor" not in BeadsBackend("/tmp").build_cmd("close", "x-1")

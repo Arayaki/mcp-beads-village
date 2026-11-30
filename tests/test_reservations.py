@@ -305,3 +305,24 @@ class TestToolReservations:
         assert len(result) == 1
         assert result[0]["mode"] == "shared"
         assert result[0]["region"] == "function foo"
+
+
+class TestGlobReservations:
+    def test_glob_blocks_file_inside(self, res_dir):
+        with patch("beads_village.tools.reservations.AGENT", "agent-A"):
+            ok, _ = try_atomic_reserve("src/auth/**", _make_reservation(agent="agent-A", path="src/auth/**"))
+            assert ok
+        with patch("beads_village.tools.reservations.AGENT", "agent-B"):
+            ok, holder = try_atomic_reserve("src/auth/login.py", _make_reservation(agent="agent-B", path="src/auth/login.py"))
+            assert not ok
+            assert holder["agent"] == "agent-A"
+
+    def test_disjoint_globs_both_granted(self, res_dir):
+        ok1, _ = try_atomic_reserve("src/auth/**", _make_reservation(agent="agent-A", path="src/auth/**"))
+        ok2, _ = try_atomic_reserve("src/api/**", _make_reservation(agent="agent-B", path="src/api/**"))
+        assert ok1 and ok2
+
+    def test_directory_blocks_child(self, res_dir):
+        ok1, _ = try_atomic_reserve("src", _make_reservation(agent="agent-A", path="src"))
+        ok2, _ = try_atomic_reserve("src/a.py", _make_reservation(agent="agent-B", path="src/a.py"))
+        assert ok1 and not ok2

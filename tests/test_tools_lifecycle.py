@@ -196,3 +196,90 @@ async def test_claim_filters_by_role_using_labels():
         result = json.loads(await tool_claim({}))
     assert result["id"] == "x-2"
     assert result["tags"] == ["fe"]
+
+
+def _claim_patches(fake):
+    return [
+        patch("beads_village.tools.lifecycle.br", side_effect=fake),
+        patch("beads_village.tools.lifecycle.send_msg", new_callable=AsyncMock),
+        patch("beads_village.tools.lifecycle.get_registry"),
+    ]
+
+
+async def _run_claim(fake):
+    ps = _claim_patches(fake)
+    for p in ps:
+        p.start()
+    try:
+        return json.loads(await tool_claim({}))
+    finally:
+        for p in ps:
+            p.stop()
+
+
+def _sched(*issues):
+    return {
+        "recommendations": [
+            {"rank": n + 1, "score": 50 - n, "issue": i} for n, i in enumerate(issues)
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_claim_uses_scheduler_rank_and_atomic_claim():
+    calls = []
+
+    async def fake(*args, **kw):
+        calls.append(args)
+        if args[0] == "scheduler":
+            return _sched({"id": "x-2", "title": "best"}, {"id": "x-1", "title": "next"})
+        return [{"id": args[1], "status": "in_progress"}]
+
+    _lc.S.role = None
+    result = await _run_claim(fake)
+    assert result["id"] == "x-2"
+    assert result["score"] == 50
+    assert ("update", "x-2", "--claim") in calls
+    assert not any(c[0] == "ready" for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_claim_skips_lost_race():
+    async def fake(*args, **kw):
+        if args[0] == "scheduler":
+            return _sched({"id": "x-1", "title": "taken"}, {"id": "x-2", "title": "free"})
+        if args[1] == "x-1":
+            return {"error": "CLAIM_CONFLICT: already assigned", "code": "CLAIM_CONFLICT"}
+        return [{"id": "x-2"}]
+
+    _lc.S.role = None
+    result = await _run_claim(fake)
+    assert result["id"] == "x-2"
+
+
+@pytest.mark.asyncio
+async def test_claim_all_lost():
+    async def fake(*args, **kw):
+        if args[0] == "scheduler":
+            return _sched({"id": "x-1", "title": "a"})
+        return {"error": "CLAIM_CONFLICT: taken", "code": "CLAIM_CONFLICT"}
+
+    _lc.S.role = None
+    result = await _run_claim(fake)
+    assert result["ok"] == 0
+    assert result["lost"] == ["x-1"]
+
+
+@pytest.mark.asyncio
+async def test_claim_skips_assigned_and_falls_back_to_ready():
+    async def fake(*args, **kw):
+        if args[0] == "scheduler":
+            return {"error": "unknown command"}
+        if args[0] == "ready":
+            assert args[1:] == ("--unassigned",)
+            return [{"id": "x-9", "title": "fallback"}]
+        return [{"id": "x-9"}]
+
+    _lc.S.role = None
+    result = await _run_claim(fake)
+    assert result["id"] == "x-9"

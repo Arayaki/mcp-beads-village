@@ -9,11 +9,12 @@
 # Worker: init(team, role="fe") → claim() → reserve(paths) → work → done(id, msg?) → restart
 ```
 
-## Tools (29)
+## Tools (30)
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op)
-- `claim()` — Get next task (auto-filtered by role)
+- `claim()` — Atomically claim the best ready task (auto-filtered by role)
+- `reclaim(id?)` — List stale claims, or take over an abandoned one
 - `done(id, msg?)` — Complete task, auto-releases files (msg optional but strongly recommended)
 
 ### Issues
@@ -23,7 +24,7 @@
 - `show(id)` — Get issue details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing (mode: exclusive/shared, region: edit scope hint)
+- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing; paths may be globs like `src/auth/**` (mode: exclusive/shared, region: edit scope hint)
 - `release(paths?)` — Unlock (empty=all)
 - `reservations()` — Check active locks (shows mode/region)
 

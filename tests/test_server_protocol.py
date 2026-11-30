@@ -161,3 +161,36 @@ async def test_legacy_results_have_no_modern_fields():
     resp = await handle_request({"method": "tools/list", "id": 2, "params": {}})
     assert "resultType" not in resp["result"]
     assert "_meta" not in resp["result"]
+
+
+# ---- structured output ----
+
+
+def test_tool_result_dict_has_structured_content():
+    from beads_village.server import _tool_result
+
+    r = _tool_result('{"id":"x-1","t":"A"}')
+    assert r["structuredContent"] == {"id": "x-1", "t": "A"}
+    assert "isError" not in r
+
+
+def test_tool_result_error_sets_is_error():
+    from beads_village.server import _tool_result
+
+    r = _tool_result('{"error":"boom","hint":"h"}')
+    assert r["isError"] is True
+
+
+def test_tool_result_list_is_wrapped():
+    from beads_village.server import _tool_result
+
+    assert _tool_result("[1,2]")["structuredContent"] == {"items": [1, 2]}
+
+
+@pytest.mark.asyncio
+async def test_tools_list_has_output_schemas():
+    resp = await handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    by_name = {t["name"]: t for t in resp["result"]["tools"]}
+    for name in ("claim", "done", "ls", "reserve", "reclaim"):
+        assert by_name[name]["outputSchema"]["type"] == "object"
+    assert "outputSchema" not in by_name["reservations"]

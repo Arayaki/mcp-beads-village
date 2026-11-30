@@ -3,7 +3,7 @@
 import json
 import shutil
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 BINARY = "br"
 INSTALL_HINT = (
@@ -12,7 +12,32 @@ INSTALL_HINT = (
 )
 
 # Commands that get --json appended for structured output.
-JSON_CMDS = {"list", "ready", "show", "create", "doctor", "close", "update", "init"}
+JSON_CMDS = {
+    "list",
+    "ready",
+    "show",
+    "create",
+    "doctor",
+    "close",
+    "update",
+    "init",
+    "scheduler",
+    "coordination",
+}
+
+# Write commands that record who did it (br audit trail) via --actor.
+ACTOR_CMDS = {
+    "create",
+    "update",
+    "close",
+    "reopen",
+    "dep",
+    "label",
+    "comments",
+    "defer",
+    "undefer",
+    "coordination",
+}
 
 # br sync needs an explicit mode; bare `br sync` fails.
 SYNC_CMDS = [
@@ -31,20 +56,28 @@ def require_br() -> str:
     return path
 
 
-def _json_error_message(stdout: str) -> str:
-    """Extract "CODE: message" from a br JSON error envelope, or ""."""
+def _json_error(stdout: str) -> Optional[dict]:
+    """Return br's JSON error object ({"code","message",...}), or None."""
     try:
         data = json.loads(stdout)
     except (json.JSONDecodeError, TypeError):
-        return ""
+        return None
     err = data.get("error") if isinstance(data, dict) else None
     if isinstance(err, dict):
-        code = err.get("code", "")
-        message = err.get("message", "")
-        return f"{code}: {message}" if code else str(message)
-    if isinstance(err, str):
         return err
-    return ""
+    if isinstance(err, str):
+        return {"message": err}
+    return None
+
+
+def _json_error_message(stdout: str) -> str:
+    """Extract "CODE: message" from a br JSON error envelope, or ""."""
+    err = _json_error(stdout)
+    if not err:
+        return ""
+    code = err.get("code", "")
+    message = err.get("message", "")
+    return f"{code}: {message}" if code else str(message)
 
 
 class BeadsBackend:
@@ -52,9 +85,12 @@ class BeadsBackend:
 
     binary = BINARY
 
-    def __init__(self, working_dir: str, timeout: float = 30.0):
+    def __init__(
+        self, working_dir: str, timeout: float = 30.0, actor: Optional[str] = None
+    ):
         self.working_dir = working_dir
         self.timeout = timeout
+        self.actor = actor
 
     def sync_cmds(self) -> List[List[str]]:
         return [list(c) for c in SYNC_CMDS]
@@ -78,15 +114,20 @@ class BeadsBackend:
                 results.append({"cmd": cmd, "ok": False})
         return {"ok": 1, "results": results}
 
+    def build_cmd(self, *args: str) -> List[str]:
+        cmd = [self.binary, *args]
+        if args and args[0] in JSON_CMDS and "--json" not in args:
+            cmd.append("--json")
+        if self.actor and args and args[0] in ACTOR_CMDS and "--actor" not in args:
+            cmd += ["--actor", self.actor]
+        return cmd
+
     def run(self, *args: str, timeout: float | None = None) -> Any:
+        """Run br. Returns parsed JSON, or {"error", "code"?} on failure."""
         t = timeout if timeout is not None else self.timeout
         try:
-            cmd = [self.binary, *args]
-            if args and args[0] in JSON_CMDS and "--json" not in args:
-                cmd.append("--json")
-
             result = subprocess.run(
-                cmd,
+                self.build_cmd(*args),
                 capture_output=True,
                 timeout=t,
                 cwd=self.working_dir,
@@ -96,10 +137,14 @@ class BeadsBackend:
 
             if result.returncode != 0:
                 # br writes structured errors as JSON on stdout.
+                err = _json_error(stdout)
                 msg = _json_error_message(stdout)
                 if not msg:
                     msg = result.stderr.decode()[:200] if result.stderr else ""
-                return {"error": msg or "command failed"}
+                out = {"error": msg or "command failed"}
+                if err and err.get("code"):
+                    out["code"] = err["code"]
+                return out
 
             if not stdout:
                 return {"ok": 1}

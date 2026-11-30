@@ -77,7 +77,7 @@ Task done?
 
 **4. Not releasing when switching** — `release()` before `claim()`-ing a different task.
 
-**5. Forgetting to sync** — `sync()` before work; `done()` auto-syncs on completion.
+**5. Leaving stuck work** — If a task sits `in_progress` with a dead owner, `reclaim()` it instead of making a duplicate.
 
 ---
 
@@ -85,7 +85,8 @@ Task done?
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` → `{ok, agent, ws, team, role}` — Start of EVERY session (`start_tui` param is deprecated no-op; use `village_tui()` instead)
-- `claim()` → `{id, t, p, s}` or `{ok:0, msg}` — Get next task (auto-filters by role)
+- `claim()` → `{id, t, p, s, score}` or `{ok:0, msg}` — Atomically claim the best-ranked ready task (auto-filters by role, never double-assigns)
+- `reclaim(id?)` → `{claims, reclaimable}` or `{ok, id, from}` — List stale claims; with `id`, take over an abandoned one (owner dead, no live lock)
 - `done(id, msg?)` → `{ok, done, hint}` — Complete task, auto-releases files (msg optional but strongly recommended)
 
 ### Issues
@@ -95,7 +96,7 @@ Task done?
 - `show(id)` → full issue object — Get details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing
+- `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing. `paths` may be files, dirs, or globs (`src/auth/**`)
   - `mode`: `"exclusive"` (default) or `"shared"` (concurrent access with region hints)
   - `region`: edit scope hint (e.g., `"auth middleware lines 50-120"`)
   - Auto-notifies team on reserve/release/conflict/TTL expiry
@@ -136,7 +137,7 @@ Task done?
 - `defer(ids, until?)` — Schedule issues for later
 - `undefer(ids)` — Make deferred issues ready again
 
-**Tool count**: 29
+**Tool count**: 30
 
 ---
 

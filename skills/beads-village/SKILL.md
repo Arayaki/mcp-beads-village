@@ -52,8 +52,9 @@ digraph lifecycle {
 | Tool | Purpose | Key params |
 |------|---------|------------|
 | `init(team?, role?, leader?)` | Join workspace | `start_tui` is deprecated |
-| `claim()` | Get next ready task | Auto-filtered by role |
-| `reserve(paths, reason?, ttl?, mode?, region?)` | Lock files | `mode`: exclusive/shared, `region`: edit scope hint |
+| `claim()` | Atomically claim best ready task | Auto-filtered by role |
+| `reclaim(id?)` | List / take over stale claims | Only abandoned claims are taken |
+| `reserve(paths, reason?, ttl?, mode?, region?)` | Lock files or globs | `src/auth/**`; `mode`: exclusive/shared, `region`: edit scope hint |
 | `release(paths?)` | Unlock files | Empty = release all |
 | `done(id, msg?)` | Complete task | Auto-releases locks |
 | `add(title, desc, typ?, pri?, tags?)` | Create issue | Always include desc |
