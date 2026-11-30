@@ -1,22 +1,121 @@
 """
 Beads Viewer (bv) Manager - Integration with bv TUI and Robot API
+
+Trust rules (audit B-1, B-8, B-9):
+* A `bv` binary is only ever taken from `BEADS_BV` (absolute path) or the
+  client's PATH / Go bin dirs. Nothing inside the workspace is executed: a
+  repo can commit any file, so `<ws>/.beads-village/bin/bv` is not looked up.
+* bv is never downloaded here.
+* Every bv argv goes through `build_robot_cmd`; user values are `argv_arg`
+  checked and joined to their flag (`--diff-since=X`).
+* Terminals are started with argv lists only, never a shell string.
 """
 
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
-import platform
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-import urllib.request
-import zipfile
-import tempfile
 
-# GitHub releases URL
-BV_REPO = "Dicklesworthstone/beads_viewer"
-BV_RELEASES_URL = f"https://api.github.com/repos/{BV_REPO}/releases/latest"
+from . import safety
+from .cli_backend import trusted_env, trusted_path
+from .safety import ArgError
+
+BV_ENV = "BEADS_BV"  # absolute path to a bv binary outside the workspace
+
+# Flags bv is run with: flag -> takes a value.
+_ROBOT_FLAGS: Dict[str, bool] = {
+    "--robot-insights": False,
+    "--robot-plan": False,
+    "--robot-priority": False,
+    "--robot-diff": False,
+    "--robot-recipes": False,
+    "--limit": True,
+    "--diff-since": True,
+    "--as-of": True,
+    "--recipe": True,
+}
+
+
+def build_robot_cmd(bv: str, args: List[str]) -> List[str]:
+    """`[bv, flags...]`. Flags must be in `_ROBOT_FLAGS`; a value flag takes the
+    next token, which must be a plain value (no NUL, no leading `-`, so it can
+    not become a git option inside bv) and is joined as `--flag=value`.
+    Raises `ArgError`."""
+    out = [bv]
+    toks = list(args)
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        i += 1
+        takes = _ROBOT_FLAGS.get(t) if isinstance(t, str) else None
+        if takes is None:
+            raise ArgError("unsupported bv argument")
+        if not takes:
+            out.append(t)
+            continue
+        if i >= len(toks):
+            raise ArgError("missing value for bv flag")
+        out.append(f"{t}={safety.argv_arg(toks[i], t.lstrip('-'), 256)}")
+        i += 1
+    return out
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _inside(path: str, root: str) -> bool:
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def launch_terminal(argv: List[str], cwd: str) -> bool:
+    """Run `argv` in a new terminal window. Returns False if none was found.
+
+    No shell is involved on any platform: `argv` and `cwd` are separate
+    process arguments, so a quote, `;` or `$(...)` in a path is just a
+    character. macOS passes them to AppleScript as `argv` items and lets
+    `quoted form of` do the shell quoting there.
+    """
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or _CONTROL.search(cwd):
+        raise ArgError("invalid working directory")
+    # Control characters (^C, CR, ESC) are typed into the pty by macOS Terminal.
+    argv = [safety.check_text(a, "argument", 4096, 1) for a in argv]
+    if any(_CONTROL.search(a) for a in argv):
+        raise ArgError("invalid argument")
+    env = trusted_env()
+    if sys.platform == "win32":
+        flag = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)
+        subprocess.Popen(argv, cwd=cwd, creationflags=flag, env=env)
+        return True
+    if sys.platform == "darwin":
+        script = (
+            "on run argv",
+            'tell application "Terminal" to do script '
+            '("cd " & quoted form of (item 1 of argv) & " && " & (item 2 of argv))',
+            "end run",
+        )
+        cmd = ["osascript"]
+        for line in script:
+            cmd += ["-e", line]
+        subprocess.Popen(cmd + [cwd, " ".join(shlex.quote(a) for a in argv)], env=env)
+        return True
+    for term in ("gnome-terminal", "konsole", "alacritty", "kitty", "xfce4-terminal", "xterm"):
+        if not shutil.which(term, path=trusted_path()):
+            continue
+        if term == "gnome-terminal":
+            cmd = [term, f"--working-directory={cwd}", "--", *argv]
+        elif term == "xfce4-terminal":
+            cmd = [term, "-x", *argv]
+        else:
+            cmd = [term, "-e", *argv]
+        subprocess.Popen(cmd, cwd=cwd, start_new_session=True, env=env)
+        return True
+    return False
 
 
 class BvManager:
@@ -36,10 +135,17 @@ class BvManager:
         return self._available
 
     def _is_valid_bv(self, path: str) -> bool:
-        """Verify that the path is the real bv binary (Go-based beads_viewer)"""
+        """Verify that the path is the real bv binary (Go-based beads_viewer).
+
+        Runs `path --version` from a neutral directory. Only called for paths
+        that passed `_candidates` (outside the workspace)."""
         try:
             result = subprocess.run(
-                [path, "--version"], capture_output=True, text=True, timeout=5
+                [path, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                cwd=os.path.abspath(os.sep),  # never the workspace
             )
             output = result.stdout.strip()
             return result.returncode == 0 and bool(
@@ -48,136 +154,51 @@ class BvManager:
         except Exception:
             return False
 
+    def _trusted(self, path: str) -> bool:
+        """Absolute, and not inside the workspace (after resolving symlinks)."""
+        return os.path.isabs(path) and not _inside(path, str(self.workspace))
+
+    def _candidates(self) -> List[str]:
+        """Places a bv binary may come from, best first. None is in the repo."""
+        env = os.environ
+        name = "bv.exe" if sys.platform == "win32" else "bv"
+        found: List[str] = []
+
+        configured = env.get(BV_ENV, "")
+        if configured:
+            found.append(configured)  # must be absolute, checked below
+
+        # PATH, minus relative entries ("" and "." mean the current directory,
+        # which can be the repo). One dir at a time, so a workspace dir that
+        # comes first on PATH does not hide the real bv behind it.
+        for d in trusted_path(env).split(os.pathsep):
+            on_path = shutil.which("bv", path=d) if d else None
+            if on_path:
+                found.append(on_path)
+
+        gopath = env.get("GOPATH", "")
+        home = env.get("HOME", env.get("USERPROFILE", ""))
+        if gopath:
+            found.append(str(Path(gopath) / "bin" / name))
+        if home:
+            found.append(str(Path(home) / "go" / "bin" / name))
+        if sys.platform != "win32":
+            found.append("/usr/local/bin/bv")
+        return [c for c in found if self._trusted(c)]
+
     def get_bv_path(self) -> Optional[str]:
-        """Get path to bv binary, checking multiple locations and validating"""
+        """Path to a validated bv binary, or None."""
         if self._bv_path:
             return self._bv_path
-
-        candidates = []
-
-        # 1. Check common Go bin paths first (most reliable)
-        import os
-
-        gopath = os.environ.get("GOPATH", "")
-        home = os.environ.get("HOME", os.environ.get("USERPROFILE", ""))
-
-        if sys.platform == "win32":
-            bv_name = "bv.exe"
-            # Windows: check GOPATH/bin and ~/go/bin
-            if gopath:
-                candidates.append(Path(gopath) / "bin" / bv_name)
-            if home:
-                candidates.append(Path(home) / "go" / "bin" / bv_name)
-        else:
-            bv_name = "bv"
-            # Unix: check GOPATH/bin, ~/go/bin, /usr/local/bin
-            if gopath:
-                candidates.append(Path(gopath) / "bin" / bv_name)
-            if home:
-                candidates.append(Path(home) / "go" / "bin" / bv_name)
-            candidates.append(Path("/usr/local/bin") / bv_name)
-
-        # 2. Check local cache
-        local_bin = self.workspace / ".beads-village" / "bin"
-        candidates.append(local_bin / bv_name)
-
-        # 3. Check each candidate
-        for candidate in candidates:
-            if candidate.exists() and self._is_valid_bv(str(candidate)):
-                self._bv_path = str(candidate)
-                return self._bv_path
-
-        # 4. Fallback: Check PATH (but validate it's the real bv)
-        bv = shutil.which("bv")
-        if bv and self._is_valid_bv(bv):
-            self._bv_path = bv
-            return bv
-
+        for candidate in self._candidates():
+            if self._is_valid_bv(candidate):
+                self._bv_path = candidate
+                return candidate
         return None
 
     def ensure_bv(self) -> Optional[str]:
-        """Ensure bv is available, attempt download if not found"""
-        path = self.get_bv_path()
-        if path:
-            return path
-
-        # Try to download
-        try:
-            return self._download_bv()
-        except Exception as e:
-            return None
-
-    def _download_bv(self) -> Optional[str]:
-        """Download bv binary from GitHub releases"""
-        # Determine platform and architecture
-        system = platform.system().lower()
-        machine = platform.machine().lower()
-
-        # Map to release asset names
-        if system == "windows":
-            os_name = "windows"
-            ext = ".zip"
-        elif system == "darwin":
-            os_name = "darwin"
-            ext = ".tar.gz"
-        else:
-            os_name = "linux"
-            ext = ".tar.gz"
-
-        if machine in ("x86_64", "amd64"):
-            arch = "amd64"
-        elif machine in ("arm64", "aarch64"):
-            arch = "arm64"
-        else:
-            arch = "amd64"  # fallback
-
-        asset_name = f"bv_{os_name}_{arch}{ext}"
-
-        try:
-            # Get latest release info
-            with urllib.request.urlopen(BV_RELEASES_URL, timeout=10) as resp:
-                release_info = json.loads(resp.read().decode())
-
-            # Find matching asset
-            download_url = None
-            for asset in release_info.get("assets", []):
-                if asset["name"] == asset_name:
-                    download_url = asset["browser_download_url"]
-                    break
-
-            if not download_url:
-                return None
-
-            # Download and extract
-            local_bin = self.workspace / ".beads-village" / "bin"
-            local_bin.mkdir(parents=True, exist_ok=True)
-
-            with tempfile.TemporaryDirectory() as tmpdir:
-                tmp_path = Path(tmpdir) / asset_name
-                urllib.request.urlretrieve(download_url, tmp_path)
-
-                if ext == ".zip":
-                    with zipfile.ZipFile(tmp_path, "r") as zf:
-                        zf.extractall(local_bin)
-                else:
-                    import tarfile
-
-                    with tarfile.open(tmp_path, "r:gz") as tf:
-                        tf.extractall(local_bin)
-
-            # Set executable permission on Unix
-            if sys.platform != "win32":
-                bv_path = local_bin / "bv"
-                bv_path.chmod(0o755)
-                self._bv_path = str(bv_path)
-            else:
-                self._bv_path = str(local_bin / "bv.exe")
-
-            self._available = True
-            return self._bv_path
-
-        except Exception as e:
-            return None
+        """The bv path if one is installed. bv is never downloaded."""
+        return self.get_bv_path()
 
     def get_version(self) -> Optional[str]:
         """Get bv version"""
@@ -209,7 +230,7 @@ class BvManager:
             }
 
         try:
-            cmd = [bv] + args
+            cmd = build_robot_cmd(bv, args)
             result = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -230,6 +251,8 @@ class BvManager:
             except json.JSONDecodeError:
                 return {"error": "Invalid JSON output", "stdout": result.stdout}
 
+        except ArgError as e:
+            return {"error": str(e)}
         except subprocess.TimeoutExpired:
             return {"error": f"bv timed out after {timeout}s"}
         except Exception as e:
@@ -246,7 +269,11 @@ class BvManager:
 
     def get_priority(self, limit: int = 5) -> Dict[str, Any]:
         """Get priority recommendations based on graph analysis"""
-        return self.run_robot(["--robot-priority", "--limit", str(limit)])
+        try:
+            n = safety.as_int(limit, "limit")
+        except ArgError as e:
+            return {"error": str(e)}
+        return self.run_robot(["--robot-priority", "--limit", str(n)])
 
     def get_diff(
         self, since: Optional[str] = None, as_of: Optional[str] = None
@@ -271,53 +298,12 @@ class BvManager:
             return {"error": "bv not available"}
 
         try:
-            args = [bv]
-            if recipe:
-                args.extend(["--recipe", recipe])
-
-            if sys.platform == "win32":
-                # Windows: start in new cmd window
-                subprocess.Popen(
-                    ["start", "cmd", "/c"] + args, shell=True, cwd=str(self.workspace)
-                )
-            elif sys.platform == "darwin":
-                # macOS: use open with Terminal
-                script = f'cd "{self.workspace}" && {" ".join(args)}'
-                subprocess.Popen(
-                    [
-                        "osascript",
-                        "-e",
-                        f'tell application "Terminal" to do script "{script}"',
-                    ]
-                )
-            else:
-                # Linux: try common terminal emulators
-                terminals = ["gnome-terminal", "xterm", "konsole", "xfce4-terminal"]
-                for term in terminals:
-                    if shutil.which(term):
-                        if term == "gnome-terminal":
-                            subprocess.Popen(
-                                [
-                                    term,
-                                    "--",
-                                    "bash",
-                                    "-c",
-                                    f'cd "{self.workspace}" && {" ".join(args)}; read',
-                                ],
-                                start_new_session=True,
-                            )
-                        else:
-                            subprocess.Popen(
-                                [term, "-e", " ".join(args)],
-                                cwd=str(self.workspace),
-                                start_new_session=True,
-                            )
-                        break
-                else:
-                    return {"error": "No terminal emulator found"}
-
+            argv = build_robot_cmd(bv, ["--recipe", recipe] if recipe else [])
+            if not launch_terminal(argv, str(self.workspace)):
+                return {"error": "No terminal emulator found"}
             return {"ok": 1, "message": "TUI launched in new terminal"}
-
+        except ArgError as e:
+            return {"error": str(e)}
         except Exception as e:
             return {"error": str(e)}
 

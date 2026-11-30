@@ -65,13 +65,13 @@ async def test_update_builds_br_command_and_reports_left():
     async def fake(*a, **k):
         calls.append(a)
         if a[0] == "show":
-            return [{"acceptance_criteria": "- [x] one\n- [ ] two"}]
+            return [{"id": "x-1", "acceptance_criteria": "- [x] one\n- [ ] two"}]
         return [{"id": "x-1"}]
 
     with patch.object(iss, "br", side_effect=fake):
         r = json.loads(await iss.tool_update(
             {"id": "x-1", "plan": "P", "note": "N", "check": ["1"], "ac": ["new"]}))
-    cmd = calls[0]
+    cmd = next(c for c in calls if c[0] == "update")  # `show` (owner check) comes first
     assert cmd[:2] == ("update", "x-1")
     for flag in ("--design", "--append-notes", "--check-acceptance", "--add-acceptance"):
         assert flag in cmd

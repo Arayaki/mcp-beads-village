@@ -1,7 +1,17 @@
+from .. import safety
 from ..state import S
 from ..helpers import j
+from . import lifecycle
 from .lifecycle import br
 from .messaging import send_msg
+
+
+def _list_arg(args: dict, key: str, max_len: int) -> list:
+    """Optional list of strings; a bare string means one item (documented compat)."""
+    v = args.get(key)
+    if isinstance(v, str):
+        v = [v]
+    return safety.opt_str_list({key: v}, key, 50, max_len)
 
 
 async def tool_add(args: dict) -> str:
@@ -15,7 +25,10 @@ async def tool_add(args: dict) -> str:
     Use tags to assign tasks to specific roles (fe, be, mobile, devops, qa, etc).
     Agents with matching roles will automatically pick up these tasks.
     """
-    title = args.get("title", "")
+    title = args.get("title") or ""
+    if title:
+        # one positional token for br: must not be able to read as a flag
+        safety.argv_arg(title, "title", 1000)
     if not title:
         return j(
             {
@@ -25,7 +38,7 @@ async def tool_add(args: dict) -> str:
         )
 
     typ = args.get("typ", "task")
-    if typ not in ("task", "bug", "feature", "epic", "chore"):
+    if not isinstance(typ, str) or typ not in ("task", "bug", "feature", "epic", "chore"):
         return j(
             {
                 "error": f"invalid type: {typ}",
@@ -34,7 +47,7 @@ async def tool_add(args: dict) -> str:
         )
 
     pri = args.get("pri", 2)
-    if not isinstance(pri, int) or pri < 0 or pri > 4:
+    if isinstance(pri, bool) or not isinstance(pri, int) or pri < 0 or pri > 4:
         return j(
             {
                 "error": f"invalid priority: {pri}",
@@ -42,14 +55,14 @@ async def tool_add(args: dict) -> str:
             }
         )
 
-    description = args.get("desc", "")
-    deps = args.get("deps", [])
+    description = safety.opt_str(args, "desc", "", max=50_000)
+    deps = _list_arg(args, "deps", 128)
     parent = args.get("parent", S.issue)
-    tags = args.get("tags", [])
-
-    if isinstance(tags, str):
-        tags = [tags]
-    tags = [t.lower().strip() for t in tags if t]
+    if parent:
+        parent = safety.validate_issue_id(parent)
+    tags = [t.lower().strip() for t in _list_arg(args, "tags", 64) if t]
+    if any("," in t for t in tags):  # --labels is comma separated
+        raise safety.ArgError("tags must not contain ','")
 
     cmd_args = ["create", title, "-t", typ, "-p", str(pri), "--json"]
 
@@ -59,9 +72,7 @@ async def tool_add(args: dict) -> str:
     if tags:
         cmd_args.extend(["--labels", ",".join(tags)])
 
-    ac = args.get("ac") or []
-    if isinstance(ac, str):
-        ac = [ac]
+    ac = _list_arg(args, "ac", 1000)
     if ac:
         checklist = "\n".join(f"- [ ] {item.strip()}" for item in ac if item.strip())
         cmd_args.extend(["--acceptance-criteria", checklist])
@@ -130,11 +141,12 @@ async def tool_assign(args: dict) -> str:
             }
         )
 
-    issue_id = args.get("id", "")
+    issue_id = args.get("id") or ""
     if not issue_id:
         return j({"error": "id required", "hint": "Provide the issue ID to assign"})
+    issue_id = safety.validate_issue_id(issue_id)
 
-    role = args.get("role", "")
+    role = args.get("role") or ""
     if not role:
         return j(
             {
@@ -143,8 +155,8 @@ async def tool_assign(args: dict) -> str:
             }
         )
 
-    role = role.lower().strip()
-    notify = args.get("notify", True)
+    role = safety.check_text(role, "role", 32, 1).lower().strip()
+    notify = safety.opt_bool(args, "notify", True)
 
     issue = await br("show", issue_id)
     if isinstance(issue, dict) and issue.get("error"):
@@ -157,7 +169,13 @@ async def tool_assign(args: dict) -> str:
 
     r = await br("update", issue_id, "--add-label", role)
     if isinstance(r, dict) and r.get("error"):
-        pass
+        return j(
+            {
+                "ok": 0,
+                "error": r["error"],
+                "hint": f"Could not label '{issue_id}' with role '{role}'. Nothing was assigned.",
+            }
+        )
 
     if notify:
         title = issue.get("title", issue_id) if isinstance(issue, dict) else issue_id
@@ -185,9 +203,9 @@ async def tool_ls(args: dict) -> str:
     - status: open|closed|in_progress|ready|all
     - status='ready' returns issues with no blockers (replaces separate 'ready' tool)
     """
-    status = args.get("status", "open")
-    limit = min(args.get("limit", 10), 50)
-    offset = args.get("offset", 0)
+    status = safety.opt_str(args, "status", "open", max=32)
+    limit = min(safety.opt_int(args, "limit", 1, 1000, 10), 50)
+    offset = safety.opt_int(args, "offset", 0, 1_000_000, 0)
 
     if status == "ready":
         r = await br("ready")
@@ -285,7 +303,7 @@ async def tool_ls(args: dict) -> str:
 
 async def tool_show(args: dict) -> str:
     """Get issue details with actionable error messages."""
-    issue_id = args.get("id", "")
+    issue_id = args.get("id") or ""
     if not issue_id:
         return j(
             {
@@ -293,6 +311,7 @@ async def tool_show(args: dict) -> str:
                 "hint": "Provide an issue ID. Use 'ls' or 'ready' to find available issues.",
             }
         )
+    issue_id = safety.validate_issue_id(issue_id)
 
     r = await br("show", issue_id)
 
@@ -329,27 +348,47 @@ async def tool_update(args: dict) -> str:
     issue_id = args.get("id") or S.issue
     if not issue_id:
         return j({"error": "no issue id", "hint": "Pass id, or claim() a task first."})
+    issue_id = safety.validate_issue_id(issue_id)
 
-    cmd = ["update", issue_id]
-    plan = args.get("plan")
+    flags = []
+    plan = safety.opt_str(args, "plan", max=50_000)
     if plan:
-        cmd += ["--design", plan]
-    note = args.get("note")
+        flags += ["--design", plan]
+    note = safety.opt_str(args, "note", max=50_000)
     if note:
-        cmd += ["--append-notes", note]
+        flags += ["--append-notes", note]
     check = args.get("check")
     if check:
         for item in check if isinstance(check, list) else [check]:
-            cmd += ["--check-acceptance", str(item)]
-    ac = args.get("ac")
-    if ac:
-        for item in ac if isinstance(ac, list) else [ac]:
-            cmd += ["--add-acceptance", item]
+            if isinstance(item, bool) or not isinstance(item, (str, int)):
+                raise safety.ArgError("check items must be text or numbers")
+            flags += ["--check-acceptance", safety.check_text(str(item), "check", 1000)]
+    for item in _list_arg(args, "ac", 1000):
+        flags += ["--add-acceptance", item]
 
-    if len(cmd) == 2:
+    if not flags:
         return j({"error": "nothing to update", "hint": "Pass plan, note, check, or ac."})
 
-    r = await br(*cmd)
+    # Only the owner may write (C-02). Read fresh, check, then write with
+    # --if-unchanged so the check and the write cannot race. An unassigned
+    # issue stays open to everyone.
+    shown = await br("show", issue_id)
+    issue = shown[0] if isinstance(shown, list) and shown else shown
+    if isinstance(issue, dict) and issue.get("error"):
+        return j({"error": issue["error"], "hint": f"Use 'show {issue_id}' to check the task."})
+    try:
+        safety.assert_owner(issue, lifecycle.AGENT)
+    except safety.NotOwner as e:
+        return j(
+            {
+                "error": str(e),
+                "hint": "Use reclaim() if the owner is gone. After a restart set BEADS_AGENT to keep your id.",
+            }
+        )
+    if issue.get("updated_at"):
+        flags += ["--if-unchanged", issue["updated_at"]]
+
+    r = await br("update", issue_id, *flags)
     if isinstance(r, dict) and r.get("error"):
         return j({"error": r["error"], "hint": f"Use 'show {issue_id}' to check the task."})
 

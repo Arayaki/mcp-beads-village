@@ -1,12 +1,15 @@
 """Extra br tools: search, stale, changelog, graph, defer, undefer."""
 
+from .. import safety
 from ..cli_backend import BeadsBackend, INSTALL_HINT, require_br
 from ..helpers import j
-from ..state import WS
 
 
 def _get_backend() -> BeadsBackend:
-    return BeadsBackend(working_dir=WS)
+    """The shared backend: current workspace, and `--actor` = this agent."""
+    from .lifecycle import _get_backend as shared
+
+    return shared()
 
 
 def _require_br() -> str | None:
@@ -24,22 +27,23 @@ async def tool_search(args: dict) -> str:
     if err:
         return err
 
-    query = args.get("query", "").strip()
+    query = safety.opt_str(args, "query", "", max=1000).strip()
     if not query:
         return j({"error": "query required"})
 
+    safety.argv_arg(query, "query")  # a leading '-' would be read as a flag
     backend = _get_backend()
     cmd_args = ["search", query]
 
-    status = args.get("status")
+    status = safety.opt_str(args, "status", max=64)
     if status:
         cmd_args.extend(["--status", status])
 
-    label = args.get("label")
+    label = safety.opt_str(args, "label", max=64)
     if label:
         cmd_args.extend(["--label", label])
 
-    limit = args.get("limit")
+    limit = safety.opt_int(args, "limit", 0, 1000)
     if limit:
         cmd_args.extend(["--limit", str(limit)])
 
@@ -55,11 +59,11 @@ async def tool_stale(args: dict) -> str:
     backend = _get_backend()
     cmd_args = ["stale"]
 
-    days = args.get("days")
+    days = safety.opt_int(args, "days", 0, 3650)
     if days:
         cmd_args.extend(["--days", str(days)])
 
-    status = args.get("status")
+    status = safety.opt_str(args, "status", max=64)
     if status:
         cmd_args.extend(["--status", status])
 
@@ -75,11 +79,11 @@ async def tool_changelog(args: dict) -> str:
     backend = _get_backend()
     cmd_args = ["changelog"]
 
-    since = args.get("since")
+    since = safety.opt_str(args, "since", max=64)
     if since:
         cmd_args.extend(["--since", since])
 
-    since_tag = args.get("since_tag")
+    since_tag = safety.opt_str(args, "since_tag", max=128)
     if since_tag:
         cmd_args.extend(["--since-tag", since_tag])
 
@@ -95,14 +99,14 @@ async def tool_graph(args: dict) -> str:
     backend = _get_backend()
     cmd_args = ["graph"]
 
-    issue = args.get("issue")
+    issue = safety.opt_str(args, "issue", max=64)
     if issue:
-        cmd_args.append(issue)
+        cmd_args.append(safety.validate_issue_id(issue))
 
-    if args.get("compact"):
+    if safety.opt_bool(args, "compact"):
         cmd_args.append("--compact")
 
-    if args.get("all"):
+    if safety.opt_bool(args, "all"):
         cmd_args.append("--all")
 
     return j(backend.run(*cmd_args))
@@ -114,16 +118,16 @@ async def tool_defer(args: dict) -> str:
     if err:
         return err
 
-    ids = args.get("ids", [])
-    if not ids:
+    if not args.get("ids"):
         return j({"error": "ids required (list of issue IDs)"})
+    ids = safety.argv_ids(args["ids"])
 
     backend = _get_backend()
     cmd_args = ["defer", *ids]
 
-    until = args.get("until")
+    until = safety.opt_str(args, "until", max=64)
     if until:
-        cmd_args.extend(["--defer", until])
+        cmd_args.extend(["--until", until])
 
     return j(backend.run(*cmd_args))
 
@@ -134,9 +138,9 @@ async def tool_undefer(args: dict) -> str:
     if err:
         return err
 
-    ids = args.get("ids", [])
-    if not ids:
+    if not args.get("ids"):
         return j({"error": "ids required (list of issue IDs)"})
+    ids = safety.argv_ids(args["ids"])
 
     backend = _get_backend()
     return j(backend.run("undefer", *ids))

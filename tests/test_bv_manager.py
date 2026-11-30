@@ -49,23 +49,18 @@ class TestBvManager(unittest.TestCase):
             path = manager.get_bv_path()
             self.assertEqual(path, "/usr/local/bin/bv")
 
-    def test_get_bv_path_from_cache(self):
-        """Test finding bv in local cache."""
+    def test_workspace_cache_is_never_used(self):
+        """<ws>/.beads-village/bin/bv is repo content: it must not be run (B-1)."""
         cache_dir = Path(self.temp_dir) / ".beads-village" / "bin"
         cache_dir.mkdir(parents=True)
+        (cache_dir / ("bv.exe" if sys.platform == "win32" else "bv")).touch()
 
-        if sys.platform == "win32":
-            fake_bv = cache_dir / "bv.exe"
-        else:
-            fake_bv = cache_dir / "bv"
-        fake_bv.touch()
-
+        seen = []
         with patch("shutil.which", return_value=None), patch.object(
-            BvManager, "_is_valid_bv", return_value=True
+            BvManager, "_is_valid_bv", side_effect=lambda p: seen.append(p) or True
         ):
-            manager = BvManager(self.temp_dir)
-            path = manager.get_bv_path()
-            self.assertEqual(path, str(fake_bv))
+            BvManager(self.temp_dir).get_bv_path()
+        self.assertFalse([p for p in seen if p.startswith(self.temp_dir)], seen)
 
     def test_run_robot_not_available(self):
         """Test run_robot returns error when bv not available."""

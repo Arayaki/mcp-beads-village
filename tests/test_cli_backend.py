@@ -32,7 +32,7 @@ def test_run_json():
 
     assert result == {"id": "br-1", "title": "Test"}
     cmd = mock_run.call_args[0][0]
-    assert cmd == ["br", "show", "br-1", "--json"]
+    assert cmd == ["br", "show", "--json", "--", "br-1"]
 
 
 def test_run_error_from_stderr():
@@ -67,8 +67,10 @@ def test_sync_cmds():
     ]
 
 
-def test_doctor_cmd():
-    assert BeadsBackend("/tmp").doctor_cmd() == ["br", "doctor", "--repair", "--json"]
+def test_doctor_cmd_is_check_only_unless_repair():
+    b = BeadsBackend("/tmp")
+    assert b.doctor_cmd() == ["br", "doctor", "--json"]
+    assert b.doctor_cmd(repair=True) == ["br", "doctor", "--repair", "--json"]
 
 
 def test_do_sync_runs_flush_then_import():
@@ -82,7 +84,7 @@ def test_do_sync_runs_flush_then_import():
 def test_actor_added_to_write_commands_only():
     b = BeadsBackend("/tmp", actor="agent-7")
     assert b.build_cmd("update", "x-1", "--claim") == [
-        "br", "update", "x-1", "--claim", "--json", "--actor", "agent-7",
+        "br", "update", "--claim", "--json", "--actor=agent-7", "--", "x-1",
     ]
     assert b.build_cmd("list") == ["br", "list", "--json"]
 
