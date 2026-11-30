@@ -366,20 +366,47 @@ class TestTheTrial:
         assert "changed" in step["err"]
         still_held(br_ws, h)
 
-    def test_r18_a_database_without_the_columns_br_0_7_6_has_fails_closed(self, br_ws, agent):
+    def test_r18_a_database_without_the_columns_br_0_7_6_has_fails_closed(self, br_ws, agent, monkeypatch):
+        """Version drift: a br whose `issues` table lacks a column the check reads must not be guessed at."""
         h, _ = make_held(br_ws, 3)
-        con = sqlite3.connect(str(br_ws / ".beads" / "beads.db"))
-        try:
-            con.execute("ALTER TABLE issues RENAME COLUMN is_template TO is_tmpl")
-            con.commit()
-        except sqlite3.Error:
-            pytest.skip("this sqlite cannot rename a column of br's table")
-        finally:
-            con.close()
         tamper(br_ws, h, title="x")
-        out = call(mt.tool_sync)
-        step = refused(out)
-        assert "schema" in step["err"], step
+        monkeypatch.setattr(cb, "_HELD_COLUMNS", cb._HELD_COLUMNS | {"column_from_a_newer_br"})
+        step = refused(call(mt.tool_sync))
+        assert "schema" in step["err"] and "column_from_a_newer_br" in step["err"], step
+        still_held(br_ws, h)
+
+    def test_r18_the_columns_the_check_reads_exist_in_the_real_database(self, br_ws):
+        con = sqlite3.connect(f"file:{br_ws}/.beads/beads.db?mode=ro", uri=True)
+        assert cb._HELD_COLUMNS <= {r[1] for r in con.execute("PRAGMA table_info(issues)")}
+
+    def test_r18_a_line_the_village_cannot_read_stops_the_import_before_any_trial(self, br_ws, agent, monkeypatch):
+        h, _ = make_held(br_ws, 3)
+        tamper(br_ws, h, title="x")
+        monkeypatch.setattr(cb, "_lines_readable", lambda data: False)
+        ran = []
+        monkeypatch.setattr(BeadsBackend, "_trial_import", lambda *a, **k: ran.append(1))
+        step = refused(call(mt.tool_sync))
+        assert not ran and "readable rows" in step["err"], step
+
+    def test_r18_a_trial_import_that_fails_after_a_good_plan_is_a_refusal(self, ws, monkeypatch):
+        """br's plan reads a row that its real import then refuses (a Unicode space around a row: rc 8). The trial says so."""
+
+        class P:
+            def __init__(self, rc, out=""):
+                self.returncode, self.stdout, self.stderr = rc, out.encode(), b""
+
+        snap = str(ws / "x" / ".beads" / "issues.jsonl")
+        copy = str(ws / "x" / ".beads" / "beads.db")
+
+        def fake(cmd, *a, **k):
+            if "--dry-run" in cmd:
+                return P(0, json.dumps({"jsonl_path": snap}))
+            return P(8, json.dumps({"error": {"code": "SYNC_CONFLICT", "message": "bad row"}}))
+
+        monkeypatch.setattr(cb.subprocess, "run", fake)
+        monkeypatch.setattr(cb, "require_br", lambda workspace=None: "/usr/bin/br")
+        with pytest.raises(cb._TrialError, match="br refuses this JSONL"):
+            BeadsBackend(str(ws), actor="agent-test")._run_trial(snap, copy, 5)
 
     def test_r18_a_trial_import_that_br_refuses_is_a_refusal_with_br_s_reason(self, br_ws, agent):
         h, _ = make_held(br_ws, 3)
