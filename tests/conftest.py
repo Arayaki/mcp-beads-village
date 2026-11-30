@@ -51,11 +51,16 @@ def _scratch_root() -> str:
 
 
 @pytest.fixture(autouse=True)
-def _no_real_beads_db(monkeypatch):
+def _no_real_beads_db(monkeypatch, tmp_path):
     """Safety net for EVERY test: a `br` call that is not pinned by a fixture
-    fails (CONFIG_ERROR) instead of finding ~/.beads."""
+    fails (CONFIG_ERROR) instead of finding ~/.beads, and nothing a test writes
+    under the data base (mail, registry, per-workspace stores) lands in the
+    real ~/.beads-village. `ws` overrides both with its own."""
     monkeypatch.setenv("BEADS_DIR", os.path.join(_scratch_root(), "beads-village-no-such-dir", ".beads"))
     monkeypatch.delenv("BEADS_DB", raising=False)
+    base = str(tmp_path / "village-base-default")
+    monkeypatch.setenv("BEADS_VILLAGE_BASE", base)
+    monkeypatch.setattr(st, "BEADS_VILLAGE_BASE", base)
 
 
 @pytest.fixture

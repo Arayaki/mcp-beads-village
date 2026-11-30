@@ -5,13 +5,14 @@
 - find(query, ref?) searches stored output later (BM25), whole chunks only.
 - A small journal (tool, bytes, errors) feeds stats and the resume() block.
 
-Everything lives in <workspace>/.mail/context.db (gitignored), WAL mode.
+Everything lives in `state.ws_data_dir()/context.db` (WAL mode), outside the
+repo: `~/.beads-village/.workspaces/<hash of the workspace>/`. A repo cannot
+ship a database that the server then opens.
 
 The file is private (dir 0700, file 0600) and is ours or nothing: a symlinked
-`.mail`, a symlinked or hard-linked db or sidecar, a db owned by someone else
-or one whose schema is not exactly ours is refused (the workspace is
-untrusted: a repo can ship a pre-made `.mail/`). Rows belong to the agent that
-stored them; search and get_chunk only return the caller's own.
+data dir, a symlinked or hard-linked db or sidecar, a db owned by someone else
+or one whose schema is not exactly ours is refused. Rows belong to the agent
+that stored them; search and get_chunk only return the caller's own.
 
 The db cannot grow without bound: one output is indexed up to MAX_STORE_BYTES,
 all outputs together up to MAX_TOTAL_BYTES (oldest evicted on store), the
@@ -28,7 +29,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from . import state as _state
-from .safety import UnsafePath, open_private, private_dir
+from .safety import UnsafePath, open_private
 
 log = logging.getLogger("beads_village")
 
@@ -100,8 +101,11 @@ def blen(text: str) -> int:
 
 
 def _db_path() -> str:
-    """Where the store lives. Creates nothing: a missing workspace stays missing."""
-    return os.path.join(_state.WS, ".mail", "context.db")
+    """Where the store lives: the per-workspace data dir (L1), never the repo.
+
+    Creates only that private dir under the data base; the workspace itself is
+    not touched, so a missing workspace stays missing."""
+    return os.path.join(_state.ws_data_dir(), "context.db")
 
 
 _reference: Optional[Dict[tuple, Optional[str]]] = None
@@ -144,7 +148,7 @@ def _vet_files(path: str) -> None:
 
 
 def _open(path: str) -> sqlite3.Connection:
-    private_dir(os.path.dirname(path), under=_state.WS)  # no symlink, 0700, ours
+    _state.ws_data_dir()  # re-vet the dir right before use: no symlink, 0700, ours
     _vet_files(path)
     os.close(open_private(path, os.O_RDWR | os.O_CREAT, 0o600))  # symlink/foreign/hardlink refused
     conn = sqlite3.connect(path, timeout=5)

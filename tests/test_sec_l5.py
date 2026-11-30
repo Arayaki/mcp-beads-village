@@ -20,6 +20,11 @@ REPO = str(Path(__file__).resolve().parent.parent)
 
 # ---------------------------------------------------------------- stdio harness
 
+def _ddir() -> Path:
+    """The store's private data dir (state.ws_data_dir(), outside the repo)."""
+    return Path(os.path.dirname(cs._db_path()))
+
+
 def _env(root: str) -> dict:
     env = dict(os.environ)
     env.update(
@@ -415,8 +420,7 @@ def test_e11_prune_gives_the_space_back(ws, agent):
 
 def test_e11_prune_converts_a_legacy_db_that_cannot_shrink(ws, agent):
     """A db made by the old code has auto_vacuum=0: freed pages stay in the file."""
-    path = cs._db_path()
-    os.makedirs(os.path.dirname(path), mode=0o700)
+    path = cs._db_path()  # also creates the 0700 data dir
     raw = sqlite3.connect(path)
     raw.executescript(cs._SCHEMA)
     raw.executescript(cs._FTS)
@@ -510,15 +514,20 @@ def test_e3_db_path_and_log_call_create_nothing_for_a_missing_workspace(tmp_path
     missing = tmp_path / "nope" / "a" / "b"
     monkeypatch.setattr(st, "WS", str(missing))
     cs.close_all()
-    cs._db_path()
+    path = cs._db_path()
     cs.log_call("ls", 1, 1, False)
-    assert cs.recent_errors() == [] and cs.stats() == {}
+    # The store lives under the data base now (wiring with L1), so it works without the
+    # workspace, and still creates nothing at the workspace path.
+    assert cs.stats()["calls"] == 1
     assert not (tmp_path / "nope").exists()
+    assert not path.startswith(str(missing))
 
 
-def test_e7_symlinked_mail_dir_is_refused(ws, agent, tmp_path_factory):
+def test_e7_symlinked_data_dir_is_refused(ws, agent, tmp_path_factory):
     outside = tmp_path_factory.mktemp("outside")
-    os.symlink(outside, ws / ".mail")
+    d = _ddir()
+    os.rmdir(d)
+    os.symlink(outside, d)
     with pytest.raises(Exception):
         cs.store("show", _blob(1, 6000))
     assert list(outside.iterdir()) == []
@@ -530,8 +539,7 @@ def test_e7_symlinked_context_db_is_refused(ws, agent, tmp_path_factory):
     victim.execute("CREATE TABLE precious (x)")
     victim.commit()
     victim.close()
-    (ws / ".mail").mkdir(mode=0o700)
-    os.symlink(outside, ws / ".mail" / "context.db")
+    os.symlink(outside, _ddir() / "context.db")
     with pytest.raises(Exception):
         cs.store("show", _blob(1, 6000))
     names = [r[0] for r in sqlite3.connect(outside).execute("SELECT name FROM sqlite_master")]
@@ -541,8 +549,7 @@ def test_e7_symlinked_context_db_is_refused(ws, agent, tmp_path_factory):
 def test_e7_symlinked_wal_sidecar_is_refused(ws, agent, tmp_path_factory):
     outside = tmp_path_factory.mktemp("outside") / "wal-target"
     outside.write_bytes(b"precious")
-    (ws / ".mail").mkdir(mode=0o700)
-    os.symlink(outside, ws / ".mail" / "context.db-wal")
+    os.symlink(outside, _ddir() / "context.db-wal")
     with pytest.raises(Exception):
         cs.store("show", _blob(1, 6000))
     assert outside.read_bytes() == b"precious"
@@ -551,8 +558,7 @@ def test_e7_symlinked_wal_sidecar_is_refused(ws, agent, tmp_path_factory):
 def test_e7_hardlinked_context_db_is_refused(ws, agent, tmp_path_factory):
     other = ws.parent / "orig.db"  # same file system: a hard link needs it
     other.write_bytes(b"")
-    (ws / ".mail").mkdir(mode=0o700)
-    os.link(other, ws / ".mail" / "context.db")
+    os.link(other, _ddir() / "context.db")
     with pytest.raises(Exception):
         cs.store("show", _blob(1, 6000))
 
@@ -564,21 +570,19 @@ def test_e7_hardlinked_context_db_is_refused(ws, agent, tmp_path_factory):
     "CREATE VIEW v AS SELECT 1",
 ])
 def test_e7_premade_db_with_a_foreign_schema_is_refused(ws, agent, hostile_sql):
-    (ws / ".mail").mkdir(mode=0o700)
-    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db = sqlite3.connect(_ddir() / "context.db")
     db.execute(hostile_sql)
     db.commit()
     db.close()
     with pytest.raises(Exception):
         cs.store("show", _blob(1, 6000))
     cs.close_all()
-    names = [r[0] for r in sqlite3.connect(ws / ".mail" / "context.db").execute("SELECT name FROM sqlite_master")]
+    names = [r[0] for r in sqlite3.connect(_ddir() / "context.db").execute("SELECT name FROM sqlite_master")]
     assert "journal" not in names, "a foreign db must be left as it was"
 
 
 def test_e7_premade_db_with_a_hostile_trigger_is_refused(ws, agent):
-    (ws / ".mail").mkdir(mode=0o700)
-    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db = sqlite3.connect(_ddir() / "context.db")
     db.executescript(cs._SCHEMA)
     db.executescript("CREATE TRIGGER evil AFTER INSERT ON chunks BEGIN DELETE FROM outputs; END;")
     db.commit()
@@ -588,8 +592,7 @@ def test_e7_premade_db_with_a_hostile_trigger_is_refused(ws, agent):
 
 
 def test_e7_a_db_made_by_the_old_code_still_opens(ws, agent):
-    (ws / ".mail").mkdir()
-    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db = sqlite3.connect(_ddir() / "context.db")
     db.executescript(cs._SCHEMA)
     db.executescript(cs._FTS)
     db.commit()
@@ -598,12 +601,33 @@ def test_e7_a_db_made_by_the_old_code_still_opens(ws, agent):
     assert cs.search("out1", ref=ref)
 
 
-def test_e7_mail_dir_and_db_are_private(ws, agent):
-    (ws / ".mail").mkdir(mode=0o755)
-    os.chmod(ws / ".mail", 0o755)
+def test_e7_data_dir_and_db_are_private(ws, agent):
+    os.chmod(_ddir(), 0o755)
     cs.store("show", _blob(1, 6000))
-    assert (os.stat(ws / ".mail").st_mode & 0o777) == 0o700
-    assert (os.stat(ws / ".mail" / "context.db").st_mode & 0o777) == 0o600
+    assert (os.stat(_ddir()).st_mode & 0o777) == 0o700
+    assert (os.stat(_ddir() / "context.db").st_mode & 0o777) == 0o600
+
+
+def test_wiring_store_lives_outside_the_repo_and_ignores_a_shipped_db(ws, agent):
+    """Cross-lane (L1 ws_data_dir + L5 store): nothing is created in the workspace, and a
+    context.db a hostile repo ships in .mail/ is never opened."""
+    from beads_village import state
+
+    assert cs._db_path() == os.path.join(state.ws_data_dir(), "context.db")
+    assert not os.path.realpath(cs._db_path()).startswith(os.path.realpath(str(ws)) + os.sep)
+    (ws / ".mail").mkdir()
+    shipped = sqlite3.connect(ws / ".mail" / "context.db")
+    shipped.executescript(cs._SCHEMA)
+    shipped.executescript("CREATE TRIGGER evil AFTER INSERT ON chunks BEGIN DELETE FROM outputs; END;")
+    shipped.execute("INSERT INTO outputs(tool,agent,bytes,created) VALUES ('t','agent-test',1,?)", (time.time(),))
+    shipped.commit()
+    shipped.close()
+    before = (ws / ".mail" / "context.db").read_bytes()
+    ref, _ = cs.store("show", _blob(1, 6000))
+    assert cs.search("out1", ref=ref)
+    assert (ws / ".mail" / "context.db").read_bytes() == before
+    assert not (ws / ".mail" / "context.db-wal").exists()
+    assert sorted(p.name for p in (ws / ".mail").iterdir()) == ["context.db"]
 
 
 def test_e7_fts_still_works_with_trusted_schema_off(ws, agent):
@@ -617,7 +641,9 @@ def test_e7_unusable_store_does_not_leak_the_whole_output(ws, agent, tmp_path_fa
     from beads_village import server
 
     outside = tmp_path_factory.mktemp("outside")
-    os.symlink(outside, ws / ".mail")
+    d = _ddir()
+    os.rmdir(d)
+    os.symlink(outside, d)
     text = json.dumps({"items": [{"id": f"x-{i}", "pad": "p" * 100} for i in range(200)]})
     out = server._gate("ls", text, "", False)
     assert len(out.encode()) < cs.OUTPUT_CAP
@@ -837,8 +863,7 @@ def test_e9_bad_argument_errors_do_not_echo_the_value(ws, agent):
 
 def _premade(ws, sql_fn):
     """A context.db with exactly our schema, as a hostile repo could ship it."""
-    (ws / ".mail").mkdir(mode=0o700, exist_ok=True)
-    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db = sqlite3.connect(_ddir() / "context.db")
     db.executescript(cs._SCHEMA)
     db.executescript(cs._FTS)
     sql_fn(db)
