@@ -1,15 +1,17 @@
 import json
+import logging
 import os
 import subprocess
 from datetime import datetime, timedelta
 from typing import List
 
+from .. import safety
 from .. import state as _state
 from ..state import AGENT, S, agent_registry_dir
 from ..helpers import j
 from ..cli_backend import _json_error_message
 from .lifecycle import _get_backend, br
-from .reservations import get_active_reservations
+from .reservations import cleanup_expired_reservations, get_active_reservations
 
 
 def update_agent_heartbeat() -> None:
@@ -75,47 +77,77 @@ def discover_workspaces() -> List[dict]:
     return list(ws_map.values())
 
 
+DAY = 86400
+REPAIR_TIMEOUT = 120.0  # br doctor --repair must not be killed half way
+
+
+async def _delete_closed(days: int) -> dict:
+    """Tombstone closed issues whose `closed_at` is older than `days` (>= 1).
+
+    Only reached with cleanup(issues=true). Soft delete: `br delete` without
+    --hard/--force keeps a tombstone and refuses issues that others depend on.
+    """
+    listed = await br("list", "--status", "closed", "--limit", "1000")
+    if not isinstance(listed, list):
+        return {"deleted": 0, "error": (listed or {}).get("error", "list failed")}
+    cutoff = datetime.now() - timedelta(days=days)
+    old = []
+    for i in listed:
+        ts = safety.parse_ts(i.get("closed_at") or i.get("updated_at")) if isinstance(i, dict) else None
+        iid = i.get("id") if isinstance(i, dict) else None
+        if ts is not None and ts < cutoff and isinstance(iid, str):
+            try:
+                old.append(safety.validate_issue_id(iid))
+            except safety.SafetyError:
+                continue
+    deleted, errors = 0, []
+    for k in range(0, len(old), safety.MAX_IDS):
+        chunk = old[k : k + safety.MAX_IDS]
+        r = await br("delete", *chunk, "--reason", f"cleanup: closed > {days}d")
+        if isinstance(r, dict) and r.get("error"):
+            errors.append(r["error"])
+        else:
+            deleted += len(chunk)
+    out = {"deleted": deleted}
+    if errors:
+        out["error"] = errors[0]
+    return out
+
+
 async def tool_cleanup(args: dict) -> str:
-    """Cleanup old closed issues (run every few days)."""
-    days = args.get("days", 2)
+    """Housekeeping: old stored tool output and expired file locks.
+
+    Closed issues are deleted only with issues=true (days >= 1). It never
+    runs `br doctor --repair`; use doctor(repair=true) for that.
+    """
+    days = safety.opt_int(args, "days", 0, 3650, 2)
+    delete_issues = safety.opt_bool(args, "issues")
+    if delete_issues and days < 1:
+        return j({"ok": 0, "error": "issues=true needs days >= 1"})
+
+    out = {"ok": 1, "days": days, "context_pruned": 0, "locks_expired": 0, "cleaned": 0}
     try:
         from ..context_store import prune
 
-        prune()  # stored tool output older than 7 days
+        out["context_pruned"] = prune(older_than=days * DAY)
     except Exception:
-        pass
-    backend = _get_backend()
-    cmd = backend.doctor_cmd()
-
+        logging.getLogger(__name__).exception("cleanup: context prune failed")
+        out["context_error"] = "context prune failed"
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir
-        )
-        stdout = result.stdout.decode().strip() if result.stdout else ""
-        if result.returncode != 0:
-            err = _json_error_message(stdout) or (
-                result.stderr.decode()[:200] if result.stderr else ""
-            )
-            return j({"ok": 0, "error": err or "cleanup failed"})
-        try:
-            r = json.loads(stdout) if stdout else {}
-        except json.JSONDecodeError:
-            r = {"output": stdout}
-    except Exception as e:
-        return j({"ok": 0, "error": str(e)[:100]})
+        out["locks_expired"] = cleanup_expired_reservations()
+    except Exception:
+        logging.getLogger(__name__).exception("cleanup: lock cleanup failed")
+        out["locks_error"] = "lock cleanup failed"
 
-    for sync_cmd in backend.sync_cmds():
-        try:
-            subprocess.run(
-                sync_cmd,
-                capture_output=True,
-                timeout=backend.timeout,
-                cwd=backend.working_dir,
-            )
-        except Exception:
-            pass
-
-    return j({"ok": 1, "days": days, "cleaned": r.get("deleted", r.get("cleaned", 0))})
+    if delete_issues:
+        res = await _delete_closed(days)
+        out["cleaned"] = res["deleted"]
+        if res.get("error"):
+            out["ok"] = 0
+            out["error"] = res["error"]
+    else:
+        out["hint"] = "Closed issues are kept. Pass issues=true (days>=1) to delete old ones."
+    return j(out)
 
 
 def _compact_doctor(r: dict) -> dict:
@@ -142,34 +174,26 @@ def _compact_doctor(r: dict) -> dict:
 
 
 async def tool_doctor(args: dict) -> str:
-    """Check and fix beads health (br doctor --repair).
+    """Check beads health (br doctor). Check-only unless repair=true.
 
     Returns a short summary; pass verbose=true for br's full report.
+    repair=true runs `br doctor --repair` (rebuilds the DB from JSONL) with a
+    longer timeout so br is not killed half way.
     """
-    backend = _get_backend()
-    cmd = backend.doctor_cmd()
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=backend.timeout,
-            cwd=backend.working_dir,
-        )
-        stdout = result.stdout.decode().strip() if result.stdout else ""
-        if result.returncode != 0:
-            err = _json_error_message(stdout) or (
-                result.stderr.decode()[:200] if result.stderr else ""
-            )
-            return j({"ok": 0, "error": err or "doctor failed"})
-        try:
-            r = json.loads(stdout) if stdout else {"ok": 1}
-        except json.JSONDecodeError:
-            r = {"ok": 1, "output": stdout}
-    except Exception as e:
-        return j({"ok": 0, "error": str(e)[:100]})
-    if args.get("verbose") or "output" in r:
+    repair = safety.opt_bool(args, "repair")
+    verbose = safety.opt_bool(args, "verbose")
+    r = _get_backend().run(
+        "doctor", *(["--repair"] if repair else []),
+        timeout=REPAIR_TIMEOUT if repair else 30.0, unwrap=False, report_nonzero=True,
+    )
+    if isinstance(r, dict) and r.get("error"):
+        return j({"ok": 0, "error": r["error"]})
+    if verbose or (isinstance(r, dict) and "output" in r):
         return j(r)
-    return j(_compact_doctor(r))
+    out = _compact_doctor(r)
+    if out["problems"] and not repair:
+        out["hint"] = "Check only. doctor(repair=true) rebuilds the DB from JSONL."
+    return j(out)
 
 
 def _compact_sync(cmd: list, out: str) -> dict:

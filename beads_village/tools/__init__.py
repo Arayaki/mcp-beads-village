@@ -235,7 +235,7 @@ TOOLS = {
     },
     "cleanup": {
         "fn": tool_cleanup,
-        "desc": "Remove old closed issues. Run every few days.",
+        "desc": "Prune stored tool output and expired file locks older than N days. Closed issues are deleted only with issues=true.",
         "input": {
             "type": "object",
             "properties": {
@@ -243,8 +243,12 @@ TOOLS = {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 3650,
-                    "description": "Delete closed >N days (default:2)",
-                }
+                    "description": "Keep N days of stored output (default:2)",
+                },
+                "issues": {
+                    "type": "boolean",
+                    "description": "Also delete closed issues older than N days (needs days>=1; default off)",
+                },
             },
             "required": [],
             "additionalProperties": False,
@@ -258,10 +262,13 @@ TOOLS = {
     },
     "doctor": {
         "fn": tool_doctor,
-        "desc": "Check/repair database health. Short summary; verbose=true for full report.",
+        "desc": "Check database health (read-only). repair=true rebuilds the DB from JSONL. Short summary; verbose=true for full report.",
         "input": {
             "type": "object",
-            "properties": {"verbose": {"type": "boolean", "description": "Full br report"}},
+            "properties": {
+                "verbose": {"type": "boolean", "description": "Full br report"},
+                "repair": {"type": "boolean", "description": "Run br doctor --repair (default off)"},
+            },
             "required": [],
             "additionalProperties": False,
         },
