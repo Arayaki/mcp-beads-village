@@ -95,3 +95,28 @@ async def test_dashboard_shows_the_locks_the_server_writes(ws, agent, monkeypatc
         text = app.query_one("#locks-content", Static).render().plain
     assert "a.py" in text and "agent-test" in text and "b.py" in text  # ISO and epoch both
     assert "c.py" not in text  # expired
+
+
+def test_docs_text_that_must_live_in_code():
+    """DOCS-update 'Text the integrator must put in code': guides and the br install hint."""
+    import re
+
+    from beads_village import cli_backend, resources
+
+    pin = re.search(r"ad4212f[0-9a-f]{33}", open(os.path.join(os.path.dirname(__file__), "..", "bin", "lib", "br-install.js")).read())
+    assert pin and f"--rev {pin.group(0)} --locked" in cli_backend.INSTALL_HINT  # same pin as the installer
+    coord = resources.read_resource("beads://workflow/coordination")[0]["text"]
+    for needle in ("BEADS_AGENT", "reclaim()", "not an access boundary", "ttl 1-3600", "max 10 write ops", "ambiguous"):
+        assert needle in coord, needle
+    assert "-32602" in resources.read_resource("beads://workflow/overview")[0]["text"]
+    assert "isolated" not in coord  # C-08: teams are namespaces
+
+
+def test_config_examples_use_variables_the_server_reads():
+    import glob
+
+    cfg = os.path.join(os.path.dirname(__file__), "..", "config")
+    for path in glob.glob(os.path.join(cfg, "*.json")):
+        text = open(path).read()
+        assert "BEADS_AGENT_NAME" not in text and "BEADS_WORKING_DIR" not in text, path
+        json.loads(text)

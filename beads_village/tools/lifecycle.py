@@ -76,10 +76,11 @@ def _init_error(message: str, hint: str = "") -> str:
 async def tool_init(args: dict) -> str:
     """Initialize/join a beads workspace with actionable errors.
 
-    Each workspace (BE/FE/Mobile) has its own isolated:
+    Each workspace (BE/FE/Mobile) has its own:
     - .beads/ (task database)
-    - .mail/ (messages between agents in this workspace)
     - .reservations/ (file locks)
+    - mailbox and context store, kept outside the repo (state.ws_data_dir())
+    Teams are separate namespaces, not an access boundary (docs/THREAT-MODEL.md).
 
     Args:
         ws: Workspace directory to join. Must exist and be inside the startup workspace or

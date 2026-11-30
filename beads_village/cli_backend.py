@@ -31,8 +31,9 @@ from .safety import ArgError
 
 BINARY = "br"
 INSTALL_HINT = (
-    "Install br (beads_rust): "
-    "cargo install --git https://github.com/Dicklesworthstone/beads_rust"
+    "Install br (beads_rust), pinned: "
+    "cargo install --git https://github.com/Dicklesworthstone/beads_rust.git "
+    "--rev ad4212f562ca59864946b8620c1361f0933ee4a8 --locked"
 )
 
 # Commands that get --json appended for structured output.

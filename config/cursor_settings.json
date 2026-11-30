@@ -1,11 +1,11 @@
 {
   "mcpServers": {
     "beads-village": {
-      "command": "python",
-      "args": ["-m", "beads_village.server"],
+      "command": "npx",
+      "args": ["-y", "beads-village@<version>"],
       "env": {
-        "BEADS_AGENT_NAME": "cursor-agent",
-        "BEADS_WORKING_DIR": "${workspaceFolder}"
+        "BEADS_AGENT": "cursor-agent",
+        "BEADS_WS": "${workspaceFolder}"
       }
     }
   }

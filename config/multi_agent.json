@@ -4,22 +4,22 @@
     "beads-village-1": {
       "command": "beads-village",
       "env": {
-        "BEADS_AGENT_NAME": "worker-1",
-        "BEADS_WORKING_DIR": "/project/worktree-1"
+        "BEADS_AGENT": "worker-1",
+        "BEADS_WS": "/project/worktree-1"
       }
     },
     "beads-village-2": {
       "command": "beads-village",
       "env": {
-        "BEADS_AGENT_NAME": "worker-2",
-        "BEADS_WORKING_DIR": "/project/worktree-2"
+        "BEADS_AGENT": "worker-2",
+        "BEADS_WS": "/project/worktree-2"
       }
     },
     "beads-village-3": {
       "command": "beads-village",
       "env": {
-        "BEADS_AGENT_NAME": "worker-3",
-        "BEADS_WORKING_DIR": "/project/worktree-3"
+        "BEADS_AGENT": "worker-3",
+        "BEADS_WS": "/project/worktree-3"
       }
     }
   },

@@ -27,6 +27,9 @@ Lost your place (compaction, restart)? resume() gives a 2 KB state block.
 Stuck work: reclaim() lists stale claims; reclaim(id) takes over an
 abandoned one (owner offline, no live lock). Never duplicate it.
 
+Arguments are strict: unknown names, wrong types and out-of-range values fail
+with -32602 and nothing runs.
+
 Read next: beads://workflow/task-creation, beads://workflow/coordination
 """
 
@@ -49,6 +52,14 @@ COORDINATION = """# Coordinating with other agents
 - On conflict: wait, msg(to=holder), or claim() something else.
 - inbox() hides your own and low-importance notices; inbox(all=true) shows all.
 - msg(global=true, to="all") reaches every workspace in the team.
+- done() and update() only work on issues you own (the br assignee set by claim). Your id is
+  BEADS_AGENT; agent-<pid> changes on every restart, so set BEADS_AGENT to keep ownership, or
+  use reclaim().
+- Teams are separate namespaces, not an access boundary.
+- reserve(): 1-50 paths, ttl 1-3600 s, max 100 locks per agent. On "lock busy, try again", retry.
+- batch(): max 10 write ops; cleanup, doctor, reclaim are not allowed inside it.
+- ack_message(id): if the id exists in both mailboxes you get ambiguous; retry with global=true
+  or false.
 """
 
 RESOURCES = {

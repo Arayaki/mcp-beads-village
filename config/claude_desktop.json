@@ -3,8 +3,8 @@
     "beads-village": {
       "command": "beads-village",
       "env": {
-        "BEADS_AGENT_NAME": "claude-main",
-        "BEADS_WORKING_DIR": "/path/to/your/project"
+        "BEADS_AGENT": "claude-main",
+        "BEADS_WS": "/path/to/your/project"
       }
     }
   }
