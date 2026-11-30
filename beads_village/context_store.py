@@ -6,21 +6,43 @@
 - A small journal (tool, bytes, errors) feeds stats and the resume() block.
 
 Everything lives in <workspace>/.mail/context.db (gitignored), WAL mode.
+
+The file is private (dir 0700, file 0600) and is ours or nothing: a symlinked
+`.mail`, a symlinked or hard-linked db or sidecar, a db owned by someone else
+or one whose schema is not exactly ours is refused (the workspace is
+untrusted: a repo can ship a pre-made `.mail/`). Rows belong to the agent that
+stored them; search and get_chunk only return the caller's own.
+
+The db cannot grow without bound: one output is indexed up to MAX_STORE_BYTES,
+all outputs together up to MAX_TOTAL_BYTES (oldest evicted on store), the
+journal keeps MAX_JOURNAL_ROWS rows, and rows older than KEEP_SECONDS are
+dropped when the file is opened and every PRUNE_EVERY stores. prune() also
+gives the space back to the file system.
 """
 
 import json
+import logging
 import os
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
 from . import state as _state
+from .safety import UnsafePath, open_private, private_dir
+
+log = logging.getLogger("beads_village")
 
 OUTPUT_CAP = 4096  # bytes; larger results are stored and replaced
 RETURN_BUDGET = 1200  # bytes of matching chunks shown instead
-CHUNK_MAX = 1024  # bytes per chunk
+CHUNK_MAX = 1024  # bytes per chunk, hard (a longer line is split)
 SNIPPET_MAX = 800  # bytes per find() hit
+TITLES_BUDGET = 1400  # bytes of chunk titles in a replace_large() reply
+TITLE_MAX = 80  # characters per chunk title
 KEEP_SECONDS = 7 * 24 * 3600
+MAX_STORE_BYTES = 1024 * 1024  # indexed per output; the rest is cut (full=true has it all)
+MAX_TOTAL_BYTES = 16 * 1024 * 1024  # all stored outputs together
+MAX_JOURNAL_ROWS = 5000
+PRUNE_EVERY = 256  # age prune on every Nth store (it also runs on open)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS outputs (
@@ -68,17 +90,62 @@ _conns: Dict[str, sqlite3.Connection] = {}
 _fts_ok: Dict[str, bool] = {}
 
 
+def blen(text: str) -> int:
+    """UTF-8 size of text; a lone surrogate counts as one byte instead of raising."""
+    return len(text.encode("utf-8", "replace"))
+
+
 def _db_path() -> str:
-    d = os.path.join(_state.WS, ".mail")
-    os.makedirs(d, exist_ok=True)
-    return os.path.join(d, "context.db")
+    """Where the store lives. Creates nothing: a missing workspace stays missing."""
+    return os.path.join(_state.WS, ".mail", "context.db")
 
 
-def _db() -> sqlite3.Connection:
-    path = _db_path()
-    conn = _conns.get(path)
-    if conn is None:
-        conn = sqlite3.connect(path, timeout=5)
+_reference: Optional[Dict[tuple, Optional[str]]] = None
+
+
+def _expected_schema() -> Dict[tuple, Optional[str]]:
+    """(type, name) -> sql of every object our own code creates, built in memory."""
+    global _reference
+    if _reference is None:
+        m = sqlite3.connect(":memory:")
+        m.executescript(_SCHEMA)
+        try:
+            m.executescript(_FTS)
+        except sqlite3.OperationalError:
+            pass
+        _reference = {(t, n): q for t, n, q in m.execute("SELECT type, name, sql FROM sqlite_master")}
+        m.close()
+    return _reference
+
+
+def _check_schema(conn: sqlite3.Connection) -> None:
+    """Refuse a db that holds anything but our own objects (tables, columns,
+    triggers, views, indexes), so a pre-made file cannot bring its own."""
+    ref = _expected_schema()
+    for t, n, q in conn.execute("SELECT type, name, sql FROM sqlite_master"):
+        if n.startswith("sqlite_") or (t == "table" and n.startswith("fts_chunks_")):
+            continue  # sqlite's own bookkeeping and FTS5's shadow tables
+        if (t, n) not in ref or ref[(t, n)] != q:
+            raise UnsafePath("context store is not ours")
+
+
+def _vet_files(path: str) -> None:
+    """The db and its sidecars must each be a plain file of ours (sqlite follows symlinks)."""
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.lexists(path + suffix):
+            os.close(open_private(path + suffix, os.O_RDONLY))
+
+
+def _open(path: str) -> sqlite3.Connection:
+    private_dir(os.path.dirname(path), under=_state.WS)  # no symlink, 0700, ours
+    _vet_files(path)
+    os.close(open_private(path, os.O_RDWR | os.O_CREAT, 0o600))  # symlink/foreign/hardlink refused
+    conn = sqlite3.connect(path, timeout=5)
+    try:
+        conn.execute("PRAGMA trusted_schema=OFF")  # a schema's own functions/views stay inert
+        _check_schema(conn)
+        if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")  # only settable before the first table
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(_SCHEMA)
@@ -88,6 +155,18 @@ def _db() -> sqlite3.Connection:
         except sqlite3.OperationalError:
             _fts_ok[path] = False  # fall back to LIKE search
         conn.row_factory = sqlite3.Row
+        _drop_older(conn, time.time() - KEEP_SECONDS)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _db() -> sqlite3.Connection:
+    path = _db_path()
+    conn = _conns.get(path)
+    if conn is None:
+        conn = _open(path)
         _conns[path] = conn
     return conn
 
@@ -114,28 +193,50 @@ def _record_title(rec: Any, n: int) -> str:
         inner = rec.get("issue") if isinstance(rec.get("issue"), dict) else rec
         rid = inner.get("id") or rec.get("tool") or ""
         label = inner.get("title") or inner.get("t") or inner.get("s") or ""
-        return f"{rid} {label}".strip() or f"#{n}"
+        return _title(f"{rid} {label}".strip() or f"#{n}")
     return f"#{n}"
+
+
+def _title(t: str) -> str:
+    t = " ".join(str(t).split())  # one line
+    return t if len(t) <= TITLE_MAX else t[: TITLE_MAX - 3] + "..."
+
+
+def _pieces(line: str) -> List[str]:
+    """`line` as pieces of at most CHUNK_MAX bytes, never cutting a character."""
+    data = line.encode("utf-8", "replace")
+    if len(data) <= CHUNK_MAX:
+        return [line]
+    out, i = [], 0
+    while i < len(data):
+        end = min(i + CHUNK_MAX, len(data))
+        while end < len(data) and end > i and (data[end] & 0xC0) == 0x80:
+            end -= 1  # back up to the start of a character
+        out.append(data[i:end].decode("utf-8", "replace"))
+        i = end
+    return out
 
 
 def _split_text(text: str, title: str) -> List[tuple]:
     out, cur, size, part = [], [], 0, 1
-    for line in text.splitlines():
-        b = len(line.encode()) + 1
-        if cur and size + b > CHUNK_MAX:
-            out.append((f"{title} ({part})", "\n".join(cur)))
-            cur, size, part = [], 0, part + 1
-        cur.append(line)
-        size += b
+    for raw in text.splitlines():
+        for line in _pieces(raw):
+            b = blen(line) + 1
+            if cur and size + b > CHUNK_MAX:
+                out.append((f"{title} ({part})", "\n".join(cur)))
+                cur, size, part = [], 0, part + 1
+            cur.append(line)
+            size += b
     if cur:
         out.append((f"{title} ({part})" if part > 1 else title, "\n".join(cur)))
     return out
 
 
 def chunk_output(tool: str, text: str) -> List[tuple]:
+    """(title, body) pieces, each body at most CHUNK_MAX bytes."""
     try:
         data = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return _split_text(text, tool)
 
     records = None
@@ -154,7 +255,7 @@ def chunk_output(tool: str, text: str) -> List[tuple]:
     for n, rec in enumerate(records):
         body = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
         title = _record_title(rec, n)
-        if len(body.encode()) > CHUNK_MAX:
+        if blen(body) > CHUNK_MAX:
             chunks.extend(_split_text(json.dumps(rec, ensure_ascii=False, indent=1), title))
         else:
             chunks.append((title, body))
@@ -166,21 +267,67 @@ def chunk_output(tool: str, text: str) -> List[tuple]:
 # ---------------------------------------------------------------------------
 
 
+def _clean(s: str) -> str:
+    """sqlite cannot bind a lone surrogate (JSON \\ud800 produces one)."""
+    return s.encode("utf-8", "replace").decode("utf-8")
+
+
+def _cap_chunks(chunks: List[tuple]) -> List[tuple]:
+    """Keep chunks up to MAX_STORE_BYTES; say so with a last chunk when the rest is cut."""
+    kept, used = [], 0
+    for t, b in chunks:
+        t, b = _clean(t), _clean(b)
+        used += blen(b)
+        if used > MAX_STORE_BYTES:
+            kept.append(("[truncated]", f"Only the first {MAX_STORE_BYTES} bytes are indexed. Use full=true for all."))
+            break
+        kept.append((t, b))
+    return kept
+
+
 def store(tool: str, text: str) -> tuple:
-    """Index text; return (ref, chunk list)."""
+    """Index text; return (ref, chunk list). The chunk list ends with a
+    "[truncated]" chunk when the output was over MAX_STORE_BYTES."""
     conn = _db()
-    chunks = chunk_output(tool, text)
-    cur = conn.execute(
-        "INSERT INTO outputs(tool, agent, bytes, created) VALUES (?,?,?,?)",
-        (tool, _state.AGENT, len(text.encode()), time.time()),
-    )
-    ref = cur.lastrowid
-    conn.executemany(
-        "INSERT INTO chunks(output_id, seq, title, body) VALUES (?,?,?,?)",
-        [(ref, i, t, b) for i, (t, b) in enumerate(chunks)],
-    )
-    conn.commit()
+    chunks = _cap_chunks(chunk_output(tool, text))
+    with conn:  # one transaction: all of it or none of it
+        cur = conn.execute(
+            "INSERT INTO outputs(tool, agent, bytes, created) VALUES (?,?,?,?)",
+            (tool, _state.AGENT, blen(text), time.time()),
+        )
+        ref = cur.lastrowid
+        conn.executemany(
+            "INSERT INTO chunks(output_id, seq, title, body) VALUES (?,?,?,?)",
+            [(ref, i, t, b) for i, (t, b) in enumerate(chunks)],
+        )
+    _maintain(conn, ref)
     return ref, chunks
+
+
+def _maintain(conn: sqlite3.Connection, keep: int) -> None:
+    """Enforce the size cap (never evicting `keep`) and, now and then, the age
+    cap. Best effort: the output is already stored."""
+    try:
+        rows = conn.execute(
+            "SELECT id, MIN(bytes, ?) FROM outputs ORDER BY id", (MAX_STORE_BYTES,)
+        ).fetchall()
+        total = sum(r[1] for r in rows)
+        drop = []
+        for rid, n in rows:  # oldest first
+            if total <= MAX_TOTAL_BYTES:
+                break
+            if rid != keep:
+                drop.append(rid)
+                total -= n
+        if drop:
+            with conn:
+                conn.executemany("DELETE FROM chunks WHERE output_id=?", [(i,) for i in drop])
+                conn.executemany("DELETE FROM outputs WHERE id=?", [(i,) for i in drop])
+            conn.execute("PRAGMA incremental_vacuum").fetchall()
+        if keep % PRUNE_EVERY == 0:
+            _drop_older(conn, time.time() - KEEP_SECONDS)
+    except sqlite3.Error as e:
+        log.warning("context store maintenance failed: %s", e)
 
 
 def _fts_query(q: str) -> str:
@@ -189,28 +336,35 @@ def _fts_query(q: str) -> str:
     return " OR ".join(f'"{w}"' for w in words)
 
 
+def _like_escape(q: str) -> str:
+    return q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def search(query: str, ref: Optional[int] = None, limit: int = 5) -> List[dict]:
+    """Best matches among the caller's own stored output (optionally one ref)."""
     conn = _db()
     q = _fts_query(query)
     if not q:
         return []
-    where, params = "", [q]
+    where, params = " AND o.agent = ?", [q, _state.AGENT]
     if ref is not None:
-        where = " AND c.output_id = ?"
+        where += " AND c.output_id = ?"
         params.append(ref)
     params.append(limit)
     if _fts_ok.get(_db_path()):
         rows = conn.execute(
             "SELECT c.output_id, c.seq, c.title, c.body, bm25(fts_chunks) AS score "
             "FROM fts_chunks f JOIN chunks c ON c.id = f.rowid "
+            "JOIN outputs o ON o.id = c.output_id "
             f"WHERE fts_chunks MATCH ?{where} ORDER BY score LIMIT ?",
             params,
         ).fetchall()
     else:
-        like = f"%{query}%"
+        like = f"%{_like_escape(query)}%"  # % and _ in the query are plain characters
         rows = conn.execute(
             "SELECT c.output_id, c.seq, c.title, c.body, 0 AS score FROM chunks c "
-            f"WHERE (c.title LIKE ? OR c.body LIKE ?){where} "
+            "JOIN outputs o ON o.id = c.output_id "
+            f"WHERE (c.title LIKE ? ESCAPE '\\' OR c.body LIKE ? ESCAPE '\\'){where} "
             "ORDER BY c.id DESC LIMIT ?",
             [like, like] + params[1:],
         ).fetchall()
@@ -221,17 +375,28 @@ def search(query: str, ref: Optional[int] = None, limit: int = 5) -> List[dict]:
 
 
 def get_chunk(ref: int, seq: int) -> Optional[dict]:
+    """One chunk of the caller's own output; None for a missing one and for
+    someone else's (the two cannot be told apart). A chunk over CHUNK_MAX
+    (left by an older version) comes back cut, with `truncated`."""
     r = _db().execute(
-        "SELECT title, body FROM chunks WHERE output_id=? AND seq=?", (ref, seq)
+        "SELECT c.title, c.body FROM chunks c JOIN outputs o ON o.id = c.output_id "
+        "WHERE c.output_id=? AND c.seq=? AND o.agent=?",
+        (ref, seq, _state.AGENT),
     ).fetchone()
-    return {"ref": ref, "seq": seq, "title": r["title"], "body": r["body"]} if r else None
+    if r is None:
+        return None
+    hit = {"ref": ref, "seq": seq, "title": _title(r["title"]), "body": r["body"]}
+    if blen(hit["body"]) > CHUNK_MAX:
+        hit["body"] = hit["body"].encode("utf-8", "replace")[:CHUNK_MAX].decode("utf-8", "ignore")
+        hit["truncated"] = True
+    return hit
 
 
 def _fit(hits: List[dict], budget: int) -> List[dict]:
     """Whole chunks in reading order until the byte budget is used."""
     out, used = [], 0
     for h in hits:
-        b = len(h["body"].encode())
+        b = blen(h["body"])
         if used + b > budget:
             continue  # a smaller one may still fit
         out.append(h)
@@ -241,7 +406,7 @@ def _fit(hits: List[dict], budget: int) -> List[dict]:
 
 def replace_large(tool: str, text: str, intent: str = "") -> Optional[dict]:
     """If text is over the cap, store it and return the compact stand-in."""
-    size = len(text.encode())
+    size = blen(text)
     if size <= OUTPUT_CAP:
         return None
     ref, chunks = store(tool, text)
@@ -250,11 +415,17 @@ def replace_large(tool: str, text: str, intent: str = "") -> Optional[dict]:
     else:
         hits = [{"ref": ref, "seq": i, "title": t, "body": b} for i, (t, b) in enumerate(chunks)]
     shown = _fit(hits, RETURN_BUDGET)
+    titles, used = [], 0
+    for t, _ in chunks[:30]:
+        used += len(t) + 4
+        if used > TITLES_BUDGET:
+            break
+        titles.append(t)
     return {
         "stored": ref,
         "bytes": size,
         "chunks": len(chunks),
-        "titles": [t for t, _ in chunks[:30]],
+        "titles": titles,
         "matches": [{"seq": h["seq"], "title": h["title"], "body": h["body"]} for h in shown],
         "hint": f"Output was {size} B; kept out of context. find(query, ref={ref}) for more"
         + ("" if intent else ", or pass intent= to pick what you need")
@@ -274,6 +445,10 @@ def log_call(tool: str, bytes_in: int, bytes_out: int, stored: bool, error: str 
             "INSERT INTO journal(agent, tool, bytes_in, bytes_out, stored, error, created) "
             "VALUES (?,?,?,?,?,?,?)",
             (_state.AGENT, tool, bytes_in, bytes_out, int(stored), error[:300] or None, time.time()),
+        )
+        # Ids only grow, so "everything but the newest N" is one cheap range delete.
+        conn.execute(
+            "DELETE FROM journal WHERE id <= (SELECT MAX(id) FROM journal) - ?", (MAX_JOURNAL_ROWS,)
         )
         conn.commit()
     except Exception:
@@ -315,14 +490,35 @@ def stats() -> dict:
     }
 
 
+def _drop_older(conn: sqlite3.Connection, cutoff: float) -> int:
+    """Delete outputs (with their chunks) and journal rows created before `cutoff`."""
+    with conn:
+        conn.execute(
+            "DELETE FROM chunks WHERE output_id IN (SELECT id FROM outputs WHERE created < ?)", (cutoff,)
+        )
+        n = conn.execute("DELETE FROM outputs WHERE created < ?", (cutoff,)).rowcount
+        conn.execute("DELETE FROM journal WHERE created < ?", (cutoff,))
+    return n
+
+
+def _compact(conn: sqlite3.Connection) -> None:
+    """Hand freed pages back to the file system. A db made by an older version
+    cannot do that (auto_vacuum off), so it is rebuilt once with VACUUM."""
+    try:
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            conn.execute("VACUUM")
+        else:
+            conn.execute("PRAGMA incremental_vacuum").fetchall()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    except sqlite3.Error as e:  # another process holds the file: the next prune will do it
+        log.warning("context store compaction skipped: %s", e)
+
+
 def prune(older_than: float = KEEP_SECONDS) -> int:
-    """Drop stored outputs and journal rows older than the cutoff."""
+    """Drop stored outputs and journal rows older than `older_than` seconds,
+    then shrink the file. Returns the number of outputs dropped."""
     conn = _db()
-    cutoff = time.time() - older_than
-    ids = [r[0] for r in conn.execute("SELECT id FROM outputs WHERE created < ?", (cutoff,))]
-    for i in ids:
-        conn.execute("DELETE FROM chunks WHERE output_id=?", (i,))
-    conn.execute("DELETE FROM outputs WHERE created < ?", (cutoff,))
-    conn.execute("DELETE FROM journal WHERE created < ?", (cutoff,))
-    conn.commit()
-    return len(ids)
+    n = _drop_older(conn, time.time() - float(older_than))
+    _compact(conn)
+    return n

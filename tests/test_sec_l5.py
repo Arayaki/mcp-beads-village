@@ -263,3 +263,359 @@ def test_e5_read_line_never_asks_for_more_than_the_cap():
     assert asked and all(0 < n <= 1001 for n in asked)
     assert server.read_line(s, 1000) == (b"ok\n", False)
     assert server.read_line(s, 1000) == (None, False)  # EOF
+
+
+# ================================================================ context store
+# These use the shared `ws` / `agent` fixtures (scratch dir outside $HOME).
+
+import asyncio
+import sqlite3
+
+from beads_village import context_store as cs
+from beads_village import state as st
+
+
+def _run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+def _rows(sql, *a):
+    return cs._db().execute(sql, a).fetchall()
+
+
+def _blob(i, n=50_000):
+    """Distinct, line-aligned text of about n bytes (so chunking splits it)."""
+    return "\n".join(f"out{i} line {k} " + "z" * 60 for k in range(n // 70))
+
+
+def _patch(monkeypatch, **kw):
+    for k, v in kw.items():
+        monkeypatch.setattr(cs, k, v, raising=False)  # an old tree has no such cap: the test then fails on behaviour
+
+
+# ---------------------------------------------------------------- E2
+
+
+def test_e2_total_size_cap_evicts_oldest_on_store(ws, agent, monkeypatch):
+    _patch(monkeypatch, MAX_TOTAL_BYTES=300_000)
+    refs = [cs.store("show", _blob(i))[0] for i in range(20)]  # 1 MB offered
+    live = [r[0] for r in _rows("SELECT id FROM outputs ORDER BY id")]
+    assert live and live[-1] == refs[-1], "newest output must survive"
+    assert refs[0] not in live, "oldest output must be evicted"
+    assert sum(r[0] for r in _rows("SELECT bytes FROM outputs")) <= 300_000
+    assert _rows("SELECT COUNT(*) FROM chunks WHERE output_id=?", refs[0])[0][0] == 0
+    # the FTS index went with the rows
+    assert cs.search("out0", limit=5) == []
+
+
+def test_e2_one_output_is_cut_at_the_per_output_cap(ws, agent, monkeypatch):
+    _patch(monkeypatch, MAX_STORE_BYTES=100_000)
+    ref, chunks = cs.store("show", _blob(1, 400_000))
+    stored = _rows("SELECT SUM(length(body)) FROM chunks WHERE output_id=?", ref)[0][0]
+    assert stored < 130_000
+    assert chunks[-1][0] == "[truncated]"
+    rep = cs.replace_large("ls", _blob(2, 400_000))
+    assert rep["bytes"] > 100_000 and rep["chunks"] < 200
+
+
+def test_e2_old_rows_are_pruned_on_open_without_cleanup(ws, agent):
+    ref, _ = cs.store("show", _blob(1, 6000))
+    cs._db().execute("UPDATE outputs SET created = created - ?", (30 * 86400,))
+    cs._db().execute("INSERT INTO journal(agent,tool,bytes_in,bytes_out,stored,created) VALUES ('a','t',1,1,0,1.0)")
+    cs._db().commit()
+    cs.close_all()  # a new server process opens the same file
+    assert _rows("SELECT COUNT(*) FROM outputs")[0][0] == 0
+    assert _rows("SELECT COUNT(*) FROM chunks")[0][0] == 0
+    assert _rows("SELECT COUNT(*) FROM journal WHERE created < 100")[0][0] == 0
+
+
+def test_e2_journal_is_capped_by_row_count(ws, agent, monkeypatch):
+    _patch(monkeypatch, MAX_JOURNAL_ROWS=50)
+    for i in range(400):
+        cs.log_call("ls", 10, 10, False)
+    assert _rows("SELECT COUNT(*) FROM journal")[0][0] <= 50
+
+
+def test_e2_prune_signature_and_result(ws, agent):
+    ref, _ = cs.store("show", _blob(1, 6000))
+    cs._db().execute("UPDATE outputs SET created = created - 100")
+    cs._db().commit()
+    assert cs.prune(older_than=50) == 1  # lane L2's cleanup(days) calls it like this
+    assert cs.prune(50.0) == 0
+    assert cs.prune() == 0
+
+
+# ---------------------------------------------------------------- E11
+
+
+def _file_size(path):
+    return os.path.getsize(path)
+
+
+def test_e11_prune_gives_the_space_back(ws, agent):
+    for i in range(8):
+        cs.store("show", _blob(i, 200_000))
+    path = cs._db_path()
+    cs._db().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    big = _file_size(path)
+    assert big > 400_000
+    cs._db().execute("UPDATE outputs SET created = 1.0")
+    cs._db().commit()
+    assert cs.prune(older_than=10) == 8
+    assert _file_size(path) < big / 4, (big, _file_size(path))
+    assert _file_size(path + "-wal") < 100_000 if os.path.exists(path + "-wal") else True
+
+
+def test_e11_prune_converts_a_legacy_db_that_cannot_shrink(ws, agent):
+    """A db made by the old code has auto_vacuum=0: freed pages stay in the file."""
+    path = cs._db_path()
+    os.makedirs(os.path.dirname(path), mode=0o700)
+    raw = sqlite3.connect(path)
+    raw.executescript(cs._SCHEMA)
+    raw.executescript(cs._FTS)
+    raw.execute("INSERT INTO outputs(tool,agent,bytes,created) VALUES ('t','agent-test',1,?)",
+                (time.time() - 100,))
+    raw.executemany("INSERT INTO chunks(output_id,seq,title,body) VALUES (1,?,?,?)",
+                    [(i, "t", "x" * 900) for i in range(3000)])
+    raw.commit()
+    assert raw.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+    raw.close()
+    big = _file_size(path)
+    assert cs.prune(older_than=10) == 1
+    assert _file_size(path) < big / 4
+
+
+def test_e11_new_db_uses_incremental_auto_vacuum(ws, agent):
+    cs._db()
+    assert _rows("PRAGMA auto_vacuum")[0][0] == 2
+
+
+def test_e11_like_fallback_treats_percent_and_underscore_literally(ws, agent):
+    ref, _ = cs.store("show", "eaz and 1000 apples\n" * 400)
+    cs._fts_ok[cs._db_path()] = False  # as if FTS5 were not built in
+    assert cs.search("e_z") == []  # `_` used to match any one character
+    assert cs.search("100%") == []  # `%` used to match anything
+    assert cs.search("e%z") == []
+    assert cs.search("eaz") != [] and cs.search("1000 apples") != []
+    assert cs.search("a\\") == []  # a lone backslash is not an escape either
+
+
+# ---------------------------------------------------------------- E6
+
+
+def test_e6_a_long_line_is_hard_split(ws):
+    text = "a" * 100_000
+    chunks = cs.chunk_output("show", text)
+    assert all(len(b.encode()) <= cs.CHUNK_MAX for _, b in chunks)
+    assert "".join(b for _, b in chunks) == text
+
+
+def test_e6_hard_split_never_cuts_a_character(ws):
+    text = "é" * 60_000 + "\n" + "𝄞" * 30_000
+    chunks = cs.chunk_output("show", text)
+    assert all(len(b.encode()) <= cs.CHUNK_MAX for _, b in chunks)
+    assert "".join(b for _, b in chunks).replace("\n", "") == text.replace("\n", "")
+
+
+def test_e6_json_record_with_a_huge_value_is_split(ws):
+    text = json.dumps({"items": [{"id": "x-1", "title": "t", "desc": "q" * 100_000}]})
+    chunks = cs.chunk_output("ls", text)
+    assert all(len(b.encode()) <= cs.CHUNK_MAX for _, b in chunks)
+
+
+def test_e6_titles_are_short(ws):
+    text = json.dumps({"items": [{"id": "x-1", "title": "T" * 100_000, "desc": "q" * 5000}]})
+    assert all(len(t) <= 90 for t, _ in cs.chunk_output("ls", text))
+    rep = cs.replace_large("ls", text)
+    assert len(json.dumps(rep)) < cs.OUTPUT_CAP
+
+
+def test_e6_lone_surrogate_text_can_be_stored(ws, agent):
+    text = ("line \ud800 end\n" * 600)
+    rep = cs.replace_large("show", text)
+    assert rep and rep["chunks"] >= 1
+
+
+def test_e6_find_ref_seq_never_exceeds_the_reply_cap_even_for_a_legacy_chunk(ws, agent):
+    from beads_village.tools.context import tool_find
+
+    ref, _ = cs.store("show", _blob(1, 6000))
+    cs._db().execute("UPDATE chunks SET body=? WHERE output_id=? AND seq=0", ("B" * 103_000, ref))
+    cs._db().commit()  # what the old chunker could leave behind
+    out = _run(tool_find({"ref": ref, "seq": 0}))
+    assert len(out.encode()) < cs.OUTPUT_CAP
+    assert json.loads(out).get("truncated") is True
+
+
+def test_e6_find_search_reply_stays_under_the_cap(ws, agent):
+    from beads_village.tools.context import tool_find
+
+    ref, _ = cs.store("show", "\n".join("needle " + "w" * 900 for _ in range(60)))
+    out = _run(tool_find({"query": "needle", "limit": 10}))
+    assert len(out.encode()) < cs.OUTPUT_CAP, len(out)
+    assert json.loads(out)["hits"]
+
+
+# ---------------------------------------------------------------- E7 / E3 (makedirs side effect only)
+
+
+def test_e3_db_path_and_log_call_create_nothing_for_a_missing_workspace(tmp_path, monkeypatch):
+    missing = tmp_path / "nope" / "a" / "b"
+    monkeypatch.setattr(st, "WS", str(missing))
+    cs.close_all()
+    cs._db_path()
+    cs.log_call("ls", 1, 1, False)
+    assert cs.recent_errors() == [] and cs.stats() == {}
+    assert not (tmp_path / "nope").exists()
+
+
+def test_e7_symlinked_mail_dir_is_refused(ws, agent, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    os.symlink(outside, ws / ".mail")
+    with pytest.raises(Exception):
+        cs.store("show", _blob(1, 6000))
+    assert list(outside.iterdir()) == []
+
+
+def test_e7_symlinked_context_db_is_refused(ws, agent, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside") / "victim.db"
+    outside.write_bytes(b"precious")
+    (ws / ".mail").mkdir(mode=0o700)
+    os.symlink(outside, ws / ".mail" / "context.db")
+    with pytest.raises(Exception):
+        cs.store("show", _blob(1, 6000))
+    assert outside.read_bytes() == b"precious"
+
+
+def test_e7_symlinked_wal_sidecar_is_refused(ws, agent, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside") / "wal-target"
+    outside.write_bytes(b"precious")
+    (ws / ".mail").mkdir(mode=0o700)
+    os.symlink(outside, ws / ".mail" / "context.db-wal")
+    with pytest.raises(Exception):
+        cs.store("show", _blob(1, 6000))
+    assert outside.read_bytes() == b"precious"
+
+
+def test_e7_hardlinked_context_db_is_refused(ws, agent, tmp_path_factory):
+    other = ws.parent / "orig.db"  # same file system: a hard link needs it
+    other.write_bytes(b"")
+    (ws / ".mail").mkdir(mode=0o700)
+    os.link(other, ws / ".mail" / "context.db")
+    with pytest.raises(Exception):
+        cs.store("show", _blob(1, 6000))
+
+
+@pytest.mark.parametrize("hostile_sql", [
+    "CREATE TABLE chunks (id INTEGER PRIMARY KEY, output_id INT, seq INT, title TEXT, body TEXT, extra TEXT)",
+    "CREATE TABLE outputs (id INTEGER PRIMARY KEY, nope TEXT)",
+    "CREATE TABLE evil (x)",
+    "CREATE VIEW v AS SELECT 1",
+])
+def test_e7_premade_db_with_a_foreign_schema_is_refused(ws, agent, hostile_sql):
+    (ws / ".mail").mkdir(mode=0o700)
+    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db.execute(hostile_sql)
+    db.commit()
+    db.close()
+    with pytest.raises(Exception):
+        cs.store("show", _blob(1, 6000))
+    cs.close_all()
+    names = [r[0] for r in sqlite3.connect(ws / ".mail" / "context.db").execute("SELECT name FROM sqlite_master")]
+    assert "journal" not in names, "a foreign db must be left as it was"
+
+
+def test_e7_premade_db_with_a_hostile_trigger_is_refused(ws, agent):
+    (ws / ".mail").mkdir(mode=0o700)
+    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db.executescript(cs._SCHEMA)
+    db.executescript("CREATE TRIGGER evil AFTER INSERT ON chunks BEGIN DELETE FROM outputs; END;")
+    db.commit()
+    db.close()
+    with pytest.raises(Exception):
+        cs.store("show", _blob(1, 6000))
+
+
+def test_e7_a_db_made_by_the_old_code_still_opens(ws, agent):
+    (ws / ".mail").mkdir()
+    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db.executescript(cs._SCHEMA)
+    db.executescript(cs._FTS)
+    db.commit()
+    db.close()
+    ref, _ = cs.store("show", _blob(1, 6000))
+    assert cs.search("out1", ref=ref)
+
+
+def test_e7_mail_dir_and_db_are_private(ws, agent):
+    (ws / ".mail").mkdir(mode=0o755)
+    os.chmod(ws / ".mail", 0o755)
+    cs.store("show", _blob(1, 6000))
+    assert (os.stat(ws / ".mail").st_mode & 0o777) == 0o700
+    assert (os.stat(ws / ".mail" / "context.db").st_mode & 0o777) == 0o600
+
+
+def test_e7_fts_still_works_with_trusted_schema_off(ws, agent):
+    ref, _ = cs.store("show", _blob(1, 6000))
+    assert _rows("PRAGMA trusted_schema")[0][0] == 0
+    assert cs.search("out1", ref=ref)
+
+
+def test_e7_unusable_store_does_not_leak_the_whole_output(ws, agent, tmp_path_factory):
+    """Fail-open used to return the full text. Now it is clipped and says so."""
+    from beads_village import server
+
+    outside = tmp_path_factory.mktemp("outside")
+    os.symlink(outside, ws / ".mail")
+    text = json.dumps({"items": [{"id": f"x-{i}", "pad": "p" * 100} for i in range(200)]})
+    out = server._gate("ls", text, "", False)
+    assert len(out.encode()) < cs.OUTPUT_CAP
+    assert "full" in out
+    assert server._gate("ls", text, "", True) == text  # full=true still works
+    assert list(outside.iterdir()) == []
+
+
+# ---------------------------------------------------------------- E12 / C-10
+
+
+def _as(monkeypatch, name):
+    monkeypatch.setattr(st, "AGENT", name)
+
+
+def test_c10_other_agents_cannot_read_my_stored_output(ws, agent, monkeypatch):
+    from beads_village.tools.context import tool_find
+
+    _as(monkeypatch, "agent-a")
+    ref, _ = cs.store("inbox", "secret-token-xyz\n" + _blob(1, 6000))
+    assert cs.get_chunk(ref, 0) is not None and cs.search("secret", ref=ref)
+
+    _as(monkeypatch, "agent-b")
+    assert cs.get_chunk(ref, 0) is None
+    assert cs.search("secret", ref=ref) == []
+    assert cs.search("secret") == []
+    out = _run(tool_find({"ref": ref, "seq": 0}))
+    assert "error" in json.loads(out)
+    missing = _run(tool_find({"ref": 999999, "seq": 0}))
+    assert json.loads(out)["error"].replace(str(ref), "N") == json.loads(missing)["error"].replace("999999", "N")
+    assert json.loads(_run(tool_find({"query": "secret"})))["hits"] == []
+
+    _as(monkeypatch, "agent-a")
+    assert cs.get_chunk(ref, 0) is not None
+
+
+def test_c10_same_filter_applies_when_fts_is_off(ws, agent, monkeypatch):
+    _as(monkeypatch, "agent-a")
+    ref, _ = cs.store("inbox", "secret-token-xyz\n" + _blob(1, 6000))
+    cs._fts_ok[cs._db_path()] = False
+    _as(monkeypatch, "agent-b")
+    assert cs.search("secret") == [] and cs.search("secret", ref=ref) == []
+
+
+def test_c10_batch_answers_come_from_the_callers_own_rows(ws, agent, monkeypatch):
+    from beads_village.tools.batch import tool_batch
+
+    _as(monkeypatch, "agent-a")
+    cs.store("inbox", "secret-token-xyz\n" + _blob(1, 6000))
+    _as(monkeypatch, "agent-b")
+    out = json.loads(_run(tool_batch({"ops": ["status"], "queries": ["secret token"]})))
+    assert "secret-token" not in json.dumps(out)

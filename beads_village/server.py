@@ -141,30 +141,49 @@ def _tool_defs() -> list:
 _UNGATED = UNGATED
 
 
+_UNSTORED_HEAD = 2400  # bytes of the output shown when the store cannot be used
+
+
+def _unstored(name: str, text: str, size: int) -> str:
+    """The stand-in when the store cannot be used (not ours, disk full, ...):
+    a clipped head, never the whole output. full=true still returns it all."""
+    return j({
+        "warning": "output store unavailable; showing the start only",
+        "bytes": size,
+        "head": text.encode("utf-8", "replace")[:_UNSTORED_HEAD].decode("utf-8", "ignore"),
+        "hint": f"Pass full=true to {name} to get everything.",
+    })
+
+
 def _gate(name: str, text: str, intent: str, full: bool) -> str:
     """Run, then replace: big results go to the FTS5 store, not the context.
 
     The agent gets the chunks that best match `intent` (or the first ones),
     a ref, and how to fetch more. Every call is journaled for stats/resume.
+    If the store cannot be used the result is clipped, not passed through
+    (the store is an optimisation; it must not make a big reply bigger).
     """
     from . import context_store as cs
 
     out, stored = text, False
-    try:
-        if not full and name not in _UNGATED:
+    if not full and name not in _UNGATED:
+        try:
             rep = cs.replace_large(name, text, intent)
             if rep is not None:
                 out, stored = j(rep), True
-        err = ""
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict) and data.get("error") and data.get("ok") != 1:
-                err = str(data["error"])
-        except (json.JSONDecodeError, TypeError):
-            pass
-        cs.log_call(name, len(text.encode()), len(out.encode()), stored, err)
-    except Exception:
-        return text  # the store must never break a tool call
+        except Exception as e:  # noqa: BLE001
+            log.warning("output store unavailable: %r", e)
+            size = cs.blen(text)
+            if size > cs.OUTPUT_CAP:
+                out = _unstored(name, text, size)
+    err = ""
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict) and data.get("error") and data.get("ok") != 1:
+            err = str(data["error"])
+    except (ValueError, TypeError, RecursionError):
+        pass
+    cs.log_call(name, cs.blen(text), cs.blen(out), stored, err)  # swallows its own errors
     return out
 
 

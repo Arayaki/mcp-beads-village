@@ -15,6 +15,7 @@ from ..state import AGENT, S
 from .lifecycle import br
 
 STATE_BUDGET = 2048
+FIND_BUDGET = cs.OUTPUT_CAP - 800  # bytes of hits per find(): the reply stays under the output cap
 
 
 async def tool_find(args: dict) -> str:
@@ -30,12 +31,21 @@ async def tool_find(args: dict) -> str:
         return j({"error": "query required", "hint": "find(query='...', ref=N)"})
     limit = max(1, min(int(args.get("limit", 5)), 10))
     hits = cs.search(query, ref=int(ref) if ref is not None else None, limit=limit)
+    shown, used = [], 0
     for h in hits:
         body = h["body"]
-        if len(body.encode()) > cs.SNIPPET_MAX:
-            h["body"] = body.encode()[: cs.SNIPPET_MAX].decode(errors="ignore")
+        if cs.blen(body) > cs.SNIPPET_MAX:
+            h["body"] = body.encode("utf-8", "replace")[: cs.SNIPPET_MAX].decode("utf-8", "ignore")
             h["more"] = f"find(ref={h['ref']}, seq={h['seq']})"
-    return j({"query": query, "hits": hits})
+        cost = cs.blen(h["body"]) + cs.blen(h["title"]) + 80
+        if shown and used + cost > FIND_BUDGET:
+            continue  # a smaller one may still fit
+        shown.append(h)
+        used += cost
+    out = {"query": query, "hits": shown}
+    if len(shown) < len(hits):
+        out["cut"] = f"{len(hits) - len(shown)} more hits not shown: narrow the query or pass ref="
+    return j(out)
 
 
 def _issue(r):
