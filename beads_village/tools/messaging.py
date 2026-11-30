@@ -1,6 +1,9 @@
 """Messaging tools — SQLite-backed with FTS5 search and ack tracking."""
 
+import logging
 import os
+import sqlite3
+from datetime import datetime
 from typing import List, Optional
 
 from .. import safety
@@ -21,8 +24,13 @@ from ..messaging import (
 )
 
 
+_log = logging.getLogger(__name__)
+
+
 def _ensure_migrated(db_path: str, json_dir: str):
     """Run one-time import of legacy .mail/*.json files (as unverified messages)."""
+    # refuse a symlinked .mail before listing or moving anything in it
+    safety.private_dir(json_dir, under=os.path.dirname(os.path.abspath(json_dir)))
     migrated_marker = os.path.join(json_dir, ".migrated")
     if os.path.lexists(migrated_marker):
         return
@@ -75,27 +83,43 @@ async def recv_msgs(
     unread_only: bool = False,
     include_global: bool = True,
     thread: str = "",
+    warn: bool = False,
 ) -> List[dict]:
     all_msgs: List[dict] = []
+    warnings: List[dict] = []
+
+    def unavailable(which: str, exc: Exception) -> None:
+        # One unsafe or unreadable mailbox (symlinked dir, bad DB file) must not
+        # hide the other one. With warn=True the agent is told, as a message
+        # from "!system" (not a valid agent id, so nobody can send as it).
+        _log.warning("%s mailbox unavailable (%s)", which, type(exc).__name__)
+        if warn:
+            warnings.append({"id": None, "f": "!system", "s": f"warning: {which} mailbox unavailable (unsafe or unreadable)",
+                             "b": "", "ts": datetime.now().isoformat(), "imp": "high"})
 
     # Local workspace messages
-    local_db = mail_db_path()
-    _ensure_migrated(local_db, mail_dir())
-    local = recv_messages(local_db, AGENT, n=n, unread_only=unread_only, thread=thread)
-    all_msgs.extend(local)
+    try:
+        local_db = mail_db_path()
+        _ensure_migrated(local_db, mail_dir())
+        all_msgs.extend(recv_messages(local_db, AGENT, n=n, unread_only=unread_only, thread=thread))
+    except (safety.SafetyError, OSError, sqlite3.Error) as exc:
+        unavailable("workspace", exc)
 
     # Global (team-level) messages
     if include_global:
-        global_db = global_mail_db_path()
-        _ensure_migrated(global_db, global_mail_dir())
-        globl = recv_messages(global_db, AGENT, n=n, unread_only=unread_only, thread=thread)
-        for m in globl:
-            m["global"] = True
-        all_msgs.extend(globl)
+        try:
+            global_db = global_mail_db_path()
+            _ensure_migrated(global_db, global_mail_dir())
+            globl = recv_messages(global_db, AGENT, n=n, unread_only=unread_only, thread=thread)
+            for m in globl:
+                m["global"] = True
+            all_msgs.extend(globl)
+        except (safety.SafetyError, OSError, sqlite3.Error) as exc:
+            unavailable("team", exc)
 
     # Sort by timestamp and return last N
     all_msgs.sort(key=lambda x: x.get("ts", ""))
-    return all_msgs[-n:]
+    return all_msgs[-n:] + warnings
 
 
 async def tool_msg(args: dict) -> str:
@@ -131,7 +155,7 @@ async def tool_inbox(args: dict) -> str:
     show_all = bool(args.get("all", False))
 
     # Over-fetch so filtering still leaves n messages.
-    msgs = await recv_msgs(n if show_all else n * 4, unread, include_global, thread)
+    msgs = await recv_msgs(n if show_all else n * 4, unread, include_global, thread, warn=True)
 
     items = []
     seen = set()

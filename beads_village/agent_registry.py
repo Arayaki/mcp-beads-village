@@ -39,13 +39,20 @@ _log = logging.getLogger(__name__)
 
 ENTRY_MAX_BYTES = 16 * 1024  # one agent entry is ~300 bytes
 LEGACY_MAX_BYTES = 1 << 20
-MAX_ENTRIES = 500  # per team directory, bounds the work a hostile directory can cause
-LOCK_TIMEOUT = 2.0  # seconds; a busy lock skips the update instead of stalling the tool call
+MAX_ENTRIES = 500  # per team directory, bounds the work a hostile directory can cause (newest kept)
+STALE_AFTER = 86400  # register() deletes entries nobody has touched for this many seconds
+LOCK_TIMEOUT = 0.5  # seconds; a busy lock skips the update instead of stalling the tool call
 HEARTBEAT_MIN_INTERVAL = 5.0  # seconds between heartbeat writes per process; online window is 300 s
 ONLINE_WINDOW = 300
 
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")  # same shape as tools ROLE_PATTERN
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _ws_text(path: str) -> str:
+    """Workspace path as text JSON can hold: a lone surrogate (non-UTF-8 file
+    name) becomes '?'. Use it on BOTH sides of a comparison."""
+    return path.encode("utf-8", "replace").decode("utf-8")
 
 
 def _epoch(value: Any, mtime: Optional[float] = None) -> float:
@@ -132,7 +139,9 @@ def _clean_entry(
     if not (isinstance(role, str) and _ROLE_RE.fullmatch(role)):
         role = None
     ws = data.get("workspace")
-    if not (isinstance(ws, str) and len(ws) <= 1024 and not _CONTROL.search(ws)):
+    if isinstance(ws, str) and len(ws) <= 4096 and not _CONTROL.search(ws):
+        ws = _ws_text(ws)
+    else:
         ws = ""
     task = data.get("current_task")
     try:
@@ -144,7 +153,8 @@ def _clean_entry(
         team=t,
         role=role,
         workspace=ws,
-        is_leader=data.get("is_leader") is True,
+        # a tracked repo file can name anyone a leader: only our own files count
+        is_leader=data.get("is_leader") is True and source == "registry",
         current_task=task,
         last_seen=_epoch(data.get("last_seen"), mtime),
         started_at=_epoch(data.get("started_at"), mtime),
@@ -223,14 +233,25 @@ class AgentRegistry:
         d = self._dir(team)
         if not self._real_dir(d):
             return []
-        names = []
+        return safety.skip_bad(
+            [n for _, n in self._newest(d)[:MAX_ENTRIES]], lambda n: self._read(d, n, team)
+        )
+
+    @staticmethod
+    def _newest(d: str) -> List[tuple]:
+        """(mtime, agent id) of every entry file, newest first. Newest first so
+        a directory over MAX_ENTRIES drops the oldest entries, never a live one."""
+        found = []
         with os.scandir(d) as it:
             for e in it:
                 if e.name.endswith(".json") and not e.name.startswith("."):
-                    names.append(e.name[:-5])
-                if len(names) >= MAX_ENTRIES:
-                    break
-        return safety.skip_bad(names, lambda n: self._read(d, n, team))
+                    try:
+                        if e.is_file(follow_symlinks=False):
+                            found.append((e.stat(follow_symlinks=False).st_mtime, e.name[:-5]))
+                    except OSError:
+                        continue
+        found.sort(reverse=True)
+        return found
 
     def _team_names(self) -> List[str]:
         out = []
@@ -257,9 +278,20 @@ class AgentRegistry:
         info.started_at = now
         d = self._dir(info.team, create=True)
         with self._lock(d):
+            self._prune(d, keep=info.agent_id, now=now)
             safety.write_atomic(self._path(d, info.agent_id), json.dumps(info.to_dict()))
         self._beat_at[info.agent_id] = now
         return True
+
+    def _prune(self, d: str, keep: str, now: float) -> None:
+        """Delete entries not touched for STALE_AFTER seconds (default agent ids
+        are per process, so files would pile up forever). Caller holds the lock."""
+        for mtime, name in self._newest(d):
+            if name != keep and now - mtime > STALE_AFTER:
+                try:
+                    os.unlink(os.path.join(d, name + ".json"))
+                except OSError:
+                    pass
 
     def _update(self, agent_id: str, **changes) -> bool:
         """Read-modify-write of ONE existing entry under the lock."""
@@ -357,8 +389,9 @@ class AgentRegistry:
         """Entries of ANY team that registered in `workspace`: the liveness
         evidence for reclaim (a claim in this workspace's br database can be
         held by an agent of another team)."""
-        want = os.path.realpath(workspace)
-        return [a for a in self.all_agents() if a.workspace and os.path.realpath(a.workspace) == want]
+        want = _ws_text(os.path.realpath(workspace))
+        return [a for a in self.all_agents()
+                if a.workspace and _ws_text(os.path.realpath(a.workspace)) == want]
 
     @_best_effort([])
     def legacy_agents(self) -> List[AgentInfo]:

@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import re
+import stat
 import subprocess
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -33,13 +34,17 @@ from .watcher import DashboardWatcher
 # every widget text that contains such a value with show(...)/lit(...), which
 # produce a rich Text, not a markup string.
 
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# control codes, plus bidi overrides / zero-width / line-separator characters
+# that let a name look like another name
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
 _WS = re.compile(r"[\t\n]+")
 
 
 def clean(value, max_len: int = 200, multiline: bool = False) -> str:
     """Any value -> safe display text. Scalars only (a list or dict shows as empty),
     control characters removed, one line unless `multiline`, cut to `max_len`."""
+    if isinstance(value, BaseException):
+        value = str(value)
     if value is None or not isinstance(value, (str, int, float, bool)):
         return ""
     text = _CONTROL.sub("", str(value))
@@ -86,8 +91,31 @@ def task_id_from_subject(subject):
 _IMPORTANCE = ("low", "normal", "high")
 _IMPORTANCE_STYLE = {"low": "dim", "normal": "", "high": "bold red"}
 _STATUS_STYLE = {"open": "green", "in_progress": "yellow", "blocked": "red", "closed": "bright_black"}
+_MAX_ISSUES_BYTES = 1 << 20
 _MAX_LEGACY_FILES = 200
 _MAX_LEGACY_BYTES = 64 * 1024
+
+
+def _read_small_file(path: str, max_bytes: int):
+    """Text of a regular file we own, at most `max_bytes` (the rest is ignored), or None.
+    A FIFO, a symlink or a device in the repo gives None instead of a hang or a read elsewhere."""
+    # Read-only on purpose: unlike safety.open_private this never chmods a file
+    # the team tracks in git (issues.jsonl is shared).
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(max_bytes)
+        return raw.decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def normalize_message(msg) -> dict:
@@ -161,6 +189,8 @@ class AgentCard(Static):
         if role:
             parts += [" [", lit(role, max_len=32), "]"]
         parts.append(leader)
+        if agent_data.get('source') == 'repo':
+            parts.append((" (unverified)", "dim"))
         if current:
             parts += ["\n   → ", lit(current, max_len=64)]
         super().__init__(show(*parts), **kwargs)
@@ -286,6 +316,8 @@ class TaskDetailWidget(Vertical):
                         assignee = act.get('f', act.get('from', None))
                         break
             assignee_part = lit(assignee, max_len=100) if clean(assignee) else ("Unassigned", "dim")
+            if clean(assignee) and not task.get('assignee', task.get('assigned_to', None)):
+                assignee_part = lit(f"{clean(assignee, 100)} (unverified: from a message file)", max_len=140)
             # Use appropriate label based on status
             label = "Completed by" if status == 'closed' else "Assignee"
             yield Static(show((f"{label}:", "bold"), " ", assignee_part), classes="detail-section")
@@ -862,6 +894,7 @@ class BeadsVillageDashboard(App):
                     'is_leader': agent.is_leader,
                     'current_task': agent.current_task,
                     'team': agent.team,
+                    'source': agent.source,
                 }
                 card = AgentCard(agent.agent_id, agent_data, classes="agent-card")
                 if agent.agent_id == self.selected_agent:
@@ -1275,20 +1308,16 @@ class BeadsVillageDashboard(App):
         issues = []
         issues_file = Path(self.workspace) / '.beads' / 'issues.jsonl'
         
-        if issues_file.exists():
-            try:
-                with open(issues_file, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            try:
-                                item = json.loads(line)
-                            except (json.JSONDecodeError, RecursionError):
-                                continue
-                            if isinstance(item, dict):
-                                issues.append(item)
-            except Exception:
-                pass
+        text = _read_small_file(str(issues_file), _MAX_ISSUES_BYTES)
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    item = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    continue
+                if isinstance(item, dict):
+                    issues.append(item)
         
         return issues
     

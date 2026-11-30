@@ -951,3 +951,150 @@ class TestWatcher:
         os.symlink(outside, ws / ".reservations" / "dirlink")
         got = DashboardWatcher(str(ws), on_change=None)._get_file_mtimes()
         assert [os.path.basename(p) for p in got] == ["ok.json"]
+
+
+# ======================================================================
+# Findings from the adversarial review of the first version
+# ======================================================================
+
+
+class TestReviewRound:
+    def test_r1_symlinked_mail_dir_is_never_written_or_moved(self, ws, agent, monkeypatch, tmp_path):
+        victim = tmp_path / "victimdir"
+        victim.mkdir()
+        (victim / "notes.json").write_text(json.dumps({"s": "n", "t": "all"}))
+        os.symlink(victim, ws / ".mail")
+        tm = as_agent(monkeypatch, "agent-test")
+        out = json.loads(run(tm.tool_inbox({"all": True, "global": False})))
+        assert sorted(p.name for p in victim.iterdir()) == ["notes.json"]  # nothing created, nothing moved
+        assert any(m["f"] == "!system" for m in out)  # the failure is reported, not hidden
+
+    def test_r1_symlinked_team_mail_dir_is_refused(self, ws, agent, tmp_path):
+        victim = tmp_path / "teamvictim"
+        victim.mkdir()
+        glob_dir = Path(st.BEADS_VILLAGE_BASE) / "test-team"
+        glob_dir.mkdir(parents=True)
+        os.symlink(victim, glob_dir / "mail")
+        with pytest.raises(Exception):
+            mail.get_db(str(glob_dir / "mail" / "mail.db"))
+        assert list(victim.iterdir()) == []
+
+    def test_r8_one_bad_mailbox_does_not_hide_the_other(self, ws, agent, monkeypatch, tmp_path):
+        g = st.global_mail_db_path()
+        send(g, "a2", "from the team", to="agent-test", is_global=True)
+        os.symlink(tmp_path, ws / ".mail")
+        tm = as_agent(monkeypatch, "agent-test")
+        out = json.loads(run(tm.tool_inbox({"all": True})))
+        subjects = [m["s"] for m in out]
+        assert "from the team" in subjects
+        assert any(m["f"] == "!system" for m in out)
+
+    def test_r3_search_does_not_leak_corpus_statistics(self, dbs):
+        db = dbs[0]
+        send(db, "a1", "visible", to="agent-b", body="zebra")
+        r1 = mail.search_messages(db, "zebra", agent="agent-b")
+        for i in range(30):
+            send(db, "a1", f"hidden{i}", to="agent-c", body="zebra zebra")
+        r2 = mail.search_messages(db, "zebra", agent="agent-b")
+        assert "rank" not in r1[0] and r1 == r2
+
+    def test_r4_listing_survives_more_than_max_entries_and_prunes_old_files(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(reg, "MAX_ENTRIES", 20)
+        d = team_registry_dir()
+        d.mkdir(parents=True)
+        old = time.time() - 3 * 86400
+        for i in range(40):
+            p = d / f"stale-{i}.json"
+            p.write_text(json.dumps({"agent_id": f"stale-{i}", "team": "test-team", "last_seen": old}))
+            os.utime(p, (old, old))
+        r = reg.AgentRegistry(str(ws))
+        r.register(info("live"))  # registering prunes entries untouched for a day
+        names = [a.agent_id for a in r.get_all_agents()]
+        assert names == ["live"]
+
+    def test_r4_newest_entries_win_when_over_the_cap(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(reg, "MAX_ENTRIES", 5)
+        d = team_registry_dir()
+        d.mkdir(parents=True)
+        now = time.time()
+        for i in range(12):
+            p = d / f"a{i}.json"
+            p.write_text(json.dumps({"agent_id": f"a{i}", "team": "test-team", "last_seen": now}))
+            os.utime(p, (now - (12 - i), now - (12 - i)))  # a11 is newest
+        got = {a.agent_id for a in reg.AgentRegistry(str(ws)).get_all_agents()}
+        assert got == {"a7", "a8", "a9", "a10", "a11"}
+
+    def test_r5_import_takes_the_newest_files(self, ws, agent, monkeypatch):
+        d = ws / ".mail"
+        d.mkdir()
+        n = mail.MAX_IMPORT + 50
+        for i in range(n):
+            (d / f"{1000 + i}_a.json").write_text(json.dumps({"s": f"m{i}", "t": "all"}))
+        tm = as_agent(monkeypatch, "agent-test")
+        run(tm.tool_inbox({"all": True, "global": False}))
+        subjects = {r[0] for r in mail.get_db(st.mail_db_path()).execute("SELECT subject FROM messages")}
+        assert f"m{n - 1}" in subjects and "m0" not in subjects
+
+    def test_r6_issues_jsonl_fifo_does_not_hang_the_dashboard(self, ws):
+        from beads_village.dashboard import app as dash
+
+        (ws / ".beads").mkdir(exist_ok=True)
+        os.mkfifo(ws / ".beads" / "issues.jsonl")
+        d = dash.BeadsVillageDashboard(workspace=str(ws))
+        assert d._load_issues_for_recipes() == []  # returns at once
+
+    def test_r6_issues_jsonl_symlink_and_size_cap(self, ws, tmp_path):
+        from beads_village.dashboard import app as dash
+
+        (ws / ".beads").mkdir(exist_ok=True)
+        target = tmp_path / "t.jsonl"
+        target.write_text('{"id":"x-1","title":"t"}\n')
+        os.symlink(target, ws / ".beads" / "issues.jsonl")
+        d = dash.BeadsVillageDashboard(workspace=str(ws))
+        assert d._load_issues_for_recipes() == []
+        (ws / ".beads" / "issues.jsonl").unlink()
+        (ws / ".beads" / "issues.jsonl").write_text('{"id":"x-1","title":"t"}\n' * 100_000)
+        assert len(d._load_issues_for_recipes()) < 100_000  # capped, not 2.4 MB of rows
+
+    def test_r7_repo_entries_are_never_leaders_and_are_labelled(self, ws, agent):
+        d = ws / ".beads-village"
+        d.mkdir()
+        (d / "agents.json").write_text(json.dumps({"lead": {"agent_id": "lead", "team": "t", "is_leader": True}}))
+        got = reg.AgentRegistry(str(ws)).legacy_agents()
+        assert got[0].is_leader is False
+
+    def test_r9_orphan_recipient_rows_do_not_break_the_migration(self, dbs):
+        import sqlite3
+
+        db = dbs[0]
+        c = sqlite3.connect(db)
+        c.executescript(OLD_SCHEMA)
+        c.execute("INSERT INTO message_recipients(message_id,recipient,read_at) VALUES (999,'bob',1)")  # no such message
+        c.execute("INSERT INTO messages(id,sender,subject,created_at) VALUES (1,'a1','ok',1)")
+        c.execute("INSERT INTO message_recipients(message_id,recipient) VALUES (1,'bob')")
+        c.commit()
+        c.close()
+        assert [m["id"] for m in mail.recv_messages(db, "bob")] == [1]
+
+    def test_r10_non_utf8_workspace_still_gives_reclaim_evidence(self, ws, agent):
+        weird = str(ws) + "/caf\udce9"
+        r = reg.AgentRegistry(str(ws))
+        assert r.register(info("w1", workspace=weird)) is True
+        assert r.get_agent("w1") is not None
+        assert [a.agent_id for a in r.agents_for_workspace(weird)] == ["w1"]
+
+    def test_r11_error_widgets_show_the_exception_text(self):
+        from beads_village.dashboard import app as dash
+
+        assert dash.clean(ValueError("boom")) == "boom"
+
+    def test_r12_clean_strips_bidi_and_invisible_characters(self):
+        from beads_village.dashboard import app as dash
+
+        assert dash.clean("\u202eevil\u202c ok\u200b\u2028x\ufeff") == "evil okx"
+
+    def test_r14_long_workspace_path_is_kept(self, ws, agent):
+        r = reg.AgentRegistry(str(ws))
+        long_ws = "/tmp/" + "d" * 3000
+        r.register(info(workspace=long_ws))
+        assert r.get_agent("agent-test").workspace == long_ws

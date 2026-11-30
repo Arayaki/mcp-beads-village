@@ -192,6 +192,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
                    SELECT message_id, recipient, MIN(read_at), MIN(ack_at)
                    FROM message_recipients
                    WHERE recipient != 'all' AND (read_at IS NOT NULL OR ack_at IS NOT NULL)
+                     AND message_id IN (SELECT id FROM messages)
                    GROUP BY message_id, recipient"""
             )
             conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
@@ -203,6 +204,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 def _open_db(db_path: str) -> sqlite3.Connection:
     """Open (or create) a private mail database with WAL mode."""
+    d = os.path.dirname(os.path.abspath(db_path))
+    safety.private_dir(d, under=os.path.dirname(d))  # refuses a symlinked mailbox dir (e.g. a committed .mail link)
     _private_db_files(db_path)
     conn = sqlite3.connect(db_path, timeout=5)
     try:
@@ -511,7 +514,9 @@ def search_messages(
 
     Only messages `agent` may read come back: addressed to the agent or to
     'all', or sent by the agent. `agent` is required (keyword): there is no
-    "search everything" mode, and an empty agent returns nothing. `unread`
+    "search everything" mode, and an empty agent returns nothing. Results are
+    newest first: a relevance score (bm25) is computed over ALL messages, so
+    returning it would leak how many hidden messages contain a term. `unread`
     and `acked` look at this agent's own receipt.
     """
     if not isinstance(agent, str) or not agent:
@@ -531,11 +536,11 @@ def search_messages(
 
     try:
         rows = conn.execute(
-            f"""SELECT {_SEARCH_COLS}, bm25(fts_messages) AS rank
+            f"""SELECT {_SEARCH_COLS}
                 FROM fts_messages
                 JOIN messages m ON m.id = fts_messages.rowid
                 WHERE fts_messages MATCH :q AND {scope}
-                ORDER BY rank
+                ORDER BY m.created_at DESC, m.id DESC
                 LIMIT :lim""",
             params,
         ).fetchall()
@@ -543,10 +548,10 @@ def search_messages(
         # FTS5 missing or a query FTS cannot parse: fall back to a literal substring match
         params["like"] = "%" + re.sub(r"([\\%_])", r"\\\1", params["q"]) + "%"
         rows = conn.execute(
-            f"""SELECT {_SEARCH_COLS}, 0 AS rank
+            f"""SELECT {_SEARCH_COLS}
                 FROM messages m
                 WHERE (m.subject LIKE :like ESCAPE '\\' OR m.body LIKE :like ESCAPE '\\') AND {scope}
-                ORDER BY m.created_at DESC
+                ORDER BY m.created_at DESC, m.id DESC
                 LIMIT :lim""",
             params,
         ).fetchall()
@@ -562,7 +567,6 @@ def search_messages(
             "ts": _iso(r["created_at"]),
             "ws": r["workspace"],
             "global": bool(r["is_global"]),
-            "rank": r["rank"],
         }
         for r in rows
     ]
@@ -676,12 +680,14 @@ def migrate_json_to_sqlite(json_dir: str, db_path: str) -> dict:
     The files live in the repo, so they are untrusted: each is read with
     `load_json_dict` (size cap, no symlinks), every field is validated, the
     sender becomes `legacy:<file>` (the "f" field is ignored: it could name any
-    agent), and at most MAX_IMPORT files are imported per run. Bad files are
-    skipped and left in place. Imported files move to .mail/migrated/.
+    agent), and at most MAX_IMPORT files are read per run, newest first (the
+    older rest count as skipped). Bad files are skipped and left in place. Imported files move to .mail/migrated/.
     Returns summary dict.
     """
     if not os.path.isdir(json_dir):
         return {"migrated": 0, "skipped": 0}
+    # a symlinked .mail must not make us read and MOVE files elsewhere
+    safety.private_dir(json_dir, under=os.path.dirname(os.path.abspath(json_dir)))
 
     names = []
     try:
@@ -693,7 +699,7 @@ def migrate_json_to_sqlite(json_dir: str, db_path: str) -> dict:
         return {"migrated": 0, "skipped": 0}
     if not names:
         return {"migrated": 0, "skipped": 0}
-    names.sort()
+    names.sort(reverse=True)  # newest first: the cap drops the oldest files, not the newest
 
     conn = get_db(db_path)
     migrated = 0
