@@ -1,5 +1,5 @@
 from .. import safety
-from ..cli_backend import error_hint
+from ..cli_backend import error_hint, warn_of
 from ..state import S
 from ..helpers import j
 from . import lifecycle
@@ -391,4 +391,7 @@ async def tool_update(args: dict) -> str:
     shown = await br("show", issue_id)
     issue = shown[0] if isinstance(shown, list) and shown else shown
     left = unchecked_acceptance(issue) if isinstance(issue, dict) else []
-    return j({"ok": 1, "id": issue_id, "ac_left": left})
+    reply = {"ok": 1, "id": issue_id, "ac_left": left}
+    if warn_of(r):
+        reply["warn"] = warn_of(r)
+    return j(reply)

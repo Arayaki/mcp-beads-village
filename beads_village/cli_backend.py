@@ -274,7 +274,7 @@ def br_version_warning(workspace: Optional[str] = None) -> str:
         got_bytes: List[bytes] = []
         reader = threading.Thread(target=lambda: got_bytes.append(proc.stdout.read(256)), daemon=True)  # 256 bytes at most
         reader.start()
-        reader.join(5)  # a br that hangs costs 5 s, once
+        reader.join(2)  # a br that hangs costs 2 s, once
         try:
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -300,6 +300,17 @@ def br_version_warning(workspace: Optional[str] = None) -> str:
 
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+class _Warned(list):
+    """A list reply (`update`) whose export was refused: the list is unchanged, `.warn` says what to do."""
+
+    warn = ""
+
+
+def warn_of(reply: Any) -> str:
+    """The export warning of a write reply, dict or list, else ""."""
+    return (reply.get("warn", "") if isinstance(reply, dict) else getattr(reply, "warn", "")) or ""
 
 
 def _plain(message: Any, limit: int = 300) -> str:
@@ -767,17 +778,22 @@ class BeadsBackend:
         """After a write sent with `--no-auto-flush`: export the database to the JSONL with br's guarded
         `sync --flush-only`. A refusal or a failure (the JSONL holds changes this database has not imported, a
         timeout, a full disk) does not undo the write: a dict reply gets a `warn` and the next `sync()` imports
-        first, then exports. A list reply (update) cannot carry one: the next read says SYNC_CONFLICT."""
+        first, then exports. A list reply (update) carries it as `.warn` (`warn_of`)."""
         if isinstance(written, dict) and written.get("error"):
             return written
         try:
             out = self._exec(self._build("sync", "--flush-only")[1], t, False, False)
         except Exception as e:  # the write is saved: a timeout here must not read as a failed write
             out = {"error": f"the export failed: {type(e).__name__}"}
-        if isinstance(out, dict) and out.get("error") and isinstance(written, dict):
+        if isinstance(out, dict) and out.get("error"):
             why = _without_br_advice(str(out["error"]).split("\nHint:")[0]).splitlines()
-            return {**written, "warn": (f"Saved in the database, not yet in .beads/issues.jsonl: {why[0][:200] if why else 'the export failed'}. "
-                                        "Call sync() to import the JSONL and export.")}
+            warn = (f"Saved in the database, not yet in .beads/issues.jsonl: {why[0][:200] if why else 'the export failed'}. "
+                    "Call sync() to import the JSONL and export.")
+            if isinstance(written, dict):
+                return {**written, "warn": warn}
+            if isinstance(written, list):  # update: still a list for every caller, with the warn on it (`warn_of`)
+                written = _Warned(written)
+                written.warn = warn
         return written
 
     def _owner_lock_path(self) -> str:

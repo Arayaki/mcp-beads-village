@@ -67,7 +67,7 @@ function real(p, platform) {
   const fl = flavor(platform);
   const { root } = fl.parse(p);
   let cur = root;
-  for (const comp of p.slice(root.length).split(/[\\/]+/)) {
+  for (const comp of p.slice(root.length).split(platform === 'win32' ? /[\\/]+/ : /\/+/)) {
     if (!comp || comp === '.') continue;
     if (comp === '..') { cur = fl.dirname(cur); continue; }
     const cand = fl.join(cur, comp);

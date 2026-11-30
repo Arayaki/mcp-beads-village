@@ -35,6 +35,10 @@ def call(tool, **args):
     return json.loads(asyncio.run(tool(args)))
 
 
+async def _async(value):
+    return value
+
+
 def script(path, body="exit 0"):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -519,9 +523,27 @@ class TestCreateCannotWedgeTheWorkspace:
         out = call(issues_tools.tool_add, title="child", desc="d", parent=mine)
         assert out["id"] and out["parent"] is None and "not saved" in out["warn"] and mine in out["warn"], out
 
+    def test_r14_break2_a_claim_whose_export_was_refused_says_so(self, synced, agent, monkeypatch):
+        """A list reply (`update`) carries the warn too: claim() and update() pass it on."""
+        ws, mine, free = synced
+        orig = BeadsBackend._exec
+
+        def hook(self, cmd, t, unwrap, rn):
+            if "--flush-only" in cmd:
+                return {"error": "SYNC_CONFLICT: Sync conflict: JSONL changed", "code": "SYNC_CONFLICT"}
+            return orig(self, cmd, t, unwrap, rn)
+
+        monkeypatch.setattr(BeadsBackend, "_exec", hook)
+        r = backend(ws, "agent-victim").run("update", mine, "--append-notes", "n")
+        assert isinstance(r, list) and cb.warn_of(r) and "sync()" in cb.warn_of(r)
+        monkeypatch.setattr(lc.S, "issue", None)
+        monkeypatch.setattr(lc, "_ranked_ready", lambda: _async([{"id": free, "title": "x"}]))
+        got = call(lc.tool_claim)
+        assert got.get("id") == free and "not yet in .beads/issues.jsonl" in got.get("warn", ""), got
+
     def test_r14_a_normal_create_is_exported_at_once(self, synced, agent, monkeypatch):
         ws, _, _ = synced
-        monkeypatch.setattr(st.S, "issue", None)  # `add` takes the session's current issue as parent: no link to make here
+        monkeypatch.setattr(issues_tools.S, "issue", None)  # `add` takes the session's current issue as parent: no link to make here
         out = call(issues_tools.tool_add, title="plain", desc="d")
         assert out["id"] and "warn" not in out, out.get("warn")
         assert "plain" in self.jsonl(ws)

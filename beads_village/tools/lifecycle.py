@@ -6,7 +6,7 @@ from typing import Optional, List
 
 from .. import safety
 from .. import state as _state
-from ..cli_backend import INSTALL_HINT, UNSAFE_HINT, br_version_warning, error_hint
+from ..cli_backend import INSTALL_HINT, UNSAFE_HINT, br_version_warning, error_hint, warn_of
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
 from ..helpers import j
 from ..agent_registry import get_registry, AgentInfo
@@ -341,6 +341,8 @@ async def tool_claim(_args: dict) -> str:
     }
     if issue.get("_score") is not None:
         out["score"] = issue["_score"]
+    if warn_of(r):  # the claim is in the database but the export was refused (a pull): say so (R14 break 2 P2)
+        out["warn"] = warn_of(r)
     return j(out)
 
 

@@ -126,3 +126,11 @@ test('break P2-1: runArgv children get the filtered PATH (setup.js runs cargo, b
     assert.strictEqual(r2.stdout, ''); // the workspace root is honoured too
   } finally { process.chdir(old); }
 });
+
+test('break 2 P3: a backslash is a file-name character on POSIX (a link named a\\b into the repo is followed)', { skip: process.platform === 'win32' }, () => {
+  const cwd = tmp();
+  fs.mkdirSync(path.join(cwd, 'tools'));
+  const lnk = path.join(tmp(), 'a\\b');
+  fs.symlinkSync(path.join(cwd, 'tools'), lnk);
+  assert.deepStrictEqual(trustedDirs(lnk, 'linux', { cwd, home: '/nope' }), []);
+});

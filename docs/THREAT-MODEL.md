@@ -198,8 +198,8 @@ Known limits:
   lacks, leaving everything as it was: the reply of `add` carries a `warn` ("Saved in
   the database, not yet in .beads/issues.jsonl ... Call sync()"), and the next
   `sync()` imports the pull (guarded) and then exports the new issue. A failed or timed-out export
-  is a `warn` on a dict reply (`add`: saved, do not retry); a list reply (`update`)
-  cannot carry one, and the next read says `SYNC_CONFLICT`. Cost: one `br sync
+  is a `warn` on the reply (`add`: saved, do not retry; `claim` and `update` carry it
+  too: a claim that sits only in the database says so, R14 break 2). Cost: one `br sync
   --flush-only` per write (it exports the whole database; fine for the <200 open issues
   the docs recommend). **An id renamed in the JSONL is a limit, not a bug:** the
   import does not create the renamed row, the database lacks it, and br refuses to
