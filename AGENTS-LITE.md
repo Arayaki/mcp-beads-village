@@ -1,6 +1,6 @@
 # Beads Village MCP - Quick Reference
 
-> Works with `bd` (Go) or `br` (Rust) backends. Auto-detected: **br preferred**. Override: `BEADS_BACKEND=bd|br`.
+> Backend: `br` (beads_rust).
 
 ## Workflow
 
@@ -9,7 +9,7 @@
 # Worker: init(team, role="fe") → claim() → reserve(paths) → work → done(id, msg?) → restart
 ```
 
-## Tools (23 core + 6 br-only = 29 max)
+## Tools (29)
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op)
@@ -43,7 +43,7 @@
 - `village_tui()` — TUI dashboard
 - `bv_insights()` / `bv_plan()` / `bv_priority(limit?)` / `bv_diff(since?, as_of?)`
 
-### br-Only (error with install hint on bd)
+### Extra br Tools
 - `search(query, status?, label?, limit?)` — Full-text search
 - `stale(days?, status?)` — Find stale issues
 - `changelog(since?, since_tag?)` — Generate changelog
@@ -77,8 +77,8 @@ add(title="Login form", tags=["fe"])
 # Worker
 init(team="proj", role="be")
 claim()  # Gets "Login API" (auto-filtered)
-reserve(paths=["src/auth.py"], reason="bd-42")
+reserve(paths=["src/auth.py"], reason="br-42")
 [implement]
-done(id="bd-42", msg="JWT auth implemented")
+done(id="br-42", msg="JWT auth implemented")
 msg(subj="API Ready", body="POST /auth/login live", global=true, to="all")
 ```

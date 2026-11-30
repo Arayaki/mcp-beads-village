@@ -30,6 +30,6 @@
     "git worktree add ../worktree-3 -b agent-3",
     "",
     "# Init beads in main repo (shared database):",
-    "cd /project && bd init"
+    "cd /project && br init"
   ]
 }

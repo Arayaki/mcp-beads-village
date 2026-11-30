@@ -89,10 +89,10 @@ class TestEnvelopeLegacy:
         assert env_default.thread_id == ""
 
         env_custom = create_envelope(
-            subject="x", sender="a1", to="all", thread_id="bd-42"
+            subject="x", sender="a1", to="all", thread_id="br-42"
         )
         d = envelope_to_dict(env_custom)
-        assert d["thread"] == "bd-42"
+        assert d["thread"] == "br-42"
 
     def test_cc_field_in_envelope(self, mail_env):
         from beads_village.messaging import create_envelope, envelope_to_dict
@@ -131,18 +131,18 @@ class TestEnvelopeLegacy:
             subject="test",
             body="hello",
             timestamp="2024-01-01T00:00:00",
-            thread_id="bd-42",
+            thread_id="br-42",
             importance="high",
             cc=["a3"],
             ack_required=True,
-            issue="bd-42",
+            issue="br-42",
             workspace="/ws",
         )
         assert env.sender == "a1"
         assert env.to == "a2"
         assert env.subject == "test"
         assert env.body == "hello"
-        assert env.thread_id == "bd-42"
+        assert env.thread_id == "br-42"
         assert env.cc == ["a3"]
         assert env.ack_required is True
         assert env.importance == "high"

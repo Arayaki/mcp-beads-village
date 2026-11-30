@@ -60,12 +60,12 @@ init(team="my-project", role="fe")
 claim()  # Only gets tasks tagged "fe"
 
 # 3. Reserve files
-reserve(paths=["src/components/Profile.tsx"], reason="bd-42")
+reserve(paths=["src/components/Profile.tsx"], reason="br-42")
 
 # 4. Do work...
 
 # 5. Complete
-done(id="bd-42", msg="Profile page complete")
+done(id="br-42", msg="Profile page complete")
 ```
 
 ### Available Roles
@@ -87,31 +87,31 @@ done(id="bd-42", msg="Profile page complete")
 ```python
 init()
 claim()  
-# {"id":"bd-42", "t":"Add login", "p":1, "s":"in_progress"}
+# {"id":"br-42", "t":"Add login", "p":1, "s":"in_progress"}
 
-reserve(paths=["src/auth.py", "src/login.py"], reason="bd-42", ttl=600)
+reserve(paths=["src/auth.py", "src/login.py"], reason="br-42", ttl=600)
 # {"granted":["src/auth.py","src/login.py"], "conflicts":[]}
 
 # [implement feature]
 
-done(id="bd-42", msg="Implemented login with JWT tokens")
+done(id="br-42", msg="Implemented login with JWT tokens")
 # {"ok":1, "done":1, "hint":"restart session"}
 ```
 
 ### Pattern 2: Finding Side Issues
 
 ```python
-# While working on bd-42, discover a bug
+# While working on br-42, discover a bug
 add(
     title="Password validation missing",
-    desc="Found during login implementation (bd-42). No min length validation.",
+    desc="Found during login implementation (br-42). No min length validation.",
     typ="bug",
     pri=2,
     tags=["be"],
-    parent="bd-42"
+    parent="br-42"
 )
 # Continue with original task
-done(id="bd-42", msg="Login done. Filed bd-43 for password validation.")
+done(id="br-42", msg="Login done. Filed br-43 for password validation.")
 ```
 
 ### Pattern 3: Cross-Workspace Coordination
@@ -121,7 +121,7 @@ done(id="bd-42", msg="Login done. Filed bd-43 for password validation.")
 init(team="ecommerce", role="be")
 claim()  # Gets API task
 # [implement API]
-done(id="bd-10", msg="Login API ready")
+done(id="br-10", msg="Login API ready")
 broadcast(subj="Auth API Ready", body="POST /auth/login returns JWT")
 
 # === FE Agent ===
@@ -129,7 +129,7 @@ init(team="ecommerce", role="fe")
 inbox()  # Sees broadcast from BE agent
 claim()  # Gets UI task
 # [implement form using the API]
-done(id="bd-11", msg="Login form complete")
+done(id="br-11", msg="Login form complete")
 ```
 
 ### Pattern 4: Handling Conflicts
@@ -142,7 +142,7 @@ reservations()
 # File locked - options:
 # 1. Wait and check again
 # 2. Message the agent
-msg(subj="Need src/api.py", body="Working on bd-50", to="agent-2")
+msg(subj="Need src/api.py", body="Working on br-50", to="agent-2")
 # 3. Work on something else
 claim()
 ```
@@ -155,7 +155,7 @@ claim()  # Gets a task, but discover it's blocked
 # 1. Create blocker issue
 add(
     title="Need database schema update",
-    desc="bd-42 blocked until users table has email column",
+    desc="br-42 blocked until users table has email column",
     typ="task",
     pri=1
 )
@@ -199,7 +199,7 @@ add(title="Fix bug")
 # ✅ Good - includes context
 add(
     title="Fix auth bug",
-    desc="Login fails with 500 when password has special chars. Found during bd-42.",
+    desc="Login fails with 500 when password has special chars. Found during br-42.",
     typ="bug",
     pri=1,
     tags=["be"]
@@ -210,10 +210,10 @@ add(
 
 | Type | Meaning | Example |
 |------|---------|---------|
-| `discovered-from` | Found while working on issue | `deps=["discovered-from:bd-42"]` |
-| `blocks` | This blocks another | `deps=["blocks:bd-50"]` |
-| `related` | Related but not blocking | `deps=["related:bd-45"]` |
-| `parent-child` | Sub-issue of epic | `deps=["parent-child:bd-10"]` |
+| `discovered-from` | Found while working on issue | `deps=["discovered-from:br-42"]` |
+| `blocks` | This blocks another | `deps=["blocks:br-50"]` |
+| `related` | Related but not blocking | `deps=["related:br-45"]` |
+| `parent-child` | Sub-issue of epic | `deps=["parent-child:br-10"]` |
 
 ---
 

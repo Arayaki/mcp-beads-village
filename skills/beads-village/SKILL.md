@@ -75,12 +75,12 @@ reserve(paths=["src/app.py"], mode="shared", region="function parse_args")
 
 **Side issue:**
 ```
-add(title="Bug in auth", desc="Found during bd-42", typ="bug", parent="bd-42")
+add(title="Bug in auth", desc="Found during br-42", typ="bug", parent="br-42")
 ```
 
 **Broadcast completion:**
 ```
-done(id="bd-10", msg="API endpoints ready")
+done(id="br-10", msg="API endpoints ready")
 msg(subj="API Ready", global=true, to="all")
 ```
 

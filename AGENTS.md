@@ -2,7 +2,7 @@
 
 AI agent guide for multi-agent task coordination via MCP.
 
-**Backend**: Works with `bd` (Go/Beads) and `br` (Rust/Beads Rust). Auto-detected: **br preferred** when both installed. Override: `BEADS_BACKEND=bd|br`.
+**Backend**: `br` ([beads_rust](https://github.com/Dicklesworthstone/beads_rust)).
 
 ---
 
@@ -51,7 +51,7 @@ What task should I work on?
 ```
 About to edit files?
 ├─ Yes → reservations() first
-│   ├─ No conflicts → reserve(paths=[...], reason="bd-xxx")
+│   ├─ No conflicts → reserve(paths=[...], reason="br-xxx")
 │   └─ Conflicts → WAIT or msg() the holder
 └─ Just reading → no reservation needed
 ```
@@ -106,7 +106,7 @@ Task done?
 - `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` → `{ok, id}` — Send message
   - Broadcast: `msg(subj="...", body="...", global=true, to="all")`
   - Direct: `msg(subj="...", to="agent-id", global=true)`
-  - Thread: `msg(subj="...", thread="bd-42")`
+  - Thread: `msg(subj="...", thread="br-42")`
 - `inbox(n?, unread?, global?, thread?)` → message list — Check messages
 - `search_messages(query, status?, limit?)` → search results — FTS5 search across subjects and bodies
 - `ack_message(id)` → `{acked, message_id}` — Acknowledge a message (auto-replies to sender)
@@ -117,7 +117,7 @@ Task done?
   - Check bv: `status(include_bv=true)`
 
 ### Maintenance
-- `sync()` → `{ok}` — Sync with git (bd: dolt push/pull, br: flush+import)
+- `sync()` → `{ok}` — Sync DB and JSONL (`br sync` flush + import)
 - `cleanup(days?)` → `{deleted}` — Remove old closed issues
 - `doctor()` → health report — Fix database issues
 
@@ -128,8 +128,7 @@ Task done?
 - `bv_priority(limit?)` — Priority recommendations
 - `bv_diff(since?, as_of?)` — Compare issue changes between revisions
 
-### br-Only Tools (requires beads_rust backend)
-These return error with install hint when `bd` is active:
+### Extra br Tools
 - `search(query, status?, label?, limit?)` — Full-text issue search
 - `stale(days?, status?)` — Find stale issues (default: 30 days)
 - `changelog(since?, since_tag?)` — Generate changelog from closed issues
@@ -137,7 +136,7 @@ These return error with install hint when `bd` is active:
 - `defer(ids, until?)` — Schedule issues for later
 - `undefer(ids)` — Make deferred issues ready again
 
-**Tool counts**: 23 core + 6 br-only = 29 max
+**Tool count**: 29
 
 ---
 
@@ -188,21 +187,21 @@ Teams group agents working on the same project. Created automatically on first `
 ### Standard Task
 ```python
 init()
-claim()  # → {"id":"bd-42", "t":"Add login", "p":1, "s":"in_progress"}
-reserve(paths=["src/auth.py"], reason="bd-42", ttl=600)
+claim()  # → {"id":"br-42", "t":"Add login", "p":1, "s":"in_progress"}
+reserve(paths=["src/auth.py"], reason="br-42", ttl=600)
 [implement]
-done(id="bd-42", msg="Implemented login with JWT tokens")
+done(id="br-42", msg="Implemented login with JWT tokens")
 # RESTART SESSION
 ```
 
 ### Side Issue Discovery
 ```python
-# While working on bd-42, find a bug
+# While working on br-42, find a bug
 add(title="Password validation missing",
-    desc="Found during bd-42. No min length check.",
-    typ="bug", pri=2, tags=["be"], parent="bd-42")
+    desc="Found during br-42. No min length check.",
+    typ="bug", pri=2, tags=["be"], parent="br-42")
 # Continue original task
-done(id="bd-42", msg="Login done. Filed bd-43 for validation.")
+done(id="br-42", msg="Login done. Filed br-43 for validation.")
 ```
 
 ### File Conflict Resolution
@@ -217,14 +216,14 @@ reservations()  # Check locks first
 init(team="proj", leader=true)
 add(title="Login API", tags=["be"])
 add(title="Login form", tags=["fe"])
-assign(id="bd-15", role="mobile")  # Explicit reassign
+assign(id="br-15", role="mobile")  # Explicit reassign
 msg(subj="Sprint started", body="Claim your tasks!", global=true, to="all")
 ```
 
 ### Cross-Workspace Coordination
 ```python
 # BE agent finishes work
-done(id="bd-10", msg="Login API ready")
+done(id="br-10", msg="Login API ready")
 msg(subj="Auth API Ready", body="POST /auth/login returns JWT", global=true, to="all")
 
 # FE agent picks up
@@ -235,7 +234,7 @@ claim()  # Gets FE task
 ### Blocked Task
 ```python
 claim()  # Get task, discover it's blocked
-add(title="Need schema update", desc="bd-42 blocked", typ="task", pri=1)
+add(title="Need schema update", desc="br-42 blocked", typ="task", pri=1)
 release()  # Free files
 claim()  # Work on something else
 ```
@@ -245,7 +244,7 @@ claim()  # Work on something else
 ## Error Recovery
 
 - `workspace not found` — Check path in init()
-- `bd/br CLI not found` — Install: `cargo install --git https://github.com/Dicklesworthstone/beads_rust` (preferred) or `pip install beads`
+- `br CLI not found` — Install: `cargo install --git https://github.com/Dicklesworthstone/beads_rust`
 - `no ready tasks` — `add()` to create or `ls()` to see all
 - `file reserved by agent-X` — Wait, `msg()` agent, or work elsewhere
 - `timeout` — `sync()` manually, check network
@@ -268,7 +267,7 @@ claim()  # Work on something else
 
 ## Response Fields
 
-- `id` — Issue ID ("bd-42")
+- `id` — Issue ID ("br-42")
 - `t` — Title
 - `p` — Priority (0-4)
 - `s` — Status (open/in_progress/closed)

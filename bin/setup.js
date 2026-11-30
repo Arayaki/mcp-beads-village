@@ -2,7 +2,7 @@
 /**
  * Beads Village Setup Wizard
  *
- * Interactive setup: install backend (br/bd), configure IDE (Claude Code/OpenCode),
+ * Interactive setup: install br (beads_rust), configure IDE (Claude Code/OpenCode),
  * install workflow skill, and initialize workspace.
  *
  * Usage: npx beads-village --setup
@@ -134,50 +134,28 @@ async function main() {
   const rl = createRL();
 
   try {
-    // ── Backend ──
-    const backend = await askChoice(rl, 'Which beads backend?', [
-      { label: 'br (Rust)', desc: 'Lightweight, fast, no CGO needed', value: 'br' },
-      { label: 'bd (Go)',   desc: 'Full-featured, needs CGO/C compiler', value: 'bd' },
-    ], 0);
+    // ── Backend (br / beads_rust) ──
+    const backend = 'br';
+    const cargoCmd = 'cargo install --git https://github.com/Dicklesworthstone/beads_rust.git';
+    const curlCmd = 'curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh" | bash';
 
     log('');
     if (commandExists(backend)) {
-      ok(`${backend} already installed`);
+      ok('br already installed');
     } else {
-      info(`Installing ${backend}...`);
-      if (backend === 'br') {
-        if (!isWindows) {
-          const result = run('curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh" | bash');
-          if (!result && commandExists('cargo')) {
-            info('curl install failed, trying cargo...');
-            run('cargo install --git https://github.com/Dicklesworthstone/beads_rust.git');
-          } else if (!result) {
-            warn('Auto-install failed. Install manually:');
-            log(`    curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh" | bash`);
-            log(`    OR: cargo install --git https://github.com/Dicklesworthstone/beads_rust.git`);
-          }
-        } else {
-          if (commandExists('cargo')) {
-            run('cargo install --git https://github.com/Dicklesworthstone/beads_rust.git');
-          } else {
-            warn('Please install br manually:');
-            log('    Install Rust from https://rustup.rs then run:');
-            log('    cargo install --git https://github.com/Dicklesworthstone/beads_rust.git');
-          }
-        }
-      } else {
-        const result = run('npm install -g @beads/bd');
-        if (!result && commandExists('go')) {
-          info('npm install failed, trying go install...');
-          run('go install github.com/steveyegge/beads/cmd/bd@latest');
-        } else if (!result) {
-          warn('Auto-install failed. Install manually:');
-          log('    npm install -g @beads/bd');
-          log('    OR: go install github.com/steveyegge/beads/cmd/bd@latest');
-        }
+      info('Installing br...');
+      const result = !isWindows && run(curlCmd);
+      if (!result && commandExists('cargo')) {
+        if (!isWindows) info('curl install failed, trying cargo...');
+        run(cargoCmd);
+      } else if (!result) {
+        warn('Auto-install failed. Install manually:');
+        if (!isWindows) log(`    ${curlCmd}`);
+        log('    Install Rust from https://rustup.rs then run:');
+        log(`    ${cargoCmd}`);
       }
       if (commandExists(backend)) {
-        ok(`${backend} installed successfully`);
+        ok('br installed successfully');
       }
     }
 

@@ -5,7 +5,7 @@
 
 Multi-agent MCP server for **task coordination** and **file locking** between AI agents.
 
-Combines [Beads](https://github.com/steveyegge/beads) (issue tracking) + built-in Agent Mail (messaging) to enable multiple agents to work on the same codebase without conflicts.
+Combines [Beads Rust](https://github.com/Dicklesworthstone/beads_rust) (`br`, issue tracking) + built-in Agent Mail (messaging) to enable multiple agents to work on the same codebase without conflicts.
 
 > 💡 **Note:** Messaging is built-in. No external mail server required. Inspired by [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail) concept.
 
@@ -25,7 +25,7 @@ npx beads-village --setup
 ```
 
 The setup wizard will:
-1. Install a beads backend (`br` or `bd`)
+1. Install `br` (beads_rust)
 2. Configure your IDE (Claude Code or OpenCode)
 3. Install the `beads-village` workflow skill
 4. Initialize your workspace
@@ -33,16 +33,11 @@ The setup wizard will:
 ### Manual Setup
 
 <details>
-<summary><strong>Install backend manually</strong></summary>
+<summary><strong>Install br manually</strong></summary>
 
 ```bash
-# Option A: Beads Rust (recommended)
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh" | bash
 # or: cargo install --git https://github.com/Dicklesworthstone/beads_rust.git
-
-# Option B: Beads Go
-npm install -g @beads/bd
-# or: go install github.com/steveyegge/beads/cmd/bd@latest
 ```
 
 </details>
@@ -288,12 +283,9 @@ status(include_bv=True)
         │               │                  │
         └───────────┬────┘─────────────────┘
                     ▼
-     ┌──────────────────────────────┐
-     │   CLI Backend (auto-detect)  │
-     │  ┌──────────┐ ┌───────────┐ │
-     │  │ bd (Go)  │ │ br (Rust) │ │
-     │  └──────────┘ └───────────┘ │
-     └──────────────────────────────┘
+          ┌──────────────────────┐
+          │  br (beads_rust) CLI │
+          └──────────────────────┘
 ```
 
 ---
@@ -326,7 +318,6 @@ status(include_bv=True)
 | `BEADS_AGENT` | `agent-{pid}` | Agent name |
 | `BEADS_WS` | Current dir | Workspace path |
 | `BEADS_TEAM` | `default` | Team name |
-| `BEADS_BACKEND` | auto-detect | Force backend: `bd` or `br` |
 
 ---
 
@@ -334,14 +325,13 @@ status(include_bv=True)
 
 | Issue | Solution |
 |-------|----------|
-| `bd: command not found` | `pip install beads` or use `br` alternative |
 | `br: command not found` | `cargo install --git https://github.com/Dicklesworthstone/beads_rust` |
 | MCP server not starting | Check Node.js 16+ |
 | Tools not appearing | Restart IDE after config |
 
 ```bash
 # Verify installation
-bd --version   # or: br --version
+br --version
 node --version
 npx beads-village --help
 ```
@@ -350,8 +340,8 @@ npx beads-village --help
 
 ## Links
 
-- [Beads CLI](https://github.com/steveyegge/beads) - Git-native issue tracker (Go)
-- [Beads Rust](https://github.com/Dicklesworthstone/beads_rust) - Alternative Rust implementation
+- [Beads Rust](https://github.com/Dicklesworthstone/beads_rust) - `br`, the issue tracker this server uses
+- [Beads](https://github.com/steveyegge/beads) - The original idea by Steve Yegge
 - [Beads Best Practices](https://steve-yegge.medium.com/beads-best-practices-2db636b9760c)
 - [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail) - Inspiration for messaging concept
 - [Model Context Protocol](https://modelcontextprotocol.io/)
@@ -370,10 +360,14 @@ npx beads-village --help
 - Notifications never get a response
 - `serverInfo.version` and the tool count in `instructions` now come from the code (were hardcoded `2.0` / `21`)
 
+**Breaking:**
+- Dropped the `bd` (Go) backend and `BEADS_BACKEND`. Only `br` (beads_rust) is supported
+- Dashboard now reads tasks with `br`
+
 **Fixes:**
 - `init` on `br` no longer falls through to a parent `.beads/` (e.g. `~/.beads`); the DB is pinned to the workspace
 - `init` no longer hides real errors that happen to contain the word "already"
-- `claim()` role filtering now works: bd and br return role tags as `labels`, not `tags`
+- `claim()` role filtering now works: br returns role tags as `labels`, not `tags`
 
 **Requirements:** Python 3.10+ (3.8 and 3.9 are end-of-life)
 

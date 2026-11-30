@@ -31,19 +31,12 @@ Complete setup instructions for all supported AI coding agents and IDEs.
 
 ### Required: Install Beads CLI
 
-You need either the Go (`bd`) or Rust (`br`) backend installed:
+Install `br` (beads_rust):
 
 ```bash
-# Option A: Beads Go (bd)
-pip install beads
-bd --version
-
-# Option B: Beads Rust (br)
 cargo install --git https://github.com/Dicklesworthstone/beads_rust
 br --version
 ```
-
-> The backend is auto-detected at runtime. Set `BEADS_BACKEND=bd` or `BEADS_BACKEND=br` to override.
 
 ### System Requirements
 
@@ -446,7 +439,6 @@ pip install aider-mcp-server
 
 | Issue | Solution |
 |-------|----------|
-| `bd: command not found` | Install Beads Go CLI: `pip install beads` or use `br` alternative |
 | `br: command not found` | Install Beads Rust CLI: `cargo install --git https://github.com/Dicklesworthstone/beads_rust` |
 | MCP server not starting | Check Node.js 16+ installed |
 | Tools not appearing | Restart IDE after config changes |
@@ -456,9 +448,8 @@ pip install aider-mcp-server
 ### Verify Installation
 
 ```bash
-# Check Beads CLI (either one)
-bd --version   # Go backend
-br --version   # Rust backend
+# Check br
+br --version
 
 # Check Node.js
 node --version
