@@ -131,9 +131,14 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
      `~/.beads/config.yaml` (same trust as the environment; the pins above beat them
      for `no_db`, `claim_exclusive`, `actor`; `sync.*`, `lock_timeout` and the id keys
      from there still apply), the database's own config table, and a person running
-     `br` by hand. The config check reads the file, then br reads it again: a
-     rewrite in between is not seen until the next call (the pins and `--no-auto-import`
-     still hold).
+     `br` by hand. br reads a private copy of the bytes that were hashed, so a rewrite of
+     the repo's file during the check cannot give other content a verdict; br's own
+     later read can still differ from the check, and the pins and `--no-auto-import`
+     hold then. A failed br run is never cached. `issue_prefix` must be letters, digits,
+     `_`, `.` or `-` (at most 31, no leading symbol). Every br process is started with
+     the absolute path of the trusted `br` (`executable=`), so an all-relative `PATH`
+     cannot run `./br` from the repo. `bv` children get the scrubbed environment.
+     Residual: `bv` tools do not call `workspace_error` (read-only Go tool).
 11. **Never run what the repo ships.** No binary under the workspace is
    executed (`bv` comes from PATH or an explicit env var set by the client), and the launcher must not put
    the workspace first on `sys.path`.

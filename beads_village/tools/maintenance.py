@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import subprocess
 from datetime import datetime, timedelta
 from typing import List
@@ -10,7 +11,7 @@ from .. import state as _state
 from ..state import AGENT, S
 from ..agent_registry import get_registry, safe_heartbeat
 from ..helpers import j
-from ..cli_backend import FLUSH_HINT, UNSAFE_HINT, _json_error_message, _without_br_advice, error_hint, trusted_env
+from ..cli_backend import FLUSH_HINT, UNSAFE_HINT, require_br, _json_error_message, _without_br_advice, error_hint, trusted_env
 from .lifecycle import _get_backend, br
 from .reservations import cleanup_expired_reservations, get_active_reservations
 
@@ -176,7 +177,7 @@ async def tool_doctor(args: dict) -> str:
         timeout=REPAIR_TIMEOUT if repair else 30.0, unwrap=False, report_nonzero=True,
     )
     if isinstance(r, dict) and r.get("error"):
-        return j({"ok": 0, "error": r["error"], **({"hint": UNSAFE_HINT} if error_hint(r, "") else {})})
+        return j({"ok": 0, "error": r["error"], **({"hint": error_hint(r, "")} if error_hint(r, "") else {})})
     if verbose or (isinstance(r, dict) and "output" in r):
         return j(r)
     out = _compact_doctor(r)
@@ -200,11 +201,11 @@ def _compact_sync(cmd: list, out: str) -> dict:
 
 def _flush_refused(msg: str) -> bool:
     """br refuses an export that would overwrite a JSONL holding rows the database lacks."""
-    return "refusing full export" in msg or "Refusing to export stale database" in msg
+    return bool(re.search(r"(?i)refus\w*\b.*\b(export|flush)", msg))
 
 
 def _run_sync(backend, cmd: list):
-    return subprocess.run(cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env(backend.actor))
+    return subprocess.run(cmd, executable=require_br(), capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env(backend.actor))
 
 
 async def tool_sync(args: dict) -> str:

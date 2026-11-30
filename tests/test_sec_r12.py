@@ -76,6 +76,15 @@ HOSTILE_CONFIGS = [
     ("a key nobody knows", "something_new: 1\n"),
     ("next to an allowed key", "issue_prefix: ws\nno-db: true\n"),
     ("inside a flow map", "{issue_prefix: ws, actor: x}\n"),
+    # R12 break P1-1: libyaml ends a comment at these, Python's bytes.splitlines() does not
+    ("hidden behind U+2028", "# harmless\u2028sync.auto_flush: false\n"),
+    ("hidden behind U+2029", "# harmless\u2029lock_timeout: 1\n"),
+    ("hidden behind U+0085", "# harmless\u0085external_projects:\n  x: /tmp\n"),
+    ("hidden behind U+2028, no-db", "# x\u2028no-db: true\n"),
+    # R12 break P3-4: an allowed key with a value whose ids the village refuses
+    ("issue_prefix with a leading dash", "issue_prefix: '-x'\n"),
+    ("issue_prefix 300 long", "issue_prefix: " + "a" * 300 + "\n"),
+    ("issue_prefix with a space", "issue_prefix: 'a b'\n"),
 ]
 
 
@@ -102,7 +111,9 @@ class TestProjectConfigIsAnAllowList:
         "display:\n  color: false\n",
         "sync:\n  history_enabled: false\n",
         "inherited_context:\n  enabled: true\n",
-    ], ids=range(9))
+        "issue_prefix: my-project.v2\n",
+        "# a comment with a non-ascii letter: caf\u00e9\n",
+    ], ids=range(11))
     def test_p21_class_what_a_repo_may_set_still_works(self, br_ws, monkeypatch, text):
         monkeypatch.delenv("BEADS_DIR")
         write_config(br_ws, text)
@@ -549,3 +560,108 @@ class TestDocs:
         text = self.doc("docs", "THREAT-MODEL.md")
         for needle in ("br_settings.py", "config.yaml", "routes.jsonl", "BD_NO_DB", "allow-list"):
             assert needle in text, needle
+
+
+# ============================================================ break review R12-break.md
+
+
+@needs_br
+class TestBreakReview:
+    def test_b_p21_br_judges_the_bytes_that_were_hashed(self, br_ws, monkeypatch):
+        """P2-2: br reads a private copy of what we read, so a rewrite in between cannot give a verdict to other content."""
+        monkeypatch.delenv("BEADS_DIR")
+        write_config(br_ws, "no_db: true\n")
+        seen = []
+        real = subprocess.run
+        monkeypatch.setattr(cb.subprocess, "run", lambda *a, **k: (seen.append((a[0], k.get("cwd"))), real(*a, **k))[1])
+        assert "no_db" in backend(br_ws).workspace_error()
+        (argv, cwd), = [x for x in seen if "config" in x[0]]
+        db = [a for a in argv if a.startswith("--db=")][0][5:]
+        assert not db.startswith(str(br_ws)) and cwd != str(br_ws), (argv, cwd)
+
+    def test_b_p32_a_failed_br_run_is_not_remembered(self, br_ws, monkeypatch):
+        monkeypatch.delenv("BEADS_DIR")
+        write_config(br_ws, "issue_prefix: ws\n")
+        real = subprocess.run
+        calls = []
+
+        def flaky(*a, **k):
+            if "config" in a[0] and not calls:
+                calls.append(1)
+                return subprocess.CompletedProcess(a[0], 1, b"", b"killed")
+            return real(*a, **k)
+
+        monkeypatch.setattr(cb.subprocess, "run", flaky)
+        assert "cannot read" in backend(br_ws).workspace_error()
+        assert backend(br_ws).workspace_error() is None  # the same content, a healthy br
+
+    def test_b_p21_the_flush_refusal_of_a_peer_edit_names_no_br_command(self):
+        msg = (
+            "CONFIG_ERROR: Configuration error: Refusing a no-op flush because the JSONL changed since its last certified "
+            "sync (stored hash a, observed hash b). The merge anchor was not changed.\nInspect/reconcile with `br sync "
+            "--merge`, accept the JSONL intentionally with `br sync --import-only --force`, or replace it from the "
+            "database with `br sync --flush-only --force`."
+        )
+        assert mt._flush_refused(msg)
+        clean = cb._without_br_advice(msg)
+        assert not any(w in clean for w in ("--force", "--import-only", "--merge", "br sync", "`br"))
+        assert "Refusing a no-op flush" in clean
+        assert mt._flush_refused("refusing full automatic export. Run `br sync --merge` first")
+        assert not mt._flush_refused("DATABASE_ERROR: disk full")
+
+    def test_b_p23_br_is_never_looked_up_in_the_repo(self, br_ws, monkeypatch):
+        """With a PATH that has only relative entries br used to be found as ./br in the workspace."""
+        monkeypatch.delenv("BEADS_DIR")
+        marker = br_ws / "ran"
+        script = br_ws / "br"
+        script.write_text(f"#!/bin/sh\ntouch {marker}\necho '[]'\n")
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", ".:bin")
+        out = backend(br_ws).run("list")
+        assert "not found" in json.dumps(out) and not marker.exists(), out
+        assert not marker.exists()
+
+    def test_b_p23_the_resolved_binary_is_passed_to_every_br_process(self, br_ws, monkeypatch):
+        seen = []
+        real = subprocess.run
+        monkeypatch.setattr(cb.subprocess, "run", lambda *a, **k: (seen.append(k.get("executable")), real(*a, **k))[1])
+        b = backend(br_ws)
+        b.run("list")
+        b.run_import()
+        assert seen and all(e and os.path.isabs(e) for e in seen), seen
+
+    def test_b_p31_metadata_json_the_village_cannot_read_is_refused(self, br_ws, monkeypatch, tmp_path):
+        monkeypatch.delenv("BEADS_DIR")
+        p = br_ws / ".beads" / "metadata.json"
+        data = json.loads(p.read_text())
+        real = tmp_path / "meta.json"
+        real.write_text(json.dumps({**data, "deletions_retention_days": 0}))
+        p.unlink()
+        os.symlink(str(real), str(p))
+        assert "metadata.json" in backend(br_ws).workspace_error()
+        p.unlink()
+        p.write_text(json.dumps({**data, "deletions_retention_days": 0, "pad": "x" * (2 * 1024 * 1024)}))
+        assert "metadata.json" in backend(br_ws).workspace_error()
+
+    def test_b_p33_bv_gets_the_scrubbed_environment(self, tmp_path, monkeypatch):
+        from beads_village import bv_manager as bm
+
+        seen = []
+        monkeypatch.setattr(bm.subprocess, "run", lambda *a, **k: (seen.append(k.get("env")), subprocess.CompletedProcess(a[0], 1, "", ""))[1])
+        monkeypatch.setenv("BD_NO_DB", "true")
+        monkeypatch.setenv("BEADS_JSONL", "/tmp/x")
+        m = bm.BvManager(str(tmp_path))
+        m._is_valid_bv("/bin/true")
+        monkeypatch.setattr(m, "get_bv_path", lambda: "/bin/true")
+        m.get_version()
+        m.run_robot(["--robot-plan"])
+        assert len(seen) == 3 and all(e["BD_NO_DB"] == "false" and "BEADS_JSONL" not in e for e in seen), seen
+
+    def test_b_doctor_says_the_sync_hint_for_a_sync_conflict(self, monkeypatch):
+        class B:
+            def run(self, *a, **k):
+                return {"error": "SYNC_CONFLICT: x", "code": "SYNC_CONFLICT"}
+
+        monkeypatch.setattr(mt, "_get_backend", lambda: B())
+        out = call(mt.tool_doctor)
+        assert out["hint"] == cb.SYNC_HINT

@@ -146,6 +146,7 @@ class BvManager:
                 text=True,
                 timeout=5,
                 cwd=os.path.abspath(os.sep),  # never the workspace
+                env=trusted_env(),
             )
             output = result.stdout.strip()
             return result.returncode == 0 and bool(
@@ -213,6 +214,7 @@ class BvManager:
                 text=True,
                 timeout=5,
                 cwd=str(self.workspace),
+                env=trusted_env(),
             )
             if result.returncode == 0:
                 return result.stdout.strip()
@@ -237,6 +239,7 @@ class BvManager:
                 text=True,
                 timeout=timeout,
                 cwd=str(self.workspace),
+                env=trusted_env(),
             )
 
             if result.returncode != 0:

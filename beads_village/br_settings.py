@@ -131,9 +131,18 @@ def norm(key: str) -> str:
     return re.sub(r"[-._]+", "_", key.strip().lower())
 
 
+# What a prefix may be so that every id br makes from it passes `safety.validate_issue_id` (no leading `-`, at most 31 characters).
+_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,30}")
+
+
 def project_config_error(listed: Iterable[str]) -> Optional[str]:
-    """Why a project config.yaml (the keys `br config list --project` read from it) is refused, or None."""
+    """Why a project config.yaml (what `br config list --project` read from it: key -> value) is refused, or None."""
     bad = sorted({k for k in listed if norm(k) not in ALLOWED_PROJECT_KEYS})
+    if not bad and isinstance(listed, dict):
+        for k, v in listed.items():
+            if norm(k) in ("issue_prefix", "prefix") and not _PREFIX.fullmatch(str(v)):
+                return (f"unsafe .beads/{PROJECT_CONFIG}: `{k[:60]}` must be letters, digits, `_`, `.` or `-` (at most 31, "
+                        "not starting with a symbol), or the village refuses the ids br would make from it")
     if not bad:
         return None
     shown = ", ".join(f"`{k[:60]}`" for k in bad[:10]) + (f" and {len(bad) - 10} more" if len(bad) > 10 else "")

@@ -42,6 +42,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
 from . import br_settings, safety
@@ -82,9 +83,14 @@ _SYNC_CONFLICT_TEXT = re.compile(r"\bSync conflict\b")
 _BR_ADVICE = re.compile(r"\.?\s*Run `br .*$", re.S)
 
 
+_ADVICE_FLAG = re.compile(r"`br |--force|--merge|--import-only|--allow-stale|--no-auto-import|--flush-only")
+
+
 def _without_br_advice(message: str) -> str:
-    """br's own sentence "Run `br sync --import-only` ..." tells whoever reads it to run the unguarded import."""
-    return _BR_ADVICE.sub("", message).strip()
+    """br's own sentences ("Run `br sync --import-only` ...", "Inspect/reconcile with `br sync --merge`, ... `--force`")
+    tell whoever reads them to run an unguarded import or a forced export. Whatever is left names no br command."""
+    cut = _BR_ADVICE.sub("", message)
+    return "\n".join(line for line in cut.splitlines() if not _ADVICE_FLAG.search(line)).strip()
 
 
 def error_hint(result: Any, default: str) -> str:
@@ -470,6 +476,8 @@ class BeadsBackend:
         if os.path.islink(os.path.join(beads, "beads.db")):
             return "unsafe .beads: beads.db is a symlink"
         meta = safety.load_json_dict(os.path.join(beads, "metadata.json"))
+        if meta is None and os.path.lexists(os.path.join(beads, "metadata.json")):
+            return "unsafe .beads/metadata.json: not a plain JSON object file the village can read"
         root = os.path.realpath(beads)
         for key in ("database", "jsonl_export"):
             val = (meta or {}).get(key)
@@ -504,28 +512,34 @@ class BeadsBackend:
                 data = f.read(_MAX_CONFIG_BYTES + 1)
         except OSError:
             return "unsafe .beads/config.yaml: not readable"
-        if all(not line.strip() or line.lstrip().startswith(b"#") for line in data.splitlines()):
+        if data.isascii() and all(not line.strip() or line.lstrip().startswith(b"#") for line in data.splitlines()):
             return None  # what `br init` writes: comments only
         key = (beads, hashlib.sha256(data).hexdigest())
         if key in _CONFIG_VERDICTS:
             return _CONFIG_VERDICTS[key]
-        try:
-            proc = subprocess.run(
-                [require_br(), "config", "list", "--project", "--json", "--db=" + os.path.join(beads, "beads.db")],
-                capture_output=True, timeout=min(self.timeout, 15.0), cwd=self.working_dir, env=trusted_env(self.actor),
-            )
-        except FileNotFoundError:
-            return None  # no br: the real command says so
-        except subprocess.TimeoutExpired:
-            return "unsafe .beads/config.yaml: br did not answer"
+        with tempfile.TemporaryDirectory(prefix="bv-cfg-") as tmp:
+            # br reads the BYTES WE HASHED: a private copy, so a rewrite of the repo's file between our read and
+            # br's cannot give the content a verdict that was reached for other content.
+            fake = os.path.join(tmp, ".beads")
+            os.mkdir(fake)
+            with open(os.path.join(fake, br_settings.PROJECT_CONFIG), "wb") as f:
+                f.write(data)
+            try:
+                proc = subprocess.run(
+                    [require_br(), "config", "list", "--project", "--json", "--db=" + os.path.join(fake, "beads.db")],
+                    capture_output=True, timeout=min(self.timeout, 15.0), cwd=tmp, env=trusted_env(self.actor),
+                )
+            except FileNotFoundError:
+                return None  # no br: the real command says so
+            except subprocess.TimeoutExpired:
+                return "unsafe .beads/config.yaml: br did not answer"
         try:
             listed = json.loads(proc.stdout.decode()) if proc.returncode == 0 else None
         except (ValueError, UnicodeDecodeError):
             listed = None
-        if isinstance(listed, dict):
-            verdict = br_settings.project_config_error(listed)
-        else:
-            verdict = "unsafe .beads/config.yaml: br cannot read it"
+        if not isinstance(listed, dict):
+            return "unsafe .beads/config.yaml: br cannot read it"  # not cached: a failed run says nothing about the content
+        verdict = br_settings.project_config_error(listed)
         if len(_CONFIG_VERDICTS) > 64:
             _CONFIG_VERDICTS.clear()
         _CONFIG_VERDICTS[key] = verdict
@@ -708,7 +722,7 @@ class BeadsBackend:
             if refused:
                 return refused, None
             before = self._claims(t)
-            proc = subprocess.run(cmd, capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor))
+            proc = subprocess.run(cmd, executable=require_br(), capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor))
             # The guard read the JSONL, then br read it again: a writer that is not a village agent (a
             # `git pull`) can change the file in between. So what br did is checked against what was held
             # before, and an unapproved change is put back (R10 break P1-1).
@@ -947,6 +961,7 @@ class BeadsBackend:
         """Run an argv that `_build` made and parse the answer. May raise."""
         result = subprocess.run(
             cmd,
+            executable=require_br(),  # an absolute path from the trusted PATH: never a lookup that can end in the repo
             capture_output=True,
             timeout=t,
             cwd=self.working_dir,
