@@ -105,6 +105,13 @@ def trusted_dirs(path_value: str, roots: Iterable[str] = (), home: str = "", win
     return [d for d in dirs if _trusted(d, repo, windows)]
 
 
+def _cwd() -> str:
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""
+
+
 def _home() -> str:
     return os.path.expanduser("~")
 
@@ -134,6 +141,20 @@ def trusted_dir(directory: str, workspace: Optional[str] = None) -> bool:
     return _trusted(directory, _repo_roots(repo_roots_now([workspace]), _home(), windows), windows)
 
 
+def trusted_file(path: str, workspace: Optional[str] = None) -> bool:
+    """True if the program file `path` passes the rule: in a trusted directory, and, when it is a link, the link
+    leads to a trusted directory too. For a program named by an environment variable or a fixed place (`BEADS_BV`,
+    `~/go/bin`), the same test `find_all` makes for a PATH hit (R15 P3-5)."""
+    windows = _is_windows(None)
+    repo = _repo_roots(repo_roots_now([workspace]), _home(), windows)
+    return _trusted(os.path.dirname(path), repo, windows) and _link_ok(path, repo, windows)
+
+
+def _link_ok(p: str, repo: List[str], windows: bool) -> bool:
+    """A link in a trusted directory that leads into the repo is the repo's program (R14 break P3-4)."""
+    return not os.path.islink(p) or _trusted(os.path.dirname(os.path.realpath(p)), repo, windows)
+
+
 def _candidates(name: str, windows: bool, environ) -> List[str]:
     if not windows:
         return [name]
@@ -157,12 +178,44 @@ def find_all(name: str, environ=None, workspace: Optional[str] = None, dirs: Opt
             p = os.path.join(d, c)
             if not (os.path.isfile(p) and (windows or os.access(p, os.X_OK))):
                 continue
-            # a link in a trusted directory that leads into the repo is the repo's program (R14 break P3-4)
-            if os.path.islink(p) and not _trusted(os.path.dirname(os.path.realpath(p)), repo, windows):
+            if not _link_ok(p, repo, windows):
                 continue
             found.append(p)
             break
     return found
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "?", text)
+
+
+def why_missing(name: str, environ=None, workspace: Optional[str] = None) -> str:
+    """"" when no PATH entry the rule dropped holds an executable `name`. Else one sentence: where it is and why it
+    is not used. A client started with a CWD that holds the tools (`/usr`, `/opt/homebrew`) loses all of them, and
+    "not found" alone sends the user to install what is already there (R15 P3-4). The rule is not weakened."""
+    from . import state
+
+    environ = os.environ if environ is None else environ
+    if not name or os.sep in name or (os.altsep and os.altsep in name):
+        return ""
+    windows = os.name == "nt"
+    kept = set(trusted_dirs(environ.get("PATH", ""), repo_roots_now([workspace]), _home(), windows))
+    where = [("the current directory", _cwd()), ("the workspace", os.environ.get("BEADS_WS", "")),
+             ("the workspace", getattr(state, "WS", "")), ("the workspace", workspace or "")]
+    for d in environ.get("PATH", "").split(";" if windows else ":"):
+        d = d.strip('"') if windows else d
+        if d in kept or not _is_absolute(d, windows):
+            continue
+        if not any(os.path.isfile(os.path.join(d, c)) and (windows or os.access(os.path.join(d, c), os.X_OK)) for c in _candidates(name, windows, environ)):
+            continue
+        spelled = (_norm(d, windows), _real(d, windows))
+        for label, root in where:
+            if root and any(_inside(x, r, windows) for r in _repo_roots([root], _home(), windows) for x in spelled):
+                return (f"`{name}` is in `{_plain(d)}` on PATH, which is inside {label} `{_plain(root)}`, and a program inside the "
+                        "directory being served is never run. Start the client from the project folder, not from a directory that holds your tools.")
+        if any(_NODE_BIN.search(x) for x in spelled):
+            return f"`{name}` is in `{_plain(d)}` on PATH, a node_modules/.bin directory, and the programs a repo ships are never run."
+    return ""
 
 
 def find(name: str, environ=None, workspace: Optional[str] = None, dirs: Optional[List[str]] = None) -> Optional[str]:

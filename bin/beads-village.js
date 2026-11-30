@@ -15,7 +15,7 @@
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
-const { findPython, safePythonPath, trustedEnv } = require('./lib/exec.js');
+const { findPython, safePythonPath, trustedEnv, whyMissing } = require('./lib/exec.js');
 
 // Handle --setup flag: run interactive setup wizard instead of MCP server
 if (process.argv.includes('--setup')) {
@@ -35,6 +35,9 @@ const python = findPython({ cwd: packageRoot });
 
 if (!python) {
     console.error('Error: Python 3.10+ not found on PATH. Please install it');
+    // a client started with a CWD that holds python: say which directory and why it was not used
+    const why = whyMissing(process.platform === 'win32' ? ['python', 'python3', 'py'] : ['python3', 'python'], process.env, process.platform, { roots: [process.env.BEADS_WS] });
+    if (why) console.error('  ' + why);
     console.error('  Windows: https://www.python.org/downloads/');
     console.error('  macOS:   brew install python3');
     console.error('  Linux:   apt install python3 / yum install python3');

@@ -225,19 +225,16 @@ class TestEveryWriteToolCarriesTheWarn:
         assert out["ok"] == 1 and "warn" not in out
 
     def test_p32_assign_carries_the_warn(self, monkeypatch):
+        monkeypatch.setattr(iss.S, "is_leader", True)
+
         async def fake(*a, **k):
-            return [{"id": "x-1", "title": "T"}] if a[0] == "show" else cb._Warned([{"id": "x-1"}])
-
-        def with_warn(*a, **k):
-            return fake(*a, **k)
-
-        async def fake2(*a, **k):
-            r = await fake(*a, **k)
-            if a[0] == "update":
-                r.warn = WARN
+            if a[0] == "show":
+                return [{"id": "x-1", "title": "T"}]
+            r = cb._Warned([{"id": "x-1"}])
+            r.warn = WARN
             return r
 
-        with patch.object(iss, "br", side_effect=fake2), patch.object(iss, "send_msg", AsyncMock()):
+        with patch.object(iss, "br", side_effect=fake), patch.object(iss, "send_msg", AsyncMock()):
             out = call(iss.tool_assign, id="x-1", role="fe")
         assert out["ok"] == 1 and WARN in out["warn"], out
 
@@ -383,27 +380,33 @@ class TestTheRenameThresholdIsTrue:
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
         return first
 
-    def test_p33_rows_under_the_threshold_pass_the_check_and_are_named_by_the_flush(self, br_ws, agent, monkeypatch):
+    # br previews at most 50 ids of a plan: only with more rows than that does the check read every JSONL row itself,
+    # and then it spends about two `show` calls per renamed row (`_SHOW_CALLS_MAX`).
+    def test_p33_70_renamed_rows_pass_the_check_and_the_flush_names_them(self, br_ws, agent, monkeypatch):
         """was: 55 renamed rows were already refused at the import step, not the 'about 150' of the docs."""
-        monkeypatch.setattr(cb, "_SHOW_CALLS_MAX", 300)
         first = self.bulk(br_ws, 70)
         out = call(mt.tool_sync)
-        step = out["results"][0]
-        assert "renamed in bulk" not in json.dumps(out) and step["ok"] is True, out
+        assert "renamed in bulk" not in json.dumps(out) and out["results"][0]["ok"] is True, out
         assert held(br_ws, first)[0] == "agent-victim"
 
-    def test_p33_rows_over_the_threshold_are_refused_with_ids_and_the_owner_is_kept(self, br_ws, agent, monkeypatch):
-        monkeypatch.setattr(cb, "_SHOW_CALLS_MAX", 60)  # (60 - 20) / 2 = 20 rows
-        first = self.bulk(br_ws, 45)
+    def test_p33_the_limit_is_about_half_the_call_budget(self, br_ws, agent, monkeypatch):
+        monkeypatch.setattr(cb, "_SHOW_CALLS_MAX", 130)  # about 65 rows
+        first = self.bulk(br_ws, 60)
+        out = call(mt.tool_sync)
+        assert out["results"][0]["ok"] is True, out
+        assert held(br_ws, first)[0] == "agent-victim"
+
+    def test_p33_rows_over_the_limit_are_refused_with_ids_and_the_owner_is_kept(self, br_ws, agent, monkeypatch):
+        monkeypatch.setattr(cb, "_SHOW_CALLS_MAX", 130)
+        first = self.bulk(br_ws, 80)
         out = call(mt.tool_sync)
         step = out["results"][0]
         assert step["ok"] is False and "renamed in bulk" in step["err"] and 0 < len(step["ids"]) <= 20, out
         assert held(br_ws, first)[0] == "agent-victim"
 
     def test_p33_the_doc_number_is_the_one_the_code_gives(self):
-        rows = (cb._SHOW_CALLS_MAX - 20) // 2
         text = " ".join(doc("docs", "THREAT-MODEL.md").split())
-        assert f"about {rows} rows" in text, rows
+        assert f"about {cb._SHOW_CALLS_MAX // 2} rows" in text, cb._SHOW_CALLS_MAX
 
 
 class TestUncSentence:
@@ -523,7 +526,7 @@ class TestBvCandidatesUseTheLinkRule:
             os.symlink(str(cwd / "bv"), str(base / "bin" / "bv"))
         monkeypatch.setenv("GOPATH", str(tmp_path / "gp"))
         got = BvManager(str(ws))._candidates()
-        assert not [c for c in got if c.endswith("/bin/bv")], got
+        assert not [c for c in got if c.startswith(str(tmp_path / "gp")) or c.startswith(str(tmp_path / "home" / "go"))], got
 
     def test_p35_a_real_file_in_a_trusted_dir_is_still_a_candidate(self, env, monkeypatch):
         cwd, ws, good = env

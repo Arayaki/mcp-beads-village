@@ -157,10 +157,10 @@ class BvManager:
             return False
 
     def _trusted(self, path: str) -> bool:
-        """Absolute, and in a directory the one rule of programs.py allows (not in the workspace or the CWD,
-        not a node_modules/.bin, after resolving symlinks)."""
-        return os.path.isabs(path) and not _inside(path, str(self.workspace)) and programs.trusted_dir(
-            os.path.dirname(path), str(self.workspace))
+        """Absolute, and the one rule of programs.py allows it: a directory that is not the workspace or the CWD, not a
+        node_modules/.bin, after resolving symlinks, and a link there must not lead into the repo (the test `find_all`
+        makes for a PATH hit, R15 P3-5)."""
+        return os.path.isabs(path) and not _inside(path, str(self.workspace)) and programs.trusted_file(path, str(self.workspace))
 
     def _candidates(self) -> List[str]:
         """Places a bv binary may come from, best first. None is in the repo."""

@@ -13,7 +13,7 @@ from typing import Optional
 
 from .. import state as _state
 from ..agent_registry import get_registry
-from ..cli_backend import error_hint
+from ..cli_backend import attach_warn, error_hint
 from ..helpers import j
 from ..state import AGENT, S
 from .lifecycle import br
@@ -183,11 +183,14 @@ async def tool_reclaim(args: dict) -> str:
     )
 
     return j(
-        {
-            "ok": 1,
-            "id": issue_id,
-            "from": previous,
-            "s": "in_progress",
-            "hint": "Claim is yours now. Use 'reserve' before editing files.",
-        }
+        attach_warn(
+            {
+                "ok": 1,
+                "id": issue_id,
+                "from": previous,
+                "s": "in_progress",
+                "hint": "Claim is yours now. Use 'reserve' before editing files.",
+            },
+            r,
+        )
     )

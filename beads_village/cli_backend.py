@@ -245,11 +245,17 @@ def _has_flag(cmd: List[str], prefix: str) -> bool:
     return any(t.startswith(prefix) for t in cmd[:end])
 
 
+def missing_hint(workspace: Optional[str] = None) -> str:
+    """What to do about a `br` that was not found: the install line, and first, when a `br` sits on the PATH in a
+    directory the rule dropped (inside the CWD or the workspace, R15 P3-4), which one and why."""
+    return f"{programs.why_missing(BINARY, workspace=workspace)} {INSTALL_HINT}".strip()
+
+
 def require_br(workspace: Optional[str] = None) -> str:
     """Return the br path (found by `programs.find`), or raise FileNotFoundError with an install hint."""
     path = programs.find(BINARY, workspace=workspace)
     if not path:
-        raise FileNotFoundError(f"br CLI not found. {INSTALL_HINT}")
+        raise FileNotFoundError(f"br CLI not found. {missing_hint(workspace)}")
     return path
 
 
@@ -313,10 +319,24 @@ def warn_of(reply: Any) -> str:
     return (reply.get("warn", "") if isinstance(reply, dict) else getattr(reply, "warn", "")) or ""
 
 
+def attach_warn(reply: dict, *results: Any, extra: Any = (), note: str = "") -> dict:
+    """Put the export warning of the write results on a tool's `reply`: the one way every write tool tells its
+    caller "saved in the database, not yet in the JSONL" (R16 P3-2). `extra` are the tool's own warnings (a lost
+    link), `note` is said after them. Each text once; no warning, no key."""
+    texts = [t for t in dict.fromkeys([*(warn_of(r) for r in results), *extra]) if t]
+    if texts:
+        reply["warn"] = " ".join([*texts, note] if note else texts)
+    return reply
+
+
+_NO_TEXT = "br refused the command and its message cannot be shown"
+
+
 def _plain(message: Any, limit: int = 300) -> str:
     """br's text with no advice that names a br command, no control character, at most `limit` characters.
-    It may repeat a value a peer controls (an id in a JSONL row), so it is never shown whole (R14 break P3-8)."""
-    text = _CONTROL.sub(" ", _without_br_advice(str(message)))
+    It may repeat a value a peer controls (an id in a JSONL row), so it is never shown whole (R14 break P3-8).
+    Never empty: a message that was all advice would read as no error at all (R15 P3-1)."""
+    text = _CONTROL.sub(" ", _without_br_advice(str(message))).strip() or _NO_TEXT
     return text if len(text) <= limit else text[:limit] + "..."
 
 
@@ -765,9 +785,9 @@ class BeadsBackend:
         except subprocess.TimeoutExpired:
             return {"error": "timeout"}
         except FileNotFoundError:
-            return {"error": f"br CLI not found. {INSTALL_HINT}"}
+            return {"error": f"br CLI not found. {missing_hint(self.working_dir)}"}
         except Exception as e:
-            return {"error": str(e)[:100]}
+            return {"error": str(e)[:100] or type(e).__name__}  # never empty: callers test the reply, an empty error reads as none
 
     def _written(self, key: Tuple[str, ...], cmd: List[str], t: float, unwrap: bool, report_nonzero: bool) -> Any:
         """Run a write, then export it (`_export`) when the write was sent with `--no-auto-flush`."""
@@ -779,15 +799,17 @@ class BeadsBackend:
         `sync --flush-only`. A refusal or a failure (the JSONL holds changes this database has not imported, a
         timeout, a full disk) does not undo the write: a dict reply gets a `warn` and the next `sync()` imports
         first, then exports. A list reply (update) carries it as `.warn` (`warn_of`)."""
-        if isinstance(written, dict) and written.get("error"):
+        if isinstance(written, dict) and "error" in written:
             return written
         try:
             out = self._exec(self._build("sync", "--flush-only")[1], t, False, False)
         except Exception as e:  # the write is saved: a timeout here must not read as a failed write
             out = {"error": f"the export failed: {type(e).__name__}"}
-        if isinstance(out, dict) and out.get("error"):
-            why = _without_br_advice(str(out["error"]).split("\nHint:")[0]).splitlines()
-            warn = (f"Saved in the database, not yet in .beads/issues.jsonl: {why[0][:200] if why else 'the export failed'}. "
+        # A failed export is the key `error` (or a `code`), not a text that is not empty: br's message can be
+        # all advice (a hostile id in it) and still be a refusal (R15 P3-1).
+        if isinstance(out, dict) and ("error" in out or out.get("code")):
+            why = _plain(str(out.get("error", "")).split("\nHint:")[0], 200)
+            warn = (f"Saved in the database, not yet in .beads/issues.jsonl: {why}. "
                     "Call sync() to import the JSONL and export.")
             if isinstance(written, dict):
                 return {**written, "warn": warn}
@@ -850,6 +872,19 @@ class BeadsBackend:
                 return broken, proc
             return None, proc
 
+    @staticmethod
+    def _not_in_database(out: Any, ids: List[str]) -> bool:
+        """True when br's answer to `show --allow-stale <ids>` says an id is not in the database: ISSUE_NOT_FOUND, or,
+        for a row only the JSONL has (a renamed id), SYNC_CONFLICT "<id> exists in JSONL but is not addressable in
+        SQLite" (R15 P3-3). That second text must name one of the ids asked for: a divergence about another row, or
+        any other conflict, is not an answer and fails closed."""
+        if not isinstance(out, dict):
+            return False
+        if out.get("code") == "ISSUE_NOT_FOUND":
+            return True
+        msg = str(out.get("error", ""))
+        return out.get("code") == "SYNC_CONFLICT" and "is not addressable in SQLite" in msg and any(f"issue {i} exists in JSONL" in msg for i in ids)
+
     def _show_existing(self, ids: List[str], t: float, budget: Optional[List[int]] = None) -> Optional[List[dict]]:
         """`show --allow-stale` for ids, tolerating ids that are not in the database (br fails the whole
         call for one of them, so a failing chunk is halved). Ids a village agent could not hold (the id
@@ -871,14 +906,14 @@ class BeadsBackend:
             cmd = self._build("show", *chunk)[1]
             cmd.insert(cmd.index("--"), "--allow-stale")  # not in the grammar: the JSONL is newer than the database here
             out = self._exec(cmd, t, True, False)
-            if isinstance(out, dict) and out.get("code") == "ISSUE_NOT_FOUND" and len(chunk) > 1:
+            if self._not_in_database(out, chunk) and len(chunk) > 1:
                 half = len(chunk) // 2
                 a = self._show_existing(chunk[:half], t, budget)
                 b = self._show_existing(chunk[half:], t, budget)
                 if a is None or b is None:
                     return None
                 found += a + b
-            elif isinstance(out, dict) and out.get("code") == "ISSUE_NOT_FOUND":
+            elif self._not_in_database(out, chunk):
                 continue
             elif isinstance(out, dict) and "error" not in out and "id" in out:
                 found.append(out)
@@ -1119,6 +1154,9 @@ class BeadsBackend:
             if out.get("code") == "SYNC_CONFLICT":
                 # One place for every tool: br's advice is the unguarded import, ours is SYNC_HINT (R12 P3-1).
                 out["error"], out["hint"] = _without_br_advice(out["error"]), SYNC_HINT
+            if not out["error"].strip():
+                # the one place an error is made: never empty, so no caller can read it as "no error" (R15 P3-1)
+                out["error"] = f"br refused the command ({out.get('code') or 'no code'})"
             return out
 
         if not stdout:

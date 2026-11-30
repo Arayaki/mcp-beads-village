@@ -1,5 +1,7 @@
+from typing import Any
+
 from .. import safety
-from ..cli_backend import error_hint, warn_of
+from ..cli_backend import attach_warn, error_hint
 from ..state import S
 from ..helpers import j
 from . import lifecycle
@@ -104,6 +106,7 @@ async def tool_add(args: dict) -> str:
         )
 
     link_lost = ""
+    linked: Any = None
     if parent and new_id and not deps:
         linked = await br("dep", "add", new_id, parent, "--type", "discovered-from")
         if isinstance(linked, dict) and linked.get("error"):  # e.g. a pull is waiting: SYNC_CONFLICT
@@ -122,10 +125,8 @@ async def tool_add(args: dict) -> str:
         "deps": deps,
         "hint": f"Issue created. Use 'show {new_id}' to see details.",
     }
-    warn = " ".join(w for w in (r.get("warn"), link_lost) if w)  # the export was refused (a pull during the write): the issue is saved
-    if warn:
-        reply["warn"] = warn
-    return j(reply)
+    # the export was refused (a pull during the write): the issue is saved
+    return j(attach_warn(reply, r, linked, extra=[link_lost]))
 
 
 async def tool_assign(args: dict) -> str:
@@ -193,12 +194,15 @@ async def tool_assign(args: dict) -> str:
         )
 
     return j(
-        {
-            "ok": 1,
-            "id": issue_id,
-            "assigned_to": role,
-            "hint": f"Task assigned to '{role}'. Agents with this role will see it when they claim().",
-        }
+        attach_warn(
+            {
+                "ok": 1,
+                "id": issue_id,
+                "assigned_to": role,
+                "hint": f"Task assigned to '{role}'. Agents with this role will see it when they claim().",
+            },
+            r,
+        )
     )
 
 
@@ -391,7 +395,4 @@ async def tool_update(args: dict) -> str:
     shown = await br("show", issue_id)
     issue = shown[0] if isinstance(shown, list) and shown else shown
     left = unchecked_acceptance(issue) if isinstance(issue, dict) else []
-    reply = {"ok": 1, "id": issue_id, "ac_left": left}
-    if warn_of(r):
-        reply["warn"] = warn_of(r)
-    return j(reply)
+    return j(attach_warn({"ok": 1, "id": issue_id, "ac_left": left}, r))

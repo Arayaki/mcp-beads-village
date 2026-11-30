@@ -6,7 +6,7 @@ from typing import Optional, List
 
 from .. import safety
 from .. import state as _state
-from ..cli_backend import INSTALL_HINT, UNSAFE_HINT, br_version_warning, error_hint, warn_of
+from ..cli_backend import UNSAFE_HINT, attach_warn, br_version_warning, error_hint, missing_hint
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
 from ..helpers import j
 from ..agent_registry import get_registry, AgentInfo
@@ -148,7 +148,7 @@ async def _join_workspace() -> dict:
             err_msg = str(result.get("error", ""))
             if not _ALREADY_INIT_RE.search(err_msg):
                 # The install line only helps when br is missing; a refused workspace has its own fix.
-                fallback = INSTALL_HINT if "br CLI not found" in err_msg else "Run 'doctor' to check the workspace."
+                fallback = missing_hint(backend.working_dir) if "br CLI not found" in err_msg else "Run 'doctor' to check the workspace."
                 return {"error": err_msg, "hint": error_hint(result, fallback)}
 
     pending = _import_pending(backend)
@@ -341,9 +341,7 @@ async def tool_claim(_args: dict) -> str:
     }
     if issue.get("_score") is not None:
         out["score"] = issue["_score"]
-    if warn_of(r):  # the claim is in the database but the export was refused (a pull): say so (R14 break 2 P2)
-        out["warn"] = warn_of(r)
-    return j(out)
+    return j(attach_warn(out, r))  # the claim is in the database but the export was refused (a pull): say so (R14 break 2 P2)
 
 
 _OWNER_HINT = (
@@ -434,11 +432,15 @@ async def tool_done(args: dict) -> str:
     registry.update_task(AGENT, None)
 
     return j(
-        {
-            "ok": 1,
-            "done": S.done,
-            "hint": "Task closed, but your file locks could not be released now: call release() later, or let them expire."
-            if locks_left
-            else "Task completed. Restart session for best performance (1 task = 1 session pattern).",
-        }
+        attach_warn(
+            {
+                "ok": 1,
+                "done": S.done,
+                "hint": "Task closed, but your file locks could not be released now: call release() later, or let them expire."
+                if locks_left
+                else "Task completed. Restart session for best performance (1 task = 1 session pattern).",
+            },
+            r,
+            note="Call sync() before you end the session: nobody else will export this close.",
+        )
     )

@@ -1,7 +1,7 @@
 """Extra br tools: search, stale, changelog, graph, defer, undefer."""
 
 from .. import safety
-from ..cli_backend import BeadsBackend, INSTALL_HINT, require_br
+from ..cli_backend import BeadsBackend, missing_hint, require_br
 from ..helpers import j
 
 
@@ -17,7 +17,7 @@ def _require_br() -> str | None:
     try:
         require_br()
     except FileNotFoundError:
-        return j({"error": "br CLI not found", "hint": INSTALL_HINT})
+        return j({"error": "br CLI not found", "hint": missing_hint()})
     return None
 
 

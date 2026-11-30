@@ -153,6 +153,42 @@ function findExecutable(name, env = process.env, platform = process.platform, op
   return null;
 }
 
+/**
+ * '' when no PATH entry trustedDirs dropped holds an executable called one of `names`. Else one sentence: where it
+ * is and why it is not used. A client started with a CWD that holds the tools (/usr, /opt/homebrew) loses all of
+ * them, and "not found" alone sends the user to install what is already there (R15 P3-4). The rule is not weakened.
+ */
+function whyMissing(names, env = process.env, platform = process.platform, opts = {}) {
+  const winPath = flavor(platform);
+  const cwd = opts.cwd === undefined ? safeCwd() : opts.cwd;
+  const home = opts.home === undefined ? os.homedir() : opts.home;
+  const exts = platform === 'win32' ? [...(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean), ''] : [''];
+  const kept = new Set(trustedDirs(pathValue(env, platform), platform, opts));
+  const plain = (t) => String(t).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '?');
+  const where = [['the current directory', cwd], ...(opts.roots || []).map((r) => ['the workspace', r])];
+  for (const raw of pathValue(env, platform).split(platform === 'win32' ? ';' : ':')) {
+    const d = platform === 'win32' ? raw.replace(/^"(.*)"$/, '$1') : raw;
+    if (!d || kept.has(d) || !isAbsolutePath(d, platform)) continue;
+    const name = names.find((n) => exts.some((ext) => {
+      try {
+        const f = winPath.join(d, n + ext);
+        if (!fs.statSync(f).isFile()) return false;
+        if (platform !== 'win32') fs.accessSync(f, fs.constants.X_OK);
+        return true;
+      } catch (e) { return false; }
+    }));
+    if (!name) continue;
+    const spelled = [norm(d, platform), real(d, platform)];
+    for (const [label, r] of where) {
+      if (r && repoRoots([r], home, platform).some((x) => spelled.some((s) => inside(s, x, platform)))) {
+        return `\`${name}\` is in \`${plain(d)}\` on PATH, which is inside ${label} \`${plain(r)}\`, and a program inside the directory being served is never run. Start the client from the project folder, not from a directory that holds your tools.`;
+      }
+    }
+    if (spelled.some((s) => NODE_BIN.test(s))) return `\`${name}\` is in \`${plain(d)}\` on PATH, a node_modules/.bin directory, and the programs a repo ships are never run.`;
+  }
+  return '';
+}
+
 /** Node refuses to spawn .cmd/.bat without a shell, and a shell is what we avoid. */
 function needsShell(file, platform = process.platform) {
   return platform === 'win32' && /\.(cmd|bat)$/i.test(file);
@@ -198,4 +234,4 @@ function safePythonPath(value, platform = process.platform) {
   return (value || '').split(delim).filter((p) => p && isAbs(p)).join(delim);
 }
 
-module.exports = { MIN_PYTHON, findExecutable, findPython, needsShell, runArgv, safePythonPath, trustedDirs, trustedEnv };
+module.exports = { MIN_PYTHON, findExecutable, findPython, needsShell, runArgv, safePythonPath, trustedDirs, trustedEnv, whyMissing };

@@ -11,7 +11,7 @@ from .. import state as _state
 from ..state import AGENT, S
 from ..agent_registry import get_registry, safe_heartbeat
 from ..helpers import j
-from ..cli_backend import FLUSH_HINT, UNSAFE_HINT, require_br, _json_error_message, _without_br_advice, error_hint, trusted_env
+from ..cli_backend import FLUSH_HINT, UNSAFE_HINT, require_br, _json_error_message, _plain, attach_warn, error_hint, trusted_env
 from .lifecycle import _get_backend, br
 from .reservations import cleanup_expired_reservations, get_active_reservations
 
@@ -79,7 +79,7 @@ async def _delete_closed(days: int) -> dict:
                 old.append(safety.validate_issue_id(iid))
             except safety.SafetyError:
                 continue
-    deleted, errors = 0, []
+    deleted, errors, replies = 0, [], []
     for k in range(0, len(old), safety.MAX_IDS):
         chunk = old[k : k + safety.MAX_IDS]
         # Re-read just before deleting: skip anything reopened or claimed since the list.
@@ -97,7 +97,8 @@ async def _delete_closed(days: int) -> dict:
             errors.append(r["error"])
         else:
             deleted += len(chunk)
-    out = {"deleted": deleted}
+            replies.append(r)
+    out = attach_warn({"deleted": deleted}, *replies)
     if errors:
         out["error"] = errors[0]
     return out
@@ -135,6 +136,7 @@ async def tool_cleanup(args: dict) -> str:
             out["ok"] = 0
             out["error"] = res["error"]
             out["hint"] = error_hint(res, "Run 'doctor' to check the workspace.")
+        attach_warn(out, res)
     else:
         out["hint"] = "Closed issues are kept. Pass issues=true (days>=1) to delete old ones."
     return j(out)
@@ -254,11 +256,11 @@ async def tool_sync(args: dict) -> str:
             if r.returncode == 0:
                 results.append({"ok": True, **_compact_sync(cmd, out)})
             else:
-                msg = _json_error_message(out) or err[:200]
+                msg = _json_error_message(out) or err[:200] or f"br exited with code {r.returncode}"  # never blank: a step that failed says so
                 step = {"ok": False, "cmd": " ".join(cmd[1:3]), "err": msg}
                 if "--flush-only" in cmd and _flush_refused(msg):
                     # br's own advice is `--force` or an unguarded import: say what a person does instead (R12 P3-2, P3-5).
-                    step["err"], step["hint"] = _without_br_advice(msg.split("\nHint:")[0]), FLUSH_HINT
+                    step["err"], step["hint"] = _plain(msg.split("\nHint:")[0], 400), FLUSH_HINT
                     if _rows_only_in_the_jsonl(msg):
                         step["ids"] = _rows_only_in_the_jsonl(msg)
                 results.append(step)
