@@ -1,16 +1,27 @@
-"""SQLite-backed messaging with FTS5 search and per-recipient ack tracking.
+"""SQLite-backed messaging with FTS5 search and per-agent read/ack receipts.
 
-Replaces the old file-per-message JSON system. On first run, migrates any
-existing .mail/*.json files into mail.db automatically.
+Replaces the old file-per-message JSON system. On first run, imports any
+existing .mail/*.json files into mail.db, as UNVERIFIED legacy messages.
+
+Trust rules (docs/THREAT-MODEL.md):
+- `message_recipients` says who may see a message (an agent id or 'all');
+  `receipts` says who has read / acked it. Read and ack state is always per
+  agent, so one agent can never mark a broadcast read or acked for the others.
+- Search and inbox only return messages the caller may read.
+- Mail DB files are 0600 and are never opened through a symlink.
+- Legacy JSON files are repo files: their sender field is never trusted.
 """
 
-import json
+import math
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional
+
+from . import safety
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +113,14 @@ CREATE TABLE IF NOT EXISTS message_recipients (
     ack_at      REAL
 );
 
+CREATE TABLE IF NOT EXISTS receipts (
+    message_id  INTEGER NOT NULL REFERENCES messages(id),
+    agent       TEXT NOT NULL,
+    read_at     REAL,
+    acked_at    REAL,
+    PRIMARY KEY (message_id, agent)
+);
+
 CREATE INDEX IF NOT EXISTS idx_recipients_msg ON message_recipients(message_id);
 CREATE INDEX IF NOT EXISTS idx_recipients_rcpt ON message_recipients(recipient);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
@@ -125,19 +144,87 @@ END;
 """
 
 
-def _open_db(db_path: str) -> sqlite3.Connection:
-    """Open (or create) a mail database with WAL mode."""
-    conn = sqlite3.connect(db_path, timeout=5)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(_SCHEMA)
+SCHEMA_VERSION = 1  # PRAGMA user_version. 1 = receipts table is the source of read/ack state.
+MAX_IMPORT = 200  # legacy JSON files imported per directory
+MAX_IMPORT_BYTES = 64 * 1024
+MAX_RECIPIENTS = 21  # to + 20 cc, same as the tool schema
+_SIDECARS = ("-wal", "-shm", "-journal")
+_IMPORTANCE = ("low", "normal", "high")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _private_db_files(db_path: str) -> None:
+    """Create the DB file 0600 and tighten it and any existing -wal/-shm/-journal.
+
+    open_private refuses a symlink, a FIFO or a file owned by someone else, so
+    a hostile `.mail/mail.db` or `mail.db-wal` link in the repo is never
+    followed. SQLite gives files it creates later the permissions of the main
+    DB file, so they come out 0600 too.
+    """
+    os.close(safety.open_private(db_path, os.O_RDWR | os.O_CREAT, 0o600))
+    for suffix in _SIDECARS:
+        try:
+            os.close(safety.open_private(db_path + suffix, os.O_RDWR, 0o600))
+        except FileNotFoundError:
+            pass
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring an older database up to SCHEMA_VERSION. Old DBs keep working.
+
+    v0 -> v1: read/ack state moves from `message_recipients` (one shared row
+    per recipient, so a broadcast to 'all' had ONE read/ack state for every
+    agent) to `receipts` (one row per agent). A direct message has a single
+    named recipient, so its state is carried over. State on an 'all' row
+    belonged to whichever agent touched it first and cannot be attributed, so
+    it is dropped: the broadcast is unread and unacked for everyone again.
+    A newer database (user_version above ours) is left alone.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.executescript(_FTS_SCHEMA)
-        conn.executescript(_FTS_TRIGGERS)
-    except sqlite3.OperationalError:
-        # FTS5 not available — degrade gracefully (search will use LIKE)
-        pass
-    conn.row_factory = sqlite3.Row
+        if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:  # re-check under the lock
+            conn.execute(
+                """INSERT OR IGNORE INTO receipts (message_id, agent, read_at, acked_at)
+                   SELECT message_id, recipient, MIN(read_at), MIN(ack_at)
+                   FROM message_recipients
+                   WHERE recipient != 'all' AND (read_at IS NOT NULL OR ack_at IS NOT NULL)
+                     AND message_id IN (SELECT id FROM messages)
+                   GROUP BY message_id, recipient"""
+            )
+            conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _open_db(db_path: str) -> sqlite3.Connection:
+    """Open (or create) a private mail database with WAL mode."""
+    d = os.path.dirname(os.path.abspath(db_path))
+    safety.private_dir(d, under=os.path.dirname(d))  # refuses a symlinked mailbox dir (e.g. a committed .mail link)
+    _private_db_files(db_path)
+    conn = sqlite3.connect(db_path, timeout=5)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA trusted_schema=OFF")  # a DB shipped in a repo must not run unsafe functions
+        conn.executescript(_SCHEMA)
+        try:
+            conn.executescript(_FTS_SCHEMA)
+            conn.executescript(_FTS_TRIGGERS)
+        except sqlite3.OperationalError:
+            # FTS5 not available — degrade gracefully (search will use LIKE)
+            pass
+        conn.row_factory = sqlite3.Row
+        _migrate(conn)
+        _private_db_files(db_path)  # sidecars SQLite just created
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -173,6 +260,57 @@ def close_all_dbs():
 # Core send / receive
 # ---------------------------------------------------------------------------
 
+def _recipients(to: str, cc: Optional[List[str]]) -> List[str]:
+    """Valid, de-duplicated recipient ids ('all' is allowed). Raises ArgError."""
+    out: List[str] = []
+    for r in [to] + list(cc or []):
+        r = safety.validate_agent(r)
+        if r not in out:
+            out.append(r)
+    if len(out) > MAX_RECIPIENTS:
+        raise safety.ArgError("too many recipients")
+    return out
+
+
+def _me(agent) -> str:
+    """The caller's own agent id. 'all' is the broadcast address, so nobody can BE it
+    (it would read, ack and send as the whole team)."""
+    if not isinstance(agent, str) or not agent or agent == "all" or len(agent) > 256:
+        raise safety.ArgError("invalid agent id")
+    return agent
+
+
+def _insert_message(
+    conn: sqlite3.Connection,
+    sender: str,
+    subject: str,
+    body: str,
+    recipients: List[str],
+    thread_id: str = "",
+    importance: str = "normal",
+    ack_required: bool = False,
+    workspace: str = "",
+    is_global: bool = False,
+    created_at: Optional[float] = None,
+) -> int:
+    """Insert a message and its recipient rows WITHOUT committing."""
+    cur = conn.execute(
+        """INSERT INTO messages
+           (sender, subject, body, thread_id, importance, ack_required,
+            workspace, is_global, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (sender, subject, body, thread_id, importance, int(ack_required),
+         workspace, int(is_global), time.time() if created_at is None else created_at),
+    )
+    msg_id = cur.lastrowid
+    for r in recipients:
+        conn.execute(
+            "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
+            (msg_id, r),
+        )
+    return msg_id
+
+
 def send_message(
     db_path: str,
     sender: str,
@@ -186,29 +324,36 @@ def send_message(
     workspace: str = "",
     is_global: bool = False,
 ) -> dict:
-    """Insert a message and its recipient rows. Returns {id, sent, global}."""
+    """Insert a message and its recipient rows. Returns {id, sent, global}.
+
+    `to` and every `cc` must be an agent id or 'all' (ArgError otherwise)."""
+    recipients = _recipients(to, cc)
+    _me(sender)
     conn = get_db(db_path)
-    now = time.time()
-
-    cur = conn.execute(
-        """INSERT INTO messages
-           (sender, subject, body, thread_id, importance, ack_required,
-            workspace, is_global, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (sender, subject, body, thread_id, importance, int(ack_required),
-         workspace, int(is_global), now),
-    )
-    msg_id = cur.lastrowid
-
-    recipients = [to] + (cc or [])
-    for r in recipients:
-        conn.execute(
-            "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
-            (msg_id, r),
-        )
-
-    conn.commit()
+    try:
+        msg_id = _insert_message(conn, sender, subject, body, recipients, thread_id,
+                                 importance, ack_required, workspace, is_global)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     return {"sent": 1, "id": msg_id, "global": is_global}
+
+
+# A message is addressed to an agent when one of its recipient rows names the
+# agent or 'all'. EXISTS (not a join) so `to='all', cc=[me]` is one message.
+_ADDRESSED = """EXISTS (SELECT 1 FROM message_recipients mr
+                          WHERE mr.message_id = m.id AND mr.recipient IN (:agent, 'all'))"""
+
+
+def addressed_to(db_path: str, message_id: int, agent: str) -> bool:
+    """True when message `message_id` exists in this DB and is addressed to `agent`."""
+    _me(agent)
+    row = get_db(db_path).execute(
+        f"SELECT 1 FROM messages m WHERE m.id = :id AND {_ADDRESSED}",
+        {"id": message_id, "agent": agent},
+    ).fetchone()
+    return row is not None
 
 
 def recv_messages(
@@ -218,42 +363,48 @@ def recv_messages(
     unread_only: bool = False,
     thread: str = "",
 ) -> List[dict]:
-    """Fetch messages visible to *agent*. Marks them as read."""
+    """Fetch messages visible to *agent*. Marks them as read (for this agent only)."""
+    _me(agent)
     conn = get_db(db_path)
 
-    clauses = ["(mr.recipient = ? OR mr.recipient = 'all')"]
-    params: list = [agent]
+    clauses = [_ADDRESSED]
+    params: dict = {"agent": agent, "n": max(1, min(int(n), 1000))}
 
     if unread_only:
-        clauses.append("mr.read_at IS NULL")
+        clauses.append("r.read_at IS NULL")
 
     if thread:
-        clauses.append("m.thread_id = ?")
-        params.append(thread)
+        clauses.append("m.thread_id = :thread")
+        params["thread"] = thread
 
     where = " AND ".join(clauses)
 
     rows = conn.execute(
         f"""SELECT m.id, m.sender, m.subject, m.body, m.thread_id,
                    m.importance, m.ack_required, m.workspace, m.is_global,
-                   m.created_at, mr.read_at, mr.ack_at, mr.id AS mr_id
+                   m.created_at, r.read_at, r.acked_at
             FROM messages m
-            JOIN message_recipients mr ON mr.message_id = m.id
+            LEFT JOIN receipts r ON r.message_id = m.id AND r.agent = :agent
             WHERE {where}
-            ORDER BY m.created_at DESC
-            LIMIT ?""",
-        (*params, n),
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT :n""",
+        params,
     ).fetchall()
 
-    # Mark unread rows as read
+    # Mark unread rows as read, for this agent only
     now = time.time()
-    for row in rows:
-        if row["read_at"] is None:
-            conn.execute(
-                "UPDATE message_recipients SET read_at = ? WHERE id = ?",
-                (now, row["mr_id"]),
-            )
-    conn.commit()
+    try:
+        for row in rows:
+            if row["read_at"] is None:
+                conn.execute(
+                    """INSERT INTO receipts (message_id, agent, read_at) VALUES (?, ?, ?)
+                       ON CONFLICT(message_id, agent) DO UPDATE SET read_at = COALESCE(read_at, excluded.read_at)""",
+                    (row["id"], agent, now),
+                )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
     result = []
     for row in rows:
@@ -262,120 +413,147 @@ def recv_messages(
             "f": row["sender"],
             "s": row["subject"],
             "b": row["body"],
-            "ts": datetime.fromtimestamp(row["created_at"]).isoformat(),
+            "ts": _iso(row["created_at"]),
             "thread": row["thread_id"],
             "imp": row["importance"],
             "ack_required": bool(row["ack_required"]),
             "ws": row["workspace"],
             "global": bool(row["is_global"]),
-            "read": row["read_at"] is not None or True,
-            "acked": row["ack_at"] is not None,
+            "read": True,  # it has just been read
+            "acked": row["acked_at"] is not None,
         })
 
     result.reverse()  # oldest first
     return result
 
 
+def _iso(ts) -> str:
+    """created_at -> ISO text. A bad value (hand-edited DB) must not break the inbox."""
+    try:
+        return datetime.fromtimestamp(ts).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _may_reply_to(sender, agent: str) -> bool:
+    """An ack reply goes only to a real agent id, never to ourselves or to
+    'all' (broadcast) or to a pseudo-sender such as `legacy:...`."""
+    try:
+        return safety.validate_agent(sender) not in ("all", agent)
+    except safety.SafetyError:
+        return False
+
+
 def ack_message(db_path: str, message_id: int, agent: str) -> dict:
-    """Acknowledge a message. Returns {acked, message_id}."""
+    """Acknowledge a message for `agent`. Returns {acked, message_id}.
+
+    Only a recipient can ack (a DM to someone else, or an unknown id, is "not
+    found"), and the ack counts for this agent only. If the message asked for
+    an ack (ack_required) its sender gets one reply, written in the same
+    transaction as the ack, so a failure leaves neither.
+    """
+    _me(agent)
     conn = get_db(db_path)
     now = time.time()
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        msg = conn.execute(
+            f"""SELECT m.id, m.sender, m.subject, m.ack_required, m.is_global
+                FROM messages m WHERE m.id = :id AND {_ADDRESSED}""",
+            {"id": message_id, "agent": agent},
+        ).fetchone()
+        if msg is None:
+            conn.rollback()
+            return {"acked": False, "message_id": message_id, "reason": "not found"}
 
-    cur = conn.execute(
-        """UPDATE message_recipients SET ack_at = ?
-           WHERE message_id = ? AND (recipient = ? OR recipient = 'all')
-           AND ack_at IS NULL""",
-        (now, message_id, agent),
-    )
-    conn.commit()
-
-    if cur.rowcount == 0:
-        return {"acked": False, "message_id": message_id, "reason": "not found or already acked"}
-
-    # Auto-reply to sender
-    sender_row = conn.execute(
-        "SELECT sender, subject FROM messages WHERE id = ?", (message_id,)
-    ).fetchone()
-    if sender_row:
-        send_message(
-            db_path=db_path,
-            sender=agent,
-            subject=f"ACK: {sender_row['subject']}",
-            body=f"Message {message_id} acknowledged by {agent}",
-            to=sender_row["sender"],
-            thread_id=f"ack-{message_id}",
-            importance="low",
+        cur = conn.execute(
+            """INSERT INTO receipts (message_id, agent, read_at, acked_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT(message_id, agent) DO UPDATE
+                 SET acked_at = excluded.acked_at, read_at = COALESCE(read_at, excluded.read_at)
+                 WHERE acked_at IS NULL""",
+            (message_id, agent, now, now),
         )
+        if cur.rowcount == 0:
+            conn.rollback()
+            return {"acked": False, "message_id": message_id, "reason": "already acked"}
+
+        if msg["ack_required"] and _may_reply_to(msg["sender"], agent):
+            _insert_message(
+                conn,
+                sender=agent,
+                subject=f"ACK: {msg['subject']}"[:500],
+                body=f"Message {message_id} acknowledged by {agent}",
+                recipients=[msg["sender"]],
+                thread_id=f"ack-{message_id}",
+                importance="low",
+                is_global=bool(msg["is_global"]),
+            )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
     return {"acked": True, "message_id": message_id}
+
+
+_SEARCH_COLS = """m.id, m.sender, m.subject, m.body, m.thread_id, m.importance,
+                  m.created_at, m.workspace, m.is_global"""
 
 
 def search_messages(
     db_path: str,
     query: str,
     status: str = "all",
-    agent: str = "",
+    *,
+    agent: str,
     limit: int = 10,
 ) -> List[dict]:
-    """FTS5 search across subject + body. Falls back to LIKE if FTS unavailable."""
-    conn = get_db(db_path)
+    """FTS5 search across subject + body. Falls back to LIKE if FTS unavailable.
 
-    # Try FTS5 first
+    Only messages `agent` may read come back: addressed to the agent or to
+    'all', or sent by the agent. `agent` is required (keyword): there is no
+    "search everything" mode, and an empty agent returns nothing. Results are
+    newest first: a relevance score (bm25) is computed over ALL messages, so
+    returning it would leak how many hidden messages contain a term. `unread`
+    and `acked` look at this agent's own receipt.
+    """
+    if not isinstance(agent, str) or not agent:
+        return []
+    _me(agent)
+    conn = get_db(db_path)
+    params: dict = {"agent": agent, "lim": max(1, min(int(limit), 1000)), "q": str(query)[:500]}
+
+    if status == "unread":
+        scope = (f"{_ADDRESSED} AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.message_id = m.id "
+                 "AND r.agent = :agent AND r.read_at IS NOT NULL)")
+    elif status == "acked":
+        scope = (f"{_ADDRESSED} AND EXISTS (SELECT 1 FROM receipts r WHERE r.message_id = m.id "
+                 "AND r.agent = :agent AND r.acked_at IS NOT NULL)")
+    else:
+        scope = f"(m.sender = :agent OR {_ADDRESSED})"
+
     try:
-        if status == "unread" and agent:
-            rows = conn.execute(
-                """SELECT m.id, m.sender, m.subject, m.body, m.thread_id,
-                          m.importance, m.created_at, m.workspace, m.is_global,
-                          bm25(fts_messages) AS rank
-                   FROM fts_messages
-                   JOIN messages m ON m.id = fts_messages.rowid
-                   JOIN message_recipients mr ON mr.message_id = m.id
-                   WHERE fts_messages MATCH ?
-                     AND (mr.recipient = ? OR mr.recipient = 'all')
-                     AND mr.read_at IS NULL
-                   ORDER BY rank
-                   LIMIT ?""",
-                (query, agent, limit),
-            ).fetchall()
-        elif status == "acked" and agent:
-            rows = conn.execute(
-                """SELECT m.id, m.sender, m.subject, m.body, m.thread_id,
-                          m.importance, m.created_at, m.workspace, m.is_global,
-                          bm25(fts_messages) AS rank
-                   FROM fts_messages
-                   JOIN messages m ON m.id = fts_messages.rowid
-                   JOIN message_recipients mr ON mr.message_id = m.id
-                   WHERE fts_messages MATCH ?
-                     AND (mr.recipient = ? OR mr.recipient = 'all')
-                     AND mr.ack_at IS NOT NULL
-                   ORDER BY rank
-                   LIMIT ?""",
-                (query, agent, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """SELECT m.id, m.sender, m.subject, m.body, m.thread_id,
-                          m.importance, m.created_at, m.workspace, m.is_global,
-                          bm25(fts_messages) AS rank
-                   FROM fts_messages
-                   JOIN messages m ON m.id = fts_messages.rowid
-                   WHERE fts_messages MATCH ?
-                   ORDER BY rank
-                   LIMIT ?""",
-                (query, limit),
-            ).fetchall()
-    except sqlite3.OperationalError:
-        # FTS5 not available — fallback to LIKE
-        like_q = f"%{query}%"
         rows = conn.execute(
-            """SELECT m.id, m.sender, m.subject, m.body, m.thread_id,
-                      m.importance, m.created_at, m.workspace, m.is_global,
-                      0 AS rank
-               FROM messages m
-               WHERE m.subject LIKE ? OR m.body LIKE ?
-               ORDER BY m.created_at DESC
-               LIMIT ?""",
-            (like_q, like_q, limit),
+            f"""SELECT {_SEARCH_COLS}
+                FROM fts_messages
+                JOIN messages m ON m.id = fts_messages.rowid
+                WHERE fts_messages MATCH :q AND {scope}
+                ORDER BY m.created_at DESC, m.id DESC
+                LIMIT :lim""",
+            params,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        # FTS5 missing or a query FTS cannot parse: fall back to a literal substring match
+        params["like"] = "%" + re.sub(r"([\\%_])", r"\\\1", params["q"]) + "%"
+        rows = conn.execute(
+            f"""SELECT {_SEARCH_COLS}
+                FROM messages m
+                WHERE (m.subject LIKE :like ESCAPE '\\' OR m.body LIKE :like ESCAPE '\\') AND {scope}
+                ORDER BY m.created_at DESC, m.id DESC
+                LIMIT :lim""",
+            params,
         ).fetchall()
 
     return [
@@ -386,10 +564,9 @@ def search_messages(
             "b": r["body"][:200],
             "thread": r["thread_id"],
             "imp": r["importance"],
-            "ts": datetime.fromtimestamp(r["created_at"]).isoformat(),
+            "ts": _iso(r["created_at"]),
             "ws": r["workspace"],
             "global": bool(r["is_global"]),
-            "rank": r["rank"],
         }
         for r in rows
     ]
@@ -406,15 +583,17 @@ def cleanup_messages(days: int = 7, directory: str = "", db_path: str = "") -> d
     if db_path:
         conn = get_db(db_path)
         cutoff = time.time() - (days * 86400)
-        # Delete recipient rows first (FK)
-        conn.execute(
-            "DELETE FROM message_recipients WHERE message_id IN "
-            "(SELECT id FROM messages WHERE created_at < ?)",
-            (cutoff,),
-        )
-        cur = conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
-        deleted = cur.rowcount
-        conn.commit()
+        old = "(SELECT id FROM messages WHERE created_at < ?)"
+        try:
+            # Child rows first (foreign keys)
+            conn.execute(f"DELETE FROM receipts WHERE message_id IN {old}", (cutoff,))
+            conn.execute(f"DELETE FROM message_recipients WHERE message_id IN {old}", (cutoff,))
+            cur = conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
+            deleted = cur.rowcount
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         return {"deleted": deleted}
 
     # Legacy JSON cleanup
@@ -442,81 +621,112 @@ def cleanup_messages(days: int = 7, directory: str = "", db_path: str = "") -> d
 
 
 # ---------------------------------------------------------------------------
-# Migration: JSON files → SQLite
+# Migration: legacy JSON files -> SQLite (UNVERIFIED)
 # ---------------------------------------------------------------------------
+
+def _legacy_sender(fname: str) -> str:
+    """Pseudo-sender for an imported file: `legacy:<file stem>`. The ':' makes
+    it impossible to be (or collide with) a real agent id."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", fname[:-5] if fname.endswith(".json") else fname)
+    return "legacy:" + stem[:40]
+
+
+def _legacy_ts(fname: str, now: float) -> float:
+    """Message time from the `<epoch>_<id>.json` file name; now if it is not a sane time."""
+    try:
+        ts = float(fname.split("_")[0])
+    except ValueError:
+        return now
+    return ts if math.isfinite(ts) and 0 <= ts <= now else now
+
+
+def _text(v, max_len: int, default: str = "") -> str:
+    """str value without control characters, cut to max_len; anything else -> default."""
+    if not isinstance(v, str):
+        return default
+    return _CONTROL.sub("", v)[:max_len]
+
+
+def _legacy_message(fname: str, m: dict, now: float) -> Optional[tuple]:
+    """(message fields, recipients) for one untrusted legacy file, or None to skip it."""
+    subject = _text(m.get("s"), 500)
+    to = m.get("t", "all")
+    if not subject:
+        return None
+    try:
+        recipients = _recipients(to, [c for c in m["cc"] if isinstance(c, str)][:20]
+                                 if isinstance(m.get("cc"), list) else [])
+    except safety.SafetyError:
+        return None
+    importance = m.get("imp") if m.get("imp") in _IMPORTANCE else "normal"
+    return (
+        dict(
+            sender=_legacy_sender(fname),  # the file's own "f" is never used
+            subject=subject,
+            body=_text(m.get("b"), 50_000),
+            thread_id=_text(m.get("thread"), 128),
+            importance=importance,
+            ack_required=m.get("ack_required") is True,
+            workspace=_text(m.get("ws"), 1024),
+            created_at=_legacy_ts(fname, now),
+        ),
+        recipients,
+    )
+
 
 def migrate_json_to_sqlite(json_dir: str, db_path: str) -> dict:
     """Import existing .mail/*.json messages into mail.db.
 
-    Moves migrated files to .mail/migrated/ as backup.
+    The files live in the repo, so they are untrusted: each is read with
+    `load_json_dict` (size cap, no symlinks), every field is validated, the
+    sender becomes `legacy:<file>` (the "f" field is ignored: it could name any
+    agent), and at most MAX_IMPORT files are read per run, newest first (the
+    older rest count as skipped). Bad files are skipped and left in place. Imported files move to .mail/migrated/.
     Returns summary dict.
     """
     if not os.path.isdir(json_dir):
         return {"migrated": 0, "skipped": 0}
+    # a symlinked .mail must not make us read and MOVE files elsewhere
+    safety.private_dir(json_dir, under=os.path.dirname(os.path.abspath(json_dir)))
 
-    json_files = [f for f in os.listdir(json_dir)
-                  if f.endswith(".json") and not f.startswith(".")]
-    if not json_files:
+    names = []
+    try:
+        with os.scandir(json_dir) as it:
+            for e in it:
+                if e.name.endswith(".json") and not e.name.startswith("."):
+                    names.append((e.name, e.is_file(follow_symlinks=False)))
+    except OSError:
         return {"migrated": 0, "skipped": 0}
+    if not names:
+        return {"migrated": 0, "skipped": 0}
+    names.sort(reverse=True)  # newest first: the cap drops the oldest files, not the newest
 
     conn = get_db(db_path)
     migrated = 0
-    skipped = 0
+    skipped = max(0, len(names) - MAX_IMPORT)
+    now = time.time()
     migrated_dir = os.path.join(json_dir, "migrated")
-    os.makedirs(migrated_dir, exist_ok=True)
+    safety.private_dir(migrated_dir, under=json_dir)
 
-    for fname in json_files:
+    for fname, is_file in names[:MAX_IMPORT]:
         fp = os.path.join(json_dir, fname)
-        try:
-            with open(fp, encoding="utf-8") as f:
-                m = json.load(f)
-
-            # Parse timestamp from filename
-            ts_part = fname.split("_")[0]
-            try:
-                created_at = float(ts_part)
-            except ValueError:
-                created_at = time.time()
-
-            sender = m.get("f", "unknown")
-            subject = m.get("s", "")
-            body = m.get("b", "")
-            thread_id = m.get("thread", "")
-            importance = m.get("imp", "normal")
-            ack_required = 1 if m.get("ack_required") else 0
-            workspace = m.get("ws", "")
-            is_global = 0
-            to = m.get("t", "all")
-
-            cur = conn.execute(
-                """INSERT INTO messages
-                   (sender, subject, body, thread_id, importance, ack_required,
-                    workspace, is_global, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (sender, subject, body, thread_id, importance, ack_required,
-                 workspace, is_global, created_at),
-            )
-            msg_id = cur.lastrowid
-
-            # Add recipient
-            conn.execute(
-                "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
-                (msg_id, to),
-            )
-
-            # Add CC recipients
-            for cc_r in m.get("cc", []):
-                conn.execute(
-                    "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
-                    (msg_id, cc_r),
-                )
-
-            # Move to migrated/
-            os.rename(fp, os.path.join(migrated_dir, fname))
-            migrated += 1
-
-        except (json.JSONDecodeError, OSError, KeyError) as exc:
+        m = safety.load_json_dict(fp, MAX_IMPORT_BYTES) if is_file else None
+        parsed = _legacy_message(fname, m, now) if m is not None else None
+        if parsed is None:
             skipped += 1
+            continue
+        fields, recipients = parsed
+        try:
+            _insert_message(conn, recipients=recipients, **fields)
+            os.rename(fp, os.path.join(migrated_dir, fname))
+            conn.commit()
+        except OSError:
+            conn.rollback()
+            skipped += 1
+            continue
+        except BaseException:
+            conn.rollback()
+            raise
+        migrated += 1
 
-    conn.commit()
     return {"migrated": migrated, "skipped": skipped}
