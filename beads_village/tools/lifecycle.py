@@ -6,7 +6,7 @@ from typing import Optional, List
 
 from .. import safety
 from .. import state as _state
-from ..cli_backend import INSTALL_HINT, error_hint
+from ..cli_backend import INSTALL_HINT, UNSAFE_HINT, error_hint
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
 from ..helpers import j
 from ..agent_registry import get_registry, AgentInfo
@@ -130,13 +130,28 @@ async def _join_workspace() -> dict:
     """The part of init that touches disk and br. Returns the reply, or {"error", "hint"}."""
     # The backend always pins the database to this workspace (`--db`), so br never
     # walks up to an ancestor's `.beads` (e.g. ~/.beads).
-    result = await br("init")
-    if result.get("error"):
-        err_msg = str(result.get("error", ""))
-        if not _ALREADY_INIT_RE.search(err_msg):
-            # The install line only helps when br is missing; a refused workspace has its own fix.
-            fallback = INSTALL_HINT if "br CLI not found" in err_msg else "Run 'doctor' to check the workspace."
-            return {"error": err_msg, "hint": error_hint(result, fallback)}
+    backend = _get_backend()
+    bad = backend.workspace_error()
+    if bad:
+        return {"error": bad, "hint": UNSAFE_HINT}
+    # `br init` ignores `--db` and works under its cwd, so it must only run where the database is
+    # missing in that very place. A database that already exists at the forced path (the main
+    # checkout's, reached through a `.beads/redirect`; or an initialised workspace) is joined as is.
+    if not backend.has_db():
+        if backend.redirected():
+            return {
+                "error": "the .beads/redirect of this worktree points at a .beads that has no database",
+                "hint": "Run init() once in the main checkout first; a redirected worktree never creates a database in another worktree.",
+            }
+        result = await br("init")
+        if result.get("error"):
+            err_msg = str(result.get("error", ""))
+            if not _ALREADY_INIT_RE.search(err_msg):
+                # The install line only helps when br is missing; a refused workspace has its own fix.
+                fallback = INSTALL_HINT if "br CLI not found" in err_msg else "Run 'doctor' to check the workspace."
+                return {"error": err_msg, "hint": error_hint(result, fallback)}
+
+    pending = _import_pending(backend)
 
     mail_dir()
     reservation_dir()
@@ -160,7 +175,7 @@ async def _join_workspace() -> dict:
 
     # Backward-compatible no-op: keep accepting start_tui without auto-launching.
     # Dashboard launch is now manual-only via village_tui().
-    return {
+    reply = {
         "ok": 1,
         "agent": AGENT,
         "ws": _state.WS,
@@ -171,6 +186,28 @@ async def _join_workspace() -> dict:
         "available_teams": get_available_teams(),
         "hint": "Workspace ready. Use 'claim' to get a task, or 'ready' to see available tasks.",
     }
+    if pending:
+        reply["warn"] = pending
+    return reply
+
+
+def _import_pending(backend) -> str:
+    """Do, behind the owner guard, the import that br used to do before the first write.
+
+    Every br write is sent with --no-auto-import (see `cli_backend.WRITE_KEYS`). A database that has never
+    been imported (also a new, empty one) has no baseline, and after its first write every read says
+    SYNC_CONFLICT. `init` is where a session starts, so it imports once: a clean JSONL change comes in, a
+    change to a claimed issue is refused. Returns "" when the import went through (or there was nothing to
+    import), else the reason it did not: a refused import is for a person to review (`sync(accept=...)`)."""
+    try:
+        refused, proc = backend.run_import()
+    except Exception as e:
+        return f"the JSONL could not be imported: {str(e)[:100]}"
+    if refused:
+        return refused["error"]
+    if proc.returncode != 0:
+        return "the JSONL could not be imported: run sync() or doctor()"
+    return ""
 
 
 # How many ranked candidates claim() tries before giving up on races.

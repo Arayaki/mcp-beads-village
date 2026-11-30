@@ -110,13 +110,28 @@ Known limits:
 - **Owner check covers village agents only.** The read-check-write runs under one
   lock, so two Beads Village servers cannot interleave (a write that waits on br's
   own DB lock for seconds is still ordered). A process that runs `br` directly, or
-  `br sync --import-only` run by hand, is not covered. `sync()` and the `done`
-  flow do guard the import: `br sync --reconcile --dry-run` names the JSONL and
-  the rows br would update, and the import is refused when a newer row changes
-  the assignee or status of an issue somebody holds (checked under the owner lock,
-  nothing imported). The rows are the ones br itself lists as updated (when br cuts
-  the list at 50, every row is compared): the guard does not judge timestamps. The refusal names the ids; until a person imports or reverts
-  the JSONL, br answers `SYNC_CONFLICT` to every read.
+  `br sync --import-only` run by hand, is not covered.
+- **One road for a JSONL change into the database (round 10).** br imports a newer
+  JSONL before any write command, even one that then fails, and that import can
+  change an owner. So `BeadsBackend._build` sends `--no-auto-import` with every
+  write (`create`, `update`, `close`, `defer`, `undefer`, `delete`, `dep add`,
+  `coordination reclaim`; the set is `WRITE_KEYS`). br 0.7.6 does not import on a
+  read: it stops with `SYNC_CONFLICT` (a test pins this, and re-check it when br
+  is upgraded). The only imports left are `sync()` and the one `init` does, and
+  both go through `BeadsBackend.run_import`: `br sync --reconcile --dry-run` names
+  the JSONL and the rows br would update, and the import is refused when one of
+  them changes the assignee or status of an issue somebody holds (checked under
+  the owner lock, nothing imported). The rows are the ones br itself lists as
+  updated (when br cuts the list at 50, every row is compared): the guard does
+  not judge timestamps. `done` never syncs. The refusal names the ids; until a
+  person imports or reverts the JSONL, br answers `SYNC_CONFLICT` to every read
+  (a single edit of `issues.jsonl` can freeze reads for all agents: a known
+  cost of failing closed). The way out: after reading the diff, `sync(accept=[ids])`
+  imports exactly the ids named. It is refused when an id is not named, and for an
+  agent that holds a claim of its own (a worker has a stake in the outcome). It is
+  advisory like `leader`: any process of the same user can run
+  `br sync --import-only`, and an agent without a claim can call `accept` without
+  a person having looked.
   `create --deps blocks:<id>` adds a dependency to an issue another agent owns and
   is not guarded.
 - **A closed issue can be deleted by anyone** through `cleanup(issues=true)`

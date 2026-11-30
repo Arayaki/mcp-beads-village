@@ -240,13 +240,6 @@ class TestSyncImportOwnerRule:
         assert imported(out)["ok"] is False and mine in json.dumps(out)
         assert held(ws, mine)[0] == "agent-victim"
 
-    def test_p32_the_other_import_path_is_guarded_too(self, synced):
-        ws, mine, _ = synced
-        tamper(ws, mine, assignee="agent-attacker")
-        out = backend(ws, "agent-test").do_sync()
-        assert held(ws, mine)[0] == "agent-victim"
-        assert any(r.get("ok") is False and mine in json.dumps(r) for r in out["results"])
-
     def test_p32_import_of_a_clean_jsonl_works(self, synced):
         assert imported(sync())["ok"] is True
 
@@ -280,6 +273,7 @@ def tree(agent, monkeypatch):
     other = new_repo(os.path.join(root, "other"))
     for d in (main, other):
         assert sh_br(d, "init", "--prefix", "p").returncode == 0
+        assert sh_br(d, "sync", "--import-only").returncode == 0  # the baseline village init makes
     assert sh_br(other, "create", "SECRET-OTHER", "--json").returncode == 0
     os.makedirs(os.path.join(wt, ".beads"), exist_ok=True)
     monkeypatch.setattr(st, "WS", wt)

@@ -690,6 +690,31 @@ def _notify(subject: str, body: str = "", to: str = "all", thread_id: str = "res
         pass  # Notifications are best-effort
 
 
+_NOTE_SCAN_LIMIT = 2000  # shortcut: only the first N top-level entries are looked at, enough for a hint
+
+
+def _names_dirs(pattern: str) -> List[str]:
+    """Real top-level directories of the workspace whose NAME a one-segment glob matches (at most 3).
+
+    A glob without `/` matches top-level names only, so `docs*` locks the name `docs` and nothing below
+    it (R9 P3-1). The caller is told, because the lock reads as a directory lock and is not one."""
+    found: List[str] = []
+    try:
+        with os.scandir(_state.WS) as it:
+            for n, entry in enumerate(it):
+                if n >= _NOTE_SCAN_LIMIT or len(found) >= 3:
+                    break
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir and glob_match(pattern, entry.name):
+                    found.append(entry.name)
+    except OSError:
+        pass
+    return sorted(found)
+
+
 async def tool_reserve(args: dict) -> str:
     """Reserve files/paths for editing with shared/exclusive modes and region hints.
 
@@ -814,6 +839,18 @@ async def tool_reserve(args: dict) -> str:
     }
     if errors:
         result["errors"] = errors
+    notes = []
+    for g in grants:
+        if "/" not in g and _has_glob(g):
+            names = _names_dirs(g)
+            if names:
+                notes.append({
+                    "path": g,
+                    "note": f"{g} matches the directory name {', '.join(names)} only, not the files below it. "
+                    f"To lock what is inside, reserve {names[0]}/**",
+                })
+    if notes:
+        result["notes"] = notes
 
     return j(result)
 

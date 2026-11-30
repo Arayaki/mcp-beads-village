@@ -943,7 +943,6 @@ def test_r4_metadata_json_cannot_redirect_br_outside_the_beads_dir(br_ws, key, d
     b = BeadsBackend(str(br_ws), actor="agent-test")
     with patch("subprocess.run", side_effect=lambda *a, **k: ran.append(a)):
         r = b.run("list", "--status", "open")
-        assert b.do_sync()["results"][0]["ok"] is False
     assert r["code"] == "UNSAFE_WORKSPACE" and "metadata.json" in r["error"]
     assert ran == []
 

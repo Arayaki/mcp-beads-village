@@ -79,21 +79,15 @@ def test_doctor_cmd_is_check_only_unless_repair():
     assert _nodb(b.doctor_cmd(repair=True)) == ["br", "doctor", "--repair", "--json"]
 
 
-def test_do_sync_runs_flush_then_import():
-    import contextlib
-
+def test_sync_cmds_flush_first_then_import():
     b = BeadsBackend("/tmp")
-    b.import_guard = lambda: contextlib.nullcontext(None)  # the import guard has its own tests (test_sec_r8.py)
-    with patch("subprocess.run", return_value=_fake(0)) as mock_run:
-        result = b.do_sync()
-    assert result["ok"] == 1
-    assert [c[0][0] for c in mock_run.call_args_list] == b.sync_cmds()
+    assert [c[2] for c in b.sync_cmds()] == ["--flush-only", "--import-only"]
 
 
 def test_actor_added_to_write_commands_only():
     b = BeadsBackend("/tmp", actor="agent-7")
     assert _nodb(b.build_cmd("update", "x-1", "--claim")) == [
-        "br", "update", "--claim", "--json", "--actor=agent-7", "--", "x-1",
+        "br", "update", "--claim", "--json", "--no-auto-import", "--actor=agent-7", "--", "x-1",
     ]
     assert _nodb(b.build_cmd("list")) == ["br", "list", "--json"]
 

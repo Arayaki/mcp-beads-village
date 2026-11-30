@@ -280,8 +280,21 @@ TOOLS = {
     },
     "sync": {
         "fn": tool_sync,
-        "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes.",
-        "input": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+        "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes. The import is refused when it would change the owner or status of a claimed issue; after reviewing the JSONL, accept=[ids] imports exactly those ids (refused for an agent that holds a claim).",
+        "input": {
+            "type": "object",
+            "properties": {
+                "accept": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {"type": "string", "pattern": ID_PATTERN},
+                    "description": "Issue IDs from a refused import that you reviewed and accept",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,

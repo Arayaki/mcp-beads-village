@@ -1,0 +1,426 @@
+"""Round 10: reverify-r9.md P2-1, P2-2, P3-1..P3-4.
+
+Each test names its finding. Tests that need `br` or `git` skip without them.
+"""
+
+import asyncio
+import json
+import os
+import subprocess
+
+import pytest
+
+from beads_village import state as st
+from beads_village.cli_backend import _CMDS, BeadsBackend
+from beads_village.tools import issues as issues_tools
+from beads_village.tools import lifecycle as lc
+from beads_village.tools import maintenance as mt
+from beads_village.tools import reservations as res
+from beads_village.tools import batch as batch_tools
+
+from .test_sec_r6 import backend, make_issue, needs_br, sh_br, show
+from .test_sec_r8 import (  # noqa: F401  (fixtures)
+    flush,
+    held,
+    imported,
+    needs_git,
+    set_redirect,
+    synced,
+    tamper,
+    tree,
+)
+
+
+def show_stale(ws, iid):
+    """A row straight from the database (the JSONL is newer, so a plain read says SYNC_CONFLICT)."""
+    r = sh_br(str(ws), "show", iid, "--allow-stale", "--json", beads_dir=str(ws / ".beads"))
+    rec = json.loads(r.stdout)
+    return rec[0] if isinstance(rec, list) else rec
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def call(tool, **args):
+    return json.loads(run(tool(args)))
+
+
+# ============================================================ P2-1: only the guarded sync imports
+
+WRITES = [k for k in _CMDS if k[0] in ("create", "update", "close", "defer", "undefer", "delete", "dep")] + [
+    ("coordination", "reclaim")
+]
+NOT_WRITES = [k for k in _CMDS if k not in WRITES]
+
+
+def argv_for(key):
+    spec = _CMDS[key]
+    pos = ["a title"] if spec.kind == "text" else ["x-1", "x-2"][: spec.lo]
+    return BeadsBackend("/tmp", actor="agent-a").build_cmd(*key, *pos)
+
+
+class TestEveryWriteCarriesNoAutoImport:
+    @pytest.mark.parametrize("key", WRITES, ids=lambda k: " ".join(k))
+    def test_p21_a_write_never_imports_the_jsonl(self, tmp_path, key):
+        argv = argv_for(key)
+        end = argv.index("--") if "--" in argv else len(argv)
+        assert "--no-auto-import" in argv[:end], argv
+
+    @pytest.mark.parametrize("key", NOT_WRITES, ids=lambda k: " ".join(k))
+    def test_p21_only_writes_carry_it_reads_keep_br_own_sync_conflict(self, tmp_path, key):
+        argv = BeadsBackend("/tmp", actor="agent-a").build_cmd("sync", "--import-only") if key == ("sync",) else argv_for(key)
+        assert "--no-auto-import" not in argv, argv  # sync --import-only IS the import
+
+
+@needs_br
+class TestHostileJsonlThroughWrites:
+    """P2-1: after a hostile JSONL edit of a claimed row, no write may import it."""
+
+    @pytest.fixture
+    def hostile(self, synced):
+        ws, mine, free = synced
+        tamper(ws, mine, assignee="agent-attacker")
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+        return ws, mine, free
+
+    def test_p21_add_does_not_import(self, hostile, agent):
+        ws, mine, _ = hostile
+        out = call(issues_tools.tool_add, title="B", desc="d")
+        assert held(ws, mine) == ("agent-victim", "in_progress"), out
+
+    def test_p21_batch_add_does_not_import(self, hostile, agent):
+        ws, mine, _ = hostile
+        out = call(batch_tools.tool_batch, ops=[{"tool": "add", "args": {"title": "B", "desc": "d"}}])
+        assert held(ws, mine) == ("agent-victim", "in_progress"), out
+
+    def test_p21_backend_create_by_the_victim_does_not_import(self, hostile):
+        ws, mine, _ = hostile
+        backend(ws, "agent-victim").run("create", "B", "-t", "task")
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_p21_update_and_claim_do_not_import(self, hostile, agent):
+        ws, mine, free = hostile
+        for out in (call(issues_tools.tool_update, id=mine, note="n"), call(lc.tool_claim)):
+            assert held(ws, mine) == ("agent-victim", "in_progress"), out
+        assert not show_stale(ws, free).get("assignee")  # nothing was handed out either
+
+    @pytest.mark.parametrize("cmd", [("defer", "--until=+1h"), ("undefer",), ("update", "--add-label=x"),
+                                     ("close",), ("delete",)])
+    def test_p21_even_a_refused_write_does_not_import(self, hostile, cmd):
+        """br imports before it looks at the command: a write that fails still imported."""
+        ws, mine, free = hostile
+        backend(ws, "agent-victim").run(cmd[0], free, *cmd[1:])
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_p21_sync_still_refuses_after_a_write(self, hostile, agent):
+        ws, mine, _ = hostile
+        call(issues_tools.tool_add, title="B", desc="d")
+        out = call(mt.tool_sync)
+        assert imported(out)["ok"] is False and mine in json.dumps(out)
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_p21_reads_refuse_instead_of_importing_on_this_br(self, hostile):
+        """The design rests on this br behaviour: a read finds the newer JSONL, stops, imports nothing."""
+        ws, mine, _ = hostile
+        out = backend(ws, "agent-victim").run("list")
+        assert isinstance(out, dict) and out.get("code") == "SYNC_CONFLICT", out
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_p21_a_clean_jsonl_still_imports_through_sync(self, synced):
+        ws, mine, _ = synced
+        tamper(ws, mine, title="renamed")
+        assert imported(call(mt.tool_sync))["ok"] is True
+        assert show(ws, mine)["title"] == "renamed"
+
+
+# ============================================================ P2-2: init in a redirected worktree
+
+
+@pytest.fixture
+def session(agent, monkeypatch):
+    """Fresh session state and backend for the init tool (the `tree` fixture only sets the workspace)."""
+    fresh = st.State()
+    monkeypatch.setattr(st, "S", fresh)
+    for name in ("lifecycle", "context", "coordination", "maintenance", "messaging", "reservations"):
+        mod = __import__(f"beads_village.tools.{name}", fromlist=["S"])
+        if hasattr(mod, "S"):
+            monkeypatch.setattr(mod, "S", fresh)
+    monkeypatch.setattr(lc, "_backend", None)
+    return fresh
+
+
+@needs_br
+@needs_git
+class TestInitInARedirectedWorktree:
+    def test_p22_init_works_and_sets_role_team_and_registry(self, tree, session, monkeypatch):
+        set_redirect(tree, os.path.join(tree.main, ".beads"))
+        out = call(lc.tool_init, role="fe", team="tt")
+        assert out.get("ok") == 1, out
+        assert (out["team"], out["role"]) == ("tt", "fe")
+        assert session.role == "fe" and st.TEAM == "tt"
+        agents = call(__import__("beads_village.tools.maintenance", fromlist=["x"]).tool_status, include_agents=True)
+        assert any(a["agent"] == "agent-test" for a in agents["agents"]), agents
+
+    def test_p22_the_worktree_gets_no_database_of_its_own(self, tree, session):
+        set_redirect(tree, os.path.join(tree.main, ".beads"))
+        assert call(lc.tool_init).get("ok") == 1
+        assert not os.path.exists(os.path.join(tree.wt, ".beads", "beads.db"))
+
+    def test_p22_tools_after_init_use_the_shared_database(self, tree, session):
+        set_redirect(tree, os.path.join(tree.main, ".beads"))
+        assert call(lc.tool_init).get("ok") == 1
+        out = call(issues_tools.tool_add, title="from wt", desc="d")
+        assert out.get("id"), out
+        assert [i["title"] for i in backend(tree.main).run("list")] == ["from wt"]
+
+    def test_p22_init_twice_is_fine(self, tree, session):
+        set_redirect(tree, os.path.join(tree.main, ".beads"))
+        assert call(lc.tool_init).get("ok") == 1
+        assert call(lc.tool_init, role="be").get("ok") == 1
+
+    def test_p22_a_redirect_to_an_uninitialised_main_is_a_clear_error_and_creates_nothing(self, tree, session):
+        os.remove(os.path.join(tree.main, ".beads", "beads.db"))
+        for f in os.listdir(os.path.join(tree.main, ".beads")):
+            if f.startswith("beads.db"):
+                os.remove(os.path.join(tree.main, ".beads", f))
+        set_redirect(tree, os.path.join(tree.main, ".beads"))
+        out = call(lc.tool_init, role="fe")
+        assert "error" in out and "redirect" in (out["error"] + out.get("hint", "")).lower(), out
+        assert not os.path.exists(os.path.join(tree.main, ".beads", "beads.db"))
+        assert not os.path.exists(os.path.join(tree.wt, ".beads", "beads.db"))
+        assert session.role is None  # rolled back
+
+    def test_p22_a_refused_redirect_still_gets_the_unsafe_hint(self, tree, session):
+        set_redirect(tree, os.path.join(tree.other, ".beads"))
+        out = call(lc.tool_init)
+        assert "BEADS_DIR" in out.get("hint", ""), out
+
+    def test_p22_a_plain_workspace_is_still_initialised(self, br_ws_plain):
+        out = call(lc.tool_init, role="fe")
+        assert out.get("ok") == 1, out
+        assert os.path.exists(os.path.join(br_ws_plain, ".beads", "beads.db"))
+
+
+@pytest.fixture
+def br_ws_plain(ws, agent, monkeypatch):
+    """An empty workspace with no database yet."""
+    monkeypatch.setattr(lc, "_backend", None)
+    return str(ws)
+
+
+@needs_br
+class TestInitBringsInThePendingImport:
+    """Every write is --no-auto-import, and a never-imported database answers SYNC_CONFLICT after its
+    first write. So init does the import br used to do on the first write, behind the owner guard."""
+
+    def test_p21_a_new_workspace_works_from_init_to_ls(self, br_ws_plain):
+        assert call(lc.tool_init).get("ok") == 1
+        assert call(issues_tools.tool_add, title="first", desc="d").get("id")
+        assert call(issues_tools.tool_add, title="second", desc="d").get("id")
+        out = call(issues_tools.tool_ls)
+        assert "SYNC_CONFLICT" not in json.dumps(out) and "first" in json.dumps(out), out
+
+    def test_p21_init_on_a_database_made_by_hand_does_the_first_import(self, br_ws_plain):
+        r = subprocess.run(["br", "init", "--json", f"--db={br_ws_plain}/.beads/beads.db"], cwd=br_ws_plain,
+                           capture_output=True)
+        assert r.returncode == 0
+        assert call(lc.tool_init).get("ok") == 1
+        assert call(issues_tools.tool_add, title="x", desc="d").get("id")
+        assert isinstance(backend(br_ws_plain).run("list"), list)  # reads work: no SYNC_CONFLICT
+
+    def test_p21_init_with_a_hostile_pending_jsonl_imports_nothing_and_says_so(self, synced, agent):
+        ws, mine, _ = synced
+        tamper(ws, mine, assignee="agent-attacker")
+        out = call(lc.tool_init)
+        assert out.get("ok") == 1 and mine in out.get("warn", ""), out
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_p21_init_with_a_clean_pending_jsonl_imports_it(self, synced, agent):
+        ws, mine, _ = synced
+        tamper(ws, mine, title="renamed by a teammate")
+        out = call(lc.tool_init)
+        assert out.get("ok") == 1 and "warn" not in out, out
+        assert show(ws, mine)["title"] == "renamed by a teammate"
+
+
+# ============================================================ P3-1: reserve says when a glob covers a name only
+
+
+class TestOneSegmentGlobHint:
+    def reserve(self, *paths):
+        return call(res.tool_reserve, paths=list(paths), ttl=60)
+
+    def test_p31_a_glob_that_matches_a_directory_name_says_so(self, ws, agent):
+        (ws / "src").mkdir()
+        out = self.reserve("s*")
+        assert out["granted"] == ["s*"]
+        note = out["notes"][0]
+        assert note["path"] == "s*" and "src" in note["note"] and "src/**" in note["note"]
+
+    def test_p31_a_glob_that_matches_only_files_gets_no_note(self, ws, agent):
+        (ws / "src").mkdir()
+        (ws / "README.md").write_text("x")
+        assert "notes" not in self.reserve("*.md")
+
+    def test_p31_a_literal_directory_gets_no_note(self, ws, agent):
+        (ws / "src").mkdir()
+        assert "notes" not in self.reserve("src")
+
+    def test_p31_a_multi_segment_glob_gets_no_note(self, ws, agent):
+        (ws / "src").mkdir()
+        assert "notes" not in self.reserve("src/**")
+
+    def test_p31_a_refused_or_conflicting_glob_gets_no_note(self, ws, agent, monkeypatch):
+        (ws / "src").mkdir()
+        assert "notes" not in self.reserve("**/*.py")
+        assert self.reserve("s*")["granted"] == ["s*"]
+        monkeypatch.setattr(res, "AGENT", "agent-bob")
+        out = self.reserve("s*")
+        assert out["conflicts"] and "notes" not in out
+
+    def test_p31_a_symlink_to_a_directory_is_not_a_directory_here(self, ws, agent):
+        (ws / "real").mkdir()
+        os.symlink(str(ws / "real"), str(ws / "lnk"))
+        assert "notes" not in self.reserve("l*")
+
+    def test_p31_a_workspace_with_many_entries_costs_a_bounded_scan(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(res, "_NOTE_SCAN_LIMIT", 5)
+        for i in range(20):
+            (ws / f"d{i:02}").mkdir()
+        out = self.reserve("d*")  # first 5 entries are scanned and match
+        assert out["granted"] == ["d*"] and "notes" in out
+
+
+# ============================================================ P3-2: the docs and do_sync tell the truth
+
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def read_doc(*parts):
+    with open(os.path.join(REPO, *parts), encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+class TestSyncTextIsHonest:
+    def test_p32_do_sync_is_gone_tool_sync_is_the_one_road(self):
+        assert not hasattr(BeadsBackend, "do_sync")
+
+    def test_p32_agents_md_does_not_promise_a_timestamp_test_or_a_wrong_reply_shape(self):
+        text = read_doc("AGENTS.md")
+        start = text.index("- `sync(")
+        block = text[start:text.index("\n- `", start + 1)]  # the sync entry with its sub-bullets
+        assert "a newer JSONL row" not in block
+        assert "results" in block and "ids" in block and "accept" in block
+
+    def test_p32_threat_model_does_not_claim_done_syncs(self):
+        text = read_doc("docs", "THREAT-MODEL.md")
+        assert "and the `done`\n  flow do guard" not in text and "the `done` flow" not in text
+        assert "--no-auto-import" in text  # writes never import; says why
+
+    def test_p32_agents_md_names_the_no_auto_import_rule(self):
+        assert "--no-auto-import" in read_doc("AGENTS.md")
+
+
+# ============================================================ P3-3: cleanup carries the hint
+
+
+class TestCleanupHint:
+    @pytest.fixture
+    def unsafe(self, ws, monkeypatch):
+        monkeypatch.delenv("BEADS_DIR", raising=False)
+        os.makedirs(ws / ".beads")
+        (ws / ".beads" / "redirect").write_text("/nowhere/.beads\n")
+
+    def test_p33_cleanup_issues_names_beads_dir(self, unsafe, agent):
+        out = call(mt.tool_cleanup, issues=True, days=1)
+        assert out.get("error") and "BEADS_DIR" in out.get("hint", ""), out
+
+    def test_p33_cleanup_without_issues_has_no_br_error(self, unsafe, agent):
+        out = call(mt.tool_cleanup, days=1)
+        assert out["ok"] == 1 and "error" not in out
+
+
+# ============================================================ P3-4: an operator can accept a reviewed import
+
+
+def as_agent(monkeypatch, name):
+    """Make the server's own agent id `name` (the backend's `--actor` and owner identity)."""
+    monkeypatch.setattr(lc, "_backend", None)
+    monkeypatch.setattr(lc, "AGENT", name)
+
+
+@needs_br
+class TestAcceptReviewedImport:
+    @pytest.fixture
+    def op(self, monkeypatch):
+        """The caller is `agent-op`, who holds no claim (the victim is another agent)."""
+        as_agent(monkeypatch, "agent-op")
+
+    def test_p34_accept_names_the_reviewed_ids_and_imports_them(self, synced, op):
+        ws, mine, _ = synced
+        tamper(ws, mine, assignee="agent-new-owner")
+        assert imported(call(mt.tool_sync))["ok"] is False
+        out = call(mt.tool_sync, accept=[mine])
+        assert imported(out)["ok"] is True, out
+        assert show(ws, mine)["assignee"] == "agent-new-owner"
+        assert isinstance(backend(ws, "agent-op").run("list"), list)  # no more SYNC_CONFLICT
+
+    def test_p34_accept_must_cover_every_changed_id(self, synced, op):
+        """A review covers the ids it names: a row changed later (or missed) is refused, nothing is imported."""
+        ws, mine, _ = synced
+        v = backend(ws, "agent-victim")
+        second = make_issue(v, "second")
+        assert "error" not in v.run("update", second, "--claim")
+        flush(ws)
+        tamper(ws, mine, assignee="x1")
+        tamper(ws, second, assignee="x2")
+        step = imported(call(mt.tool_sync, accept=[mine]))
+        assert step["ok"] is False and step.get("ids") == [second], step
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_p34_an_agent_that_holds_a_claim_cannot_accept(self, synced, monkeypatch):
+        ws, mine, _ = synced
+        as_agent(monkeypatch, "agent-victim")
+        tamper(ws, mine, assignee="agent-attacker")
+        step = imported(call(mt.tool_sync, accept=[mine]))
+        assert step["ok"] is False and "claim" in step["err"], step
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    def test_p34_any_claim_counts_not_only_the_one_in_the_import(self, synced, monkeypatch):
+        ws, mine, free = synced
+        as_agent(monkeypatch, "agent-op")
+        op = backend(ws, "agent-op")
+        assert "error" not in op.run("update", free, "--claim")
+        flush(ws)
+        tamper(ws, mine, assignee="x")
+        step = imported(call(mt.tool_sync, accept=[mine]))
+        assert step["ok"] is False and "claim" in step["err"], step
+
+    def test_p34_accept_without_a_pending_change_is_a_plain_sync(self, synced, op):
+        ws, mine, _ = synced
+        assert imported(call(mt.tool_sync, accept=[mine]))["ok"] is True
+
+    def test_p34_without_accept_the_refusal_is_unchanged(self, synced, op):
+        ws, mine, _ = synced
+        tamper(ws, mine, assignee="x")
+        step = imported(call(mt.tool_sync))
+        assert step["ok"] is False and step["ids"] == [mine]
+        assert "accept" in step["err"] and "br sync --import-only" in step["err"]
+        assert held(ws, mine) == ("agent-victim", "in_progress")
+
+    @pytest.mark.parametrize("bad", ["br-1", [], ["--x"], ["a b"], [1], ["x"] * 101])
+    def test_p34_accept_is_a_validated_id_list(self, bad):
+        from beads_village.dispatch import validate_args
+        from beads_village.safety import ArgError
+        from beads_village.tools import TOOLS
+
+        with pytest.raises(ArgError):
+            validate_args(TOOLS["sync"]["input"], {"accept": bad})
+
+    def test_p34_accept_with_ids_is_valid_input(self):
+        from beads_village.dispatch import validate_args
+        from beads_village.tools import TOOLS
+
+        assert validate_args(TOOLS["sync"]["input"], {"accept": ["br-1", "proj.7"]}) == {"accept": ["br-1", "proj.7"]}

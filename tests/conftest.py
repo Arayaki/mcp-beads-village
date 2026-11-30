@@ -136,5 +136,9 @@ def br_ws(ws, agent):
         pytest.skip("br is not installed")
     r = subprocess.run(["br", "init", "--json", f"--db={ws / '.beads' / 'beads.db'}"], cwd=str(ws), capture_output=True, timeout=30)
     assert r.returncode == 0, r.stderr.decode()[:200]
+    # What the village `init` does for a new database: br sends its first import before the first write, and
+    # every write of ours is --no-auto-import, so a database that was never imported would answer SYNC_CONFLICT.
+    r = subprocess.run(["br", "sync", "--import-only", "--json", f"--db={ws / '.beads' / 'beads.db'}"], cwd=str(ws), capture_output=True, timeout=30)
+    assert r.returncode == 0, r.stderr.decode()[:200]
     assert os.path.realpath(str(ws / ".beads")) == os.path.realpath(os.environ["BEADS_DIR"])
     return ws

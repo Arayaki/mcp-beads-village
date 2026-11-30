@@ -88,7 +88,9 @@ Task done?
 ## Tools Reference
 
 ### Lifecycle
-- `init(ws?, team?, role?, leader?, start_tui?)` → `{ok, agent, ws, team, role}` — Start of EVERY session (`start_tui` param is deprecated no-op; use `village_tui()` instead)
+- `init(ws?, team?, role?, leader?, start_tui?)` → `{ok, agent, ws, team, role, warn?}` — Start of EVERY session (`start_tui` param is deprecated no-op; use `village_tui()` instead)
+  - `init` also does the one guarded import of the JSONL (see `sync`). `warn` names why it was refused: a JSONL change to a claimed issue, for a person to review
+  - Works in a git worktree whose `.beads/redirect` points at the main checkout's `.beads` (role, team and registry are set; no database is created in the worktree). If the main checkout has no database yet, run `init()` there first
   - `ws` must exist, be a directory, and sit inside the workspace the server started in or a root listed in `BEADS_ALLOWED_WS` (see [Environment variables](#environment-variables)). Anything else is refused
   - `team`: letters, digits, `.` `_` `-`, starts with a letter or digit, at most 64 characters, no `..`. `role`: same characters, at most 32
   - All or nothing: if any check or step fails, workspace, team, role and leader stay as they were
@@ -118,6 +120,7 @@ Task done?
   - A busy lock file gives `lock busy, try again`: retry
   - `mode`: `"exclusive"` (default) or `"shared"` (concurrent access with region hints)
   - `region`: edit scope hint (e.g., `"auth middleware lines 50-120"`)
+  - A granted one-segment glob (no `/`) that matches a directory name (`docs*` and the directory `docs`) covers that name only, not the files below it: the reply has `notes` and tells you to reserve `docs/**`
   - Auto-notifies team on reserve/release/conflict/TTL expiry
 - `release(paths?)` → `{released}` — Unlock your own locks, exclusive and shared (empty=all of this session's)
 - `reservations()` → active locks list — Shows mode, region, and expiry
@@ -139,8 +142,10 @@ Task done?
   - Check bv: `status(include_bv=true)`
 
 ### Maintenance
-- `sync()` → `{ok}` — Sync DB and JSONL (`br sync` flush + import). The import is refused (`ok:0`, `ids`) when a newer JSONL row would change the assignee or status of an issue somebody holds; review the JSONL, then run `br sync --import-only` by hand. Until then br answers `SYNC_CONFLICT`
-- `cleanup(days?, issues?)` → `{ok, days, context_pruned, locks_expired, cleaned, hint}` — Prune stored output older than `days` (default 2) and expired file locks. Closed issues are deleted only with `issues=true` (needs `days>=1`; a recoverable soft delete). Does not repair or sync
+- `sync(accept?)` → `{ok, results}` — Sync DB and JSONL (`br sync` flush + import). **This is the only road a JSONL change takes into the database**: every `br` write the server runs carries `--no-auto-import` (br would otherwise import a newer JSONL before any write, and change an owner), and `init` does the first import
+  - The import is refused when the JSONL would change the assignee or status of an issue somebody holds (any JSONL row br lists as updated; timestamps are not judged). Reply: `{"ok":0,"results":[…,{"ok":false,"cmd":"sync --import-only","err":"…","ids":[…]}]}`: the refusal is the import step inside `results`, with the ids. Nothing was imported; until the JSONL is imported or reverted br answers `SYNC_CONFLICT` to reads
+  - After you reviewed the JSONL (`git diff`): `sync(accept=["br-1", …])` imports it. It must name every changed id (1-100); a row that changed after your review is not covered and nothing is imported. Refused for an agent that holds a claim of its own: use an agent with none (a reviewer, `init(leader=true)`). This is advisory, like `leader`: `br sync --import-only` by hand always works
+- `cleanup(days?, issues?)` → `{ok, days, context_pruned, locks_expired, cleaned, hint}` (a refused workspace adds `error` and the `BEADS_DIR` hint) — Prune stored output older than `days` (default 2) and expired file locks. Closed issues are deleted only with `issues=true` (needs `days>=1`; a recoverable soft delete). Does not repair or sync
 - `doctor(verbose?, repair?)` → health report — Check only by default. `repair=true` runs `br doctor --repair` (rebuilds the database from the JSONL file, up to 120 s)
 
 ### Dashboard & Graph (requires bv binary)

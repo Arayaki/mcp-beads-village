@@ -92,6 +92,16 @@ ACTOR_CMDS = {
     "delete",
 }
 
+# Commands that write. br imports a newer JSONL into the database before ANY write, even one that then
+# fails (R9 P2-1), and that import changes owners without passing the owner rule. So every write is sent
+# with --no-auto-import: the only import the server lets happen is the guarded `sync` (see
+# `BeadsBackend.import_guard`). Reads need no flag: br 0.7.6 stops them with SYNC_CONFLICT when the JSONL
+# is newer, and imports nothing (a test pins that). `init` only ever runs on a missing database.
+WRITE_KEYS = frozenset({
+    ("create",), ("update",), ("close",), ("dep", "add"), ("defer",), ("undefer",), ("delete",),
+    ("coordination", "reclaim"),
+})
+
 # br sync needs an explicit mode; bare `br sync` fails.
 SYNC_MODES = ("--flush-only", "--import-only")  # DB -> JSONL, JSONL -> DB
 
@@ -314,6 +324,13 @@ class BeadsBackend:
     def db_path(self) -> str:
         return os.path.join(self.beads_dir(), "beads.db")
 
+    def redirected(self) -> bool:
+        """True when br is pointed at another worktree's `.beads` (an accepted `.beads/redirect`)."""
+        return self.beads_dir() != self._own_beads_dir()
+
+    def has_db(self) -> bool:
+        return os.path.isfile(self.db_path())
+
     def _redirect(self, beads: str) -> Tuple[Optional[str], Optional[str]]:
         """Judge `beads/redirect`. Returns (target, None) for a redirect to follow, (None, None)
         when there is none (an empty file is none: br ignores it), (None, reason) when it is refused.
@@ -407,28 +424,6 @@ class BeadsBackend:
         """`br doctor` is check-only; `--repair` rebuilds the DB from JSONL."""
         return self.build_cmd("doctor", *(("--repair",) if repair else ()))
 
-    def do_sync(self) -> Dict[str, Any]:
-        """Run flush + import. Never raises. The import is refused when it would change a claim."""
-        results = []
-        bad = self.workspace_error()
-        for cmd in self.sync_cmds():
-            if bad:
-                results.append({"cmd": cmd, "ok": False})
-                continue
-            try:
-                if "--import-only" in cmd:
-                    with self.import_guard() as refused:
-                        if refused:
-                            results.append({"cmd": cmd, "ok": False, "err": refused["error"], "ids": refused.get("ids", [])})
-                            continue
-                        r = subprocess.run(cmd, capture_output=True, timeout=self.timeout, cwd=self.working_dir, env=trusted_env())
-                else:
-                    r = subprocess.run(cmd, capture_output=True, timeout=self.timeout, cwd=self.working_dir, env=trusted_env())
-                results.append({"cmd": cmd, "ok": r.returncode == 0})
-            except Exception:
-                results.append({"cmd": cmd, "ok": False})
-        return {"ok": 1, "results": results}
-
     def build_cmd(self, *args: str) -> List[str]:
         """argv for `br`: `br CMD FLAGS... -- POSITIONALS...`. Raises `ArgError`.
 
@@ -493,6 +488,8 @@ class BeadsBackend:
             raise ArgError("unsupported br argument")  # a reconcile that writes is not ours to send
         if want_json:
             flags.append("--json")
+        if key in WRITE_KEYS:
+            flags.append("--no-auto-import")  # only the guarded sync imports (R9 P2-1)
         flags.append("--db=" + self.db_path())  # ours, always; no grammar entry lets a caller set one
         if self.actor and key[0] in ACTOR_CMDS:
             flags.append("--actor=" + safety.check_text(self.actor, "actor", 256, 1))
@@ -567,15 +564,26 @@ class BeadsBackend:
             yield
 
     @contextlib.contextmanager
-    def import_guard(self, t: Optional[float] = None):
+    def import_guard(self, t: Optional[float] = None, accept: Optional[List[str]] = None):
         """Wrap `br sync --import-only`. Yields None when the import may run, else the refusal
         (`{"error", "code": "NOT_OWNER", "ids"}`). The owner lock is held for the whole body, so
-        the check and the import are one step among village agents (P3-2)."""
+        the check and the import are one step among village agents (P3-2). `accept` is a reviewer's
+        list of the issue ids whose owner or status change they have read (R9 P3-4)."""
         t = t if t is not None else self.timeout
         with self._owner_lock(t):
-            yield self._import_refusal(t)
+            yield self._import_refusal(t, accept)
 
-    def _import_refusal(self, t: float) -> Optional[dict]:
+    def run_import(self, accept: Optional[List[str]] = None, t: Optional[float] = None):
+        """The one guarded import of JSONL into the database: `br sync --import-only` behind
+        `import_guard`. Returns `(refusal, None)` or `(None, CompletedProcess)`. May raise like `subprocess.run`."""
+        t = t if t is not None else self.timeout
+        cmd = self.build_cmd("sync", "--import-only")
+        with self.import_guard(t, accept) as refused:
+            if refused:
+                return refused, None
+            return None, subprocess.run(cmd, capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env())
+
+    def _import_refusal(self, t: float, accept: Optional[List[str]] = None) -> Optional[dict]:
         """`br sync --import-only` writes issues into the database without passing `run`, so the
         owner rule has to be applied to what it would write: a JSONL row newer than the database
         row (br's rule) that changes the assignee or status of an issue somebody holds. Fails
@@ -621,11 +629,37 @@ class BeadsBackend:
                     changed.append(row["id"])
         if not changed:
             return None
+        accepted = set(accept or ())
+        if accepted:
+            # A reviewer vouches for the ids they name, no more: a row changed after the review, or
+            # one they did not read, is not covered. And the reviewer is not a worker with a stake in
+            # the outcome: an agent that holds a claim cannot accept. (Advisory, like `leader`: any
+            # process of this user can still run `br sync --import-only`.)
+            rest = [i for i in changed if i not in accepted]
+            if rest:
+                return self._refusal(rest, "not covered by accept=")
+            if any(
+                isinstance(r, dict) and r.get("assignee") == self.actor and r.get("status") not in ("closed", "tombstone")
+                for r in db
+            ):
+                return {
+                    "error": f"agent {self.actor} holds a claim and cannot accept an import of other agents' changes. "
+                    "Finish or release it, or let an agent without a claim review and accept. Nothing was imported.",
+                    "code": "NOT_OWNER",
+                    "ids": changed[:100],
+                }
+            return None
+        return self._refusal(changed, "")
+
+    @staticmethod
+    def _refusal(changed: List[str], note: str) -> dict:
         shown = ", ".join(changed[:20]) + (f" and {len(changed) - 20} more" if len(changed) > 20 else "")
+        why = f" ({note})" if note else ""
         return {
-            "error": f"the import would change the owner or status of claimed issues: {shown}. Nothing was imported. "
-            "Review the JSONL (git diff); if it is right run `br sync --import-only` yourself. Until the JSONL is "
-            "imported or reverted, br answers SYNC_CONFLICT.",
+            "error": f"the import would change the owner or status of claimed issues: {shown}{why}. Nothing was imported. "
+            "Review the JSONL (git diff). If it is right, import it with sync(accept=[those ids]) from an agent that "
+            "holds no claim, or run `br sync --import-only` yourself. Until the JSONL is imported or reverted, br "
+            "answers SYNC_CONFLICT.",
             "code": "NOT_OWNER",
             "ids": changed[:100],
         }

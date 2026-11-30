@@ -67,7 +67,7 @@ async def _delete_closed(days: int) -> dict:
     """
     listed = await br("list", "--status", "closed", "--limit", "1000")
     if not isinstance(listed, list):
-        return {"deleted": 0, "error": (listed or {}).get("error", "list failed")}
+        return {"deleted": 0, "error": (listed or {}).get("error", "list failed"), "code": (listed or {}).get("code")}
     cutoff = datetime.now() - timedelta(days=days)
     old = []
     for i in listed:
@@ -133,6 +133,7 @@ async def tool_cleanup(args: dict) -> str:
         if res.get("error"):
             out["ok"] = 0
             out["error"] = res["error"]
+            out["hint"] = error_hint(res, "Run 'doctor' to check the workspace.")
     else:
         out["hint"] = "Closed issues are kept. Pass issues=true (days>=1) to delete old ones."
     return j(out)
@@ -201,8 +202,11 @@ def _run_sync(backend, cmd: list):
     return subprocess.run(cmd, capture_output=True, timeout=backend.timeout, cwd=backend.working_dir, env=trusted_env())
 
 
-async def tool_sync(_args: dict) -> str:
-    """Flush DB to JSONL, then import JSONL (br sync)."""
+async def tool_sync(args: dict) -> str:
+    """Flush DB to JSONL, then import JSONL (br sync). This is the only road a JSONL change takes into
+    the database (every br write is sent with --no-auto-import). `accept=[ids]` imports a change that
+    the import guard refused, for exactly those ids, after a person reviewed it (P3-4)."""
+    accept = safety.opt_str_list(args, "accept", 100, 64) or None
     backend = _get_backend()
     results = []
     bad = backend.workspace_error()
@@ -213,12 +217,11 @@ async def tool_sync(_args: dict) -> str:
             if "--import-only" in cmd:
                 # The import writes issues without passing the br sink, so the owner rule is applied
                 # to what it would write first (P3-2). The check and the import share one lock.
-                with backend.import_guard() as refused:
-                    if refused:
-                        results.append({"ok": False, "cmd": "sync --import-only", "err": refused["error"],
-                                        "ids": refused.get("ids", [])})
-                        continue
-                    r = _run_sync(backend, cmd)
+                refused, r = backend.run_import(accept)
+                if refused:
+                    results.append({"ok": False, "cmd": "sync --import-only", "err": refused["error"],
+                                    "ids": refused.get("ids", [])})
+                    continue
             else:
                 r = _run_sync(backend, cmd)
             out = r.stdout.decode().strip() if r.stdout else ""
