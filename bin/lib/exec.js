@@ -167,7 +167,7 @@ function whyMissing(names, env = process.env, platform = process.platform, opts 
   // a directory name shown in a message: no control, bidi or zero-width character, no backtick, bounded, no br command
   // (R17 P3-2; the same rule as `_plain` in beads_village/programs.py)
   const plain = (t) => {
-    const s = String(t).replace(/[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, '?');
+    const s = String(t).replace(/[\x00-\x1f\x7f-\x9f\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\uffa0\u{e0000}-\u{e007f}]/gu, '?');
     if (/`\s*br\s|(?:^|\s)--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)(?=$|[\s=])/.test(s)) return `<a name of ${s.length} characters that reads like a br command>`;
     const q = s.replace(/`/g, "'");
     return q.length <= 200 ? q : '...' + q.slice(-197);

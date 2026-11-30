@@ -185,7 +185,9 @@ def find_all(name: str, environ=None, workspace: Optional[str] = None, dirs: Opt
     return found
 
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]")  # control, line separator, bidi, zero-width
+# control, line separator, bidi, zero-width and other invisible format characters (Unicode Cf and the fillers that draw nothing)
+INVISIBLE = r"\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\uffa0\U000e0000-\U000e007f"
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f" + INVISIBLE + "]")
 _LOOKS_LIKE_BR = re.compile(r"`\s*br\s|(?:^|\s)--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)(?=$|[\s=])")
 
 

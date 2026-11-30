@@ -372,6 +372,48 @@ class TestTheTrial:
         refused(out)
         assert con.execute("select assignee, status, is_template from issues where id=?", (h,)).fetchone() == ("agent-victim", "in_progress", 0)
 
+    def test_r18_no_jsonl_at_the_guard_means_the_real_import_never_reads_the_repo_file(self, br_ws, agent, monkeypatch):
+        """R18 delta break P1-A: with no JSONL when the guard looked, the plain command read the file that appeared later."""
+        h, _ = make_held(br_ws, 3)
+        p, rows = rows_of(br_ws)
+        evil = "\n".join(json.dumps(dict(r, is_template=True, assignee="agent-attacker", updated_at=LATER) if r["id"] == h else r) for r in rows) + "\n"
+        os.remove(p)
+        real = BeadsBackend._claims
+
+        def appear(self, t):
+            out = real(self, t)
+            p.write_text(evil)  # a pull lands after the guard
+            return out
+
+        monkeypatch.setattr(BeadsBackend, "_claims", appear)
+        call(mt.tool_sync)
+        monkeypatch.undo()
+        con = sqlite3.connect(f"file:{br_ws}/.beads/beads.db?mode=ro", uri=True)
+        assert con.execute("select assignee, status, is_template from issues where id=?", (h,)).fetchone() == ("agent-victim", "in_progress", 0)
+        refused(call(mt.tool_sync))  # and the file that appeared is judged by the next sync()
+
+    def test_r18_the_portable_history_is_judged_and_imported_with_the_jsonl(self, br_ws, agent, monkeypatch):
+        """R18 delta break P2-B: br reads `<jsonl>.history.jsonl` next to the JSONL it is given."""
+        h, _ = make_held(br_ws, 3)
+        hist = br_ws / ".beads" / "issues.history.jsonl"
+        hist.write_text(hist.read_text() if hist.exists() else "")
+        want = hist.read_bytes()
+        tamper(br_ws, h, title="peer edit")
+        seen = []
+        real_run = cb.subprocess.run
+
+        def spy(cmd, *a, **k):
+            snap = (k.get("env") or {}).get("BEADS_JSONL")
+            if snap and "--import-only" in cmd:
+                other = snap[:-len(".jsonl")] + ".history.jsonl"
+                seen.append(open(other, "rb").read() if os.path.exists(other) else None)
+            return real_run(cmd, *a, **k)
+
+        monkeypatch.setattr(cb.subprocess, "run", spy)
+        out = call(mt.tool_sync)
+        assert out["results"][0]["ok"] is True, out
+        assert len(seen) == 2 and all(x == want for x in seen), seen  # the trial and the real import
+
     def test_r18_a_jsonl_named_by_a_subpath_in_metadata_is_imported(self, br_ws, agent):
         """R18 break P3-1: `metadata.json` may name `data/issues.jsonl`; the trial and the staged import keep that path."""
         h, _ = make_held(br_ws, 3)
@@ -494,11 +536,12 @@ class TestTheTrial:
 
 class TestBidiAndZeroWidth:
     @pytest.mark.parametrize("ch", ["\u202e", "\u202a", "\u2066", "\u2069", "\u200b", "\u200d", "\u200f", "\u2060", "\ufeff",
-                                    "\u061c", "\U000e0041", "\u180e", "\u00ad", "\ufe0f", "\u3164", "\u2800", "\ufff9"])
+                                    "\u061c", "\U000e0041", "\u180e", "\u00ad", "\ufe0f", "\u3164", "\u2800", "\ufff9",
+                                    "\u206a", "\u034f", "\u115f", "\u0600", "\ufffa", "\uffa0"])
     def test_p32_plain_replaces_the_control(self, ch):
         assert ch not in cb._plain(f"a{ch}b")
 
-    @pytest.mark.parametrize("ch", ["\u061c", "\U000e0041", "\u180e", "\u00ad", "\ufe0f", "\u3164", "\u2800", "\ufff9"])
+    @pytest.mark.parametrize("ch", ["\u061c", "\U000e0041", "\u180e", "\u00ad", "\ufe0f", "\u3164", "\u2800", "\ufff9", "\u206a", "\u034f", "\u0600"])
     def test_p33_programs_plain_and_the_keep_lines_rule_cover_them_too(self, ch):
         assert ch not in programs._plain(f"/a{ch}b") and ch not in cb._CONTROL_KEEP_LINES.sub(" ", f"a{ch}b")
 

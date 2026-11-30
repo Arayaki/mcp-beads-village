@@ -244,6 +244,12 @@ Known limits:
   other than the 0.7.6 this was written against) fails closed; and the claimed issues are read again after the
   real import, with an unapproved change put back. A refusal shows br's error code and the JSONL line number, not
   br's text, which quotes what a peer wrote (an id or a title).
+  The portable history file next to the JSONL (`issues.history.jsonl`, which br reads with it) is snapshotted and
+  imported the same way, and when there was no JSONL at the check, br is pointed at a snapshot path that does not
+  exist, so a file that appears later is never read by that import (the next `sync()` judges it). br takes its JSONL
+  write lock next to the file it reads, which is now the private snapshot: an import can overlap a flush or
+  auto-flush run by hand (village agents are serialized by the owner lock). No silent loss was found; the worst
+  case is a stale stored hash, which makes the next flush answer `SYNC_CONFLICT`.
   Limits: a JSONL that changes between the snapshot and the end of `sync()` is not imported blindly: the import
   took the snapshot, and the next `sync()` judges the new file; a `br` run by hand can still write; a mass
   rename imports, and br then refuses the export over rows the database lacks (named with `ids` and a hint,

@@ -307,8 +307,8 @@ def br_version_warning(workspace: Optional[str] = None) -> str:
 
 
 # control characters, line separators, and the bidi / zero-width characters that reorder or hide text (R17 P3-2)
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]")
-_CONTROL_KEEP_LINES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]")  # newline and tab stay: `\nHint:` is cut on them
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f" + programs.INVISIBLE + "]")
+_CONTROL_KEEP_LINES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f" + programs.INVISIBLE + "]")  # newline and tab stay: `\nHint:` is cut on them
 
 
 class _Warned(list):
@@ -491,6 +491,7 @@ class _Review(NamedTuple):
     approved: Dict[str, Tuple[str, str]]  # id -> (assignee, status) the trial ended with, for every changed held row
     hidden_ok: FrozenSet[str]  # ids the import turns into a template or a tombstone, or removes (meant to leave `br list`)
     data: Optional[bytes] = None  # the JSONL bytes that were judged: the real import reads THESE (None: there was no file)
+    history: Optional[bytes] = None  # the portable history file next to it (`issues.history.jsonl`), which br reads with the JSONL
 
 
 _NO_REVIEW = _Review({}, frozenset())
@@ -503,6 +504,17 @@ _NOT_HELD = ("closed", "tombstone")
 
 class _TrialError(Exception):
     """The effect of the import could not be established. The text is for the caller (plain, bounded)."""
+
+
+def _write_snapshot(tdir: str, data: Optional[bytes], history: Optional[bytes]) -> str:
+    """`<tdir>/snapshot.jsonl` (and `snapshot.history.jsonl`, where br looks for the history of that JSONL) with the bytes that
+    were judged; nothing is written for None. Returns the JSONL path."""
+    snap = os.path.join(tdir, "snapshot.jsonl")
+    for path, content in ((snap, data), (os.path.join(tdir, "snapshot.history.jsonl"), history)):
+        if content is not None:
+            with open(path, "wb") as f:
+                f.write(content)
+    return snap
 
 
 def _held_rows(db_file: str, only_held: bool) -> Dict[str, Tuple[str, str, int]]:
@@ -1057,8 +1069,9 @@ class BeadsBackend:
             return {"error": "cannot check the import: the JSONL is not a plain file of readable rows (a line that is not a JSON object "
                     "with an id, a symlink, or too large). Nothing was imported.", "code": "SYNC_CHECK_FAILED",
                     "hint": "A person reads `git diff .beads/issues.jsonl` and fixes or reverts it. The database and the owners are as they were."}, _NO_REVIEW
+        history = _read_snapshot(os.path.splitext(path)[0] + ".history.jsonl")  # br: `jsonl.with_extension("history.jsonl")`
         try:
-            before, after = self._trial_import(data, t)
+            before, after = self._trial_import(data, history, t)
         except _TrialError as e:
             return {"error": f"cannot check the import: {_plain(e)} Nothing was imported.", "code": "SYNC_CHECK_FAILED",
                     **({"hint": _READ_THE_DIFF} if "br refuses this JSONL" in str(e) else {})}, _NO_REVIEW
@@ -1077,7 +1090,7 @@ class BeadsBackend:
                 approved[iid] = (end[0], end[1])
                 if end[2] or end[1] == "tombstone":
                     hidden_ok.add(iid)  # meant to leave `br list`: the post-import check must not read that as a loss
-        review = _Review(approved, frozenset(hidden_ok), data)  # what an `accept` vouches for, per id: `run_import` checks the result against it
+        review = _Review(approved, frozenset(hidden_ok), data, history)  # what an `accept` vouches for, per id: `run_import` checks the result against it
         if not changed:
             return None, review
         accepted = set(accept or ())
@@ -1121,14 +1134,12 @@ class BeadsBackend:
         cmd.insert(1 + (cmd.index("sync") if "sync" in cmd else 0), "--allow-external-jsonl")
         return cmd
 
-    def _trial_import(self, data: bytes, t: float) -> Tuple[Dict[str, Tuple[str, str, int]], Dict[str, Tuple[str, str, int]]]:
+    def _trial_import(self, data: bytes, history: Optional[bytes], t: float) -> Tuple[Dict[str, Tuple[str, str, int]], Dict[str, Tuple[str, str, int]]]:
         """Run the import on a private copy of the database, reading `data` (the snapshot of the JSONL), and return
         the held rows before and after, both read from the copy. The copy is removed whatever happens. Raises _TrialError."""
         tdir = self._private_dir()
         try:
-            snap = os.path.join(tdir, "snapshot.jsonl")
-            with open(snap, "wb") as f:
-                f.write(data)
+            snap = _write_snapshot(tdir, data, history)
             beads = os.path.join(tdir, ".beads")
             os.mkdir(beads, 0o700)
             for fname in (br_settings.PROJECT_CONFIG, "metadata.json"):  # small files `workspace_error` has judged; br reads them on import
@@ -1153,17 +1164,14 @@ class BeadsBackend:
         plain command, which says so. May raise like `subprocess.run`."""
         cmd = self.build_cmd("sync", "--import-only")
         env = trusted_env(self.actor, self.working_dir)
-        if review.data is None:
-            return subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=env)
         try:
             tdir = self._private_dir()
         except _TrialError as e:
             raise OSError(str(e)) from None
         try:
-            snap = os.path.join(tdir, "snapshot.jsonl")
-            with open(snap, "wb") as f:
-                f.write(review.data)
-            env["BEADS_JSONL"] = snap
+            # With no JSONL at the guard (`data` None) br is still pointed at the snapshot path, which does not exist: it
+            # imports nothing, and the repo's file is never read (a file that appears now is judged by the next sync()).
+            env["BEADS_JSONL"] = _write_snapshot(tdir, review.data, review.history)
             return subprocess.run(self._snapshot_cmd(cmd), executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=env)
         finally:
             shutil.rmtree(tdir, ignore_errors=True)
