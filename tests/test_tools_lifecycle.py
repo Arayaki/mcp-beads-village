@@ -9,7 +9,9 @@ from beads_village.tools import lifecycle as _lc
 
 
 @pytest.fixture(autouse=True)
-def reset_state(tmp_path):
+def reset_state(tmp_path, monkeypatch):
+    # init(ws=) may only move inside the startup workspace: make tmp_path that.
+    monkeypatch.setenv("BEADS_WS", str(tmp_path))
     original_ws = st.WS
     original_team = st.TEAM
     original_agent = st.AGENT
@@ -75,14 +77,19 @@ async def test_done_clears_state_and_increments():
     st.S.reserved_files = {"src/a.py", "src/b.py"}
     st.S.done = 2
     mock_backend = type("MockBackend", (), {"do_sync": lambda self: {"ok": 1}})()
+    # `done` reads the issue first (owner + updated_at), then closes it.
+    shown = [{"id": "bd-99", "status": "in_progress", "updated_at": "2026-01-01T00:00:00Z"}]
+
+    async def fake_br(*args, **kw):
+        return shown if args[0] == "show" else {"ok": 1}
+
     with patch(
         "beads_village.tools.lifecycle._get_backend",
         return_value=mock_backend,
     ):
         with patch(
             "beads_village.tools.lifecycle.br",
-            new_callable=AsyncMock,
-            return_value={"ok": 1},
+            new=fake_br,
         ):
             with patch(
                 "beads_village.tools.lifecycle.send_msg", new_callable=AsyncMock

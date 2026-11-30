@@ -1,17 +1,56 @@
+import hashlib
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, Set, List
 
+from . import safety
 
-AGENT = os.environ.get("BEADS_AGENT", f"agent-{os.getpid()}")
 
-WS = os.environ.get("BEADS_WS", os.getcwd())
+def _agent_from_env() -> str:
+    """The agent id: BEADS_AGENT, or `agent-<pid>`.
 
-TEAM = os.environ.get("BEADS_TEAM", "default")
+    The id is an ownership key (br assignee, lock owner, registry file name,
+    message sender), so it is never rewritten: a BEADS_AGENT that does not match
+    `safety.AGENT_PATTERN` stops the server at startup with a clear message.
+    Silently sanitising it would let two different names collapse into one
+    identity and would orphan the claims already stored under the old name.
+    """
+    raw = os.environ.get("BEADS_AGENT")
+    if raw is None or raw == "":
+        return f"agent-{os.getpid()}"
+    try:
+        return safety.validate_agent(raw)
+    except safety.SafetyError:
+        raise SystemExit(
+            "beads-village: BEADS_AGENT must start with a letter or digit, use only letters, digits "
+            f"and . _ @ + - (at most 64 characters), and not contain '..'. Got {raw!r}. "
+            "Fix the environment variable; claims made under the old name stay owned by it (see reclaim)."
+        ) from None
 
-BEADS_VILLAGE_BASE = os.environ.get(
-    "BEADS_VILLAGE_BASE", os.path.join(os.path.expanduser("~"), ".beads-village")
+
+def _team_from_env() -> str:
+    raw = os.environ.get("BEADS_TEAM", "default")
+    try:
+        return safety.validate_team(raw)
+    except safety.SafetyError:
+        # A team is only a namespace, so a bad value falls back instead of stopping the server.
+        print(f"beads-village: ignoring invalid BEADS_TEAM {raw!r}, using 'default'", file=sys.stderr)
+        return "default"
+
+
+AGENT = _agent_from_env()
+
+# The workspace the server was started for. init(ws=) may only move inside it
+# (or inside BEADS_ALLOWED_WS); see allowed_ws_roots().
+STARTUP_WS = os.path.abspath(os.environ.get("BEADS_WS") or os.getcwd())
+WS = STARTUP_WS
+
+TEAM = _team_from_env()
+
+BEADS_VILLAGE_BASE = os.path.abspath(
+    os.environ.get("BEADS_VILLAGE_BASE") or os.path.join(os.path.expanduser("~"), ".beads-village")
 )
 
 
@@ -24,6 +63,8 @@ class State:
     done: int = 0
     reserved_files: Set[str] = field(default_factory=set)
     role: Optional[str] = None
+    # Self-granted by init(leader=true). Informational only: NO security or
+    # ownership decision may read it (docs/THREAT-MODEL.md, C-11).
     is_leader: bool = False
     team: str = "default"
     current_task: Optional[str] = None
@@ -32,26 +73,69 @@ class State:
 S = State()
 
 
+def allowed_ws_roots():
+    """(roots, allow_any) that init(ws=) may move into.
+
+    roots = the startup workspace (BEADS_WS, else the start-up cwd) plus every
+    path in BEADS_ALLOWED_WS; allow_any = BEADS_ALLOW_ANY_WS=1. The environment
+    of a running server does not change, so BEADS_WS is read here as it was at start.
+    """
+    startup = os.environ.get("BEADS_WS") or STARTUP_WS
+    return safety.ws_roots(os.path.abspath(startup), os.environ)
+
+
+# ---------------------------------------------------------------- team + workspace data dirs
+# Every directory below is created with safety.private_dir: 0700, no symlink on
+# the way, loose modes tightened on open. Callers get a path they can trust;
+# an unsafe directory raises safety.UnsafePath (a SafetyError, shown to the agent).
+
+
+def _base() -> str:
+    """The data base (`~/.beads-village`), private like everything below it.
+
+    A symlink at the base is refused too: point BEADS_VILLAGE_BASE at the real directory instead.
+    """
+    base = os.path.abspath(BEADS_VILLAGE_BASE)
+    parent = os.path.dirname(base)
+    if base == parent:
+        raise safety.UnsafePath("invalid data directory")
+    os.makedirs(parent, exist_ok=True)
+    return safety.private_dir(base, under=parent)
+
+
+def _team_name(team: Optional[str]) -> str:
+    return safety.validate_team(team or TEAM)
+
+
 def _get_team_mail_dir(team: str = None):
-    """Get mail directory for a team."""
-    t = team or TEAM
-    return os.path.join(BEADS_VILLAGE_BASE, t, "mail")
+    """Path of the mail directory of a team (not created)."""
+    return os.path.join(os.path.abspath(BEADS_VILLAGE_BASE), _team_name(team), "mail")
 
 
 def _get_team_registry_dir(team: str = None):
-    """Get agent registry directory for a team."""
-    t = team or TEAM
-    return os.path.join(BEADS_VILLAGE_BASE, t, "agents")
+    """Path of the agent registry directory of a team (not created)."""
+    return os.path.join(os.path.abspath(BEADS_VILLAGE_BASE), _team_name(team), "agents")
+
+
+def team_dir(team: str = None) -> str:
+    """`<base>/<team>`, private. The team name is validated, so it cannot leave the base."""
+    base = _base()
+    return safety.private_dir(os.path.join(base, _team_name(team)), under=base)
 
 
 def get_available_teams() -> List[str]:
-    """List all available teams (directories in ~/.beads-village/)."""
+    """Teams that exist: real directories with a valid name (no symlinks, no hidden dirs)."""
     teams = []
-    if os.path.isdir(BEADS_VILLAGE_BASE):
-        for name in os.listdir(BEADS_VILLAGE_BASE):
-            team_dir = os.path.join(BEADS_VILLAGE_BASE, name)
-            if os.path.isdir(team_dir):
-                teams.append(name)
+    try:
+        with os.scandir(os.path.abspath(BEADS_VILLAGE_BASE)) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        teams.append(safety.validate_team(entry.name))
+                except (safety.SafetyError, OSError):
+                    continue
+    except OSError:
+        pass
     return sorted(teams)
 
 
@@ -61,9 +145,8 @@ def global_mail_dir() -> str:
     Messages sent here are visible to agents in any workspace within the team.
     Used for cross-workspace coordination.
     """
-    d = _get_team_mail_dir(TEAM)
-    os.makedirs(d, exist_ok=True)
-    return d
+    base = _base()
+    return safety.private_dir(_get_team_mail_dir(TEAM), under=base)
 
 
 def agent_registry_dir() -> str:
@@ -71,21 +154,33 @@ def agent_registry_dir() -> str:
 
     Each agent registers with: agent_id, workspace, capabilities, last_seen.
     """
-    d = _get_team_registry_dir(TEAM)
-    os.makedirs(d, exist_ok=True)
-    return d
+    base = _base()
+    return safety.private_dir(_get_team_registry_dir(TEAM), under=base)
+
+
+def ws_data_dir() -> str:
+    """Private per-workspace runtime data (mail.db, context.db), kept OUTSIDE the repo.
+
+    `<base>/.workspaces/<sha256(realpath WS)[:32]>/`. Runtime databases must not
+    live in the working tree: a hostile repo could ship one (a pre-made schema
+    with triggers) and the server would open it. The leading dot keeps the name
+    out of the team namespace (team names cannot start with `.`).
+    """
+    base = _base()
+    key = hashlib.sha256(os.path.realpath(WS).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return safety.private_dir(os.path.join(base, ".workspaces", key), under=base)
 
 
 def mail_dir() -> str:
-    """Mail directory - in current workspace."""
+    """Mail directory - in current workspace (legacy JSON messages only; the database is in ws_data_dir())."""
     from .helpers import ensure_dir
 
     return ensure_dir(WS, ".mail")
 
 
 def mail_db_path() -> str:
-    """Path to workspace SQLite mail database."""
-    return os.path.join(mail_dir(), "mail.db")
+    """Path to the workspace SQLite mail database (outside the repo, see ws_data_dir)."""
+    return os.path.join(ws_data_dir(), "mail.db")
 
 
 def global_mail_db_path() -> str:
