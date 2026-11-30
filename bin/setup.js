@@ -292,7 +292,7 @@ async function main() {
         log(`    ${pythonCmd} -m pip install textual`);
       }
     } else {
-      warn('Python not found — install Python 3.8+ and run: pip install textual');
+      warn('Python not found — install Python 3.10+ and run: pip install textual');
     }
 
     // ── Init workspace (project scope only) ──

@@ -361,6 +361,25 @@ npx beads-village --help
 ## Changelog
 
 <details>
+<summary><strong>Unreleased</strong> - MCP 2026-07-28 & Backend Fixes</summary>
+
+**Protocol:**
+- Dual-era MCP server: supports `2026-07-28` (per-request `_meta`, `server/discover`) and legacy `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05` via `initialize`
+- `initialize` now echoes the client's version instead of always answering `2024-11-05`
+- Unknown tool now returns `-32602` (Invalid params), per spec
+- Notifications never get a response
+- `serverInfo.version` and the tool count in `instructions` now come from the code (were hardcoded `2.0` / `21`)
+
+**Fixes:**
+- `init` on `br` no longer falls through to a parent `.beads/` (e.g. `~/.beads`); the DB is pinned to the workspace
+- `init` no longer hides real errors that happen to contain the word "already"
+- `claim()` role filtering now works: bd and br return role tags as `labels`, not `tags`
+
+**Requirements:** Python 3.10+ (3.8 and 3.9 are end-of-life)
+
+</details>
+
+<details>
 <summary><strong>v1.5.0</strong> - Setup Wizard & Workflow Skill</summary>
 
 **Setup Wizard:**

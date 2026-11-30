@@ -49,7 +49,7 @@ function findPython() {
 const pythonCmd = findPython();
 
 if (!pythonCmd) {
-    console.error('Error: Python not found. Please install Python 3.8+');
+    console.error('Error: Python not found. Please install Python 3.10+');
     console.error('  Windows: https://www.python.org/downloads/');
     console.error('  macOS:   brew install python3');
     console.error('  Linux:   apt install python3 / yum install python3');

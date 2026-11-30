@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from datetime import datetime, timedelta
 from typing import Optional, List
 
@@ -12,6 +13,16 @@ from .reservations import cleanup_expired_reservations
 
 
 _backend = None
+
+# Matches only a real "workspace already set up" error, e.g. br's
+# ALREADY_INITIALIZED code or bd's "already initialized". A loose "already"
+# check also matched unrelated failures like "recovery already failed".
+_ALREADY_INIT_RE = re.compile(r"already[ _]initiali[sz]ed", re.IGNORECASE)
+
+
+def _issue_tags(issue: dict) -> List[str]:
+    """Role tags of an issue. bd and br both return them as "labels"."""
+    return issue.get("labels") or issue.get("tags") or []
 
 
 def _get_backend():
@@ -90,10 +101,21 @@ async def tool_init(args: dict) -> str:
             }
         )
 
-    result = await bd("init")
+    init_args = ["init"]
+    local_beads = os.path.join(_state.WS, ".beads")
+    try:
+        is_br = _get_backend().binary == "br"
+    except FileNotFoundError:
+        is_br = False  # bd() below reports the missing CLI
+    if is_br and not os.path.isdir(local_beads):
+        # br auto-discovers .beads/ in parent dirs (e.g. ~/.beads). Pin the
+        # database to this workspace so we never write into an ancestor's DB.
+        init_args += ["--db", os.path.join(local_beads, "beads.db")]
+
+    result = await bd(*init_args)
     if result.get("error"):
         err_msg = str(result.get("error", ""))
-        if "already" not in err_msg.lower():
+        if not _ALREADY_INIT_RE.search(err_msg):
             return j(
                 {
                     "error": err_msg,
@@ -190,7 +212,7 @@ async def tool_claim(_args: dict) -> str:
     if S.role:
         matching_issues = []
         for issue in issues:
-            tags = issue.get("tags", []) or []
+            tags = _issue_tags(issue)
             if not tags or S.role in [t.lower() for t in tags]:
                 matching_issues.append(issue)
 
@@ -227,7 +249,7 @@ async def tool_claim(_args: dict) -> str:
             "t": issue.get("title", ""),
             "p": issue.get("priority", 2),
             "s": "in_progress",
-            "tags": issue.get("tags", []),
+            "tags": _issue_tags(issue),
             "hint": "Task claimed. Use 'reserve' before editing files, then 'done' when complete.",
         }
     )

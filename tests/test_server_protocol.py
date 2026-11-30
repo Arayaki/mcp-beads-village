@@ -1,20 +1,77 @@
 import json
+import re
+from pathlib import Path
+
 import pytest
-from beads_village.server import handle_request
+
+from beads_village import __version__
+from beads_village.server import (
+    LEGACY_VERSIONS,
+    MODERN_VERSIONS,
+    handle_request,
+)
+from beads_village.tools import TOOLS
+
+MODERN = MODERN_VERSIONS[0]
+
+
+def modern_meta(version=MODERN, caps=True):
+    meta = {"io.modelcontextprotocol/protocolVersion": version}
+    if caps:
+        meta["io.modelcontextprotocol/clientCapabilities"] = {}
+    return {"_meta": meta}
+
+
+# ---- legacy (initialize handshake) ----
 
 
 @pytest.mark.asyncio
-async def test_initialize():
+async def test_initialize_echoes_supported_legacy_version():
+    for v in LEGACY_VERSIONS:
+        resp = await handle_request(
+            {"method": "initialize", "id": 1, "params": {"protocolVersion": v}}
+        )
+        assert resp["result"]["protocolVersion"] == v
+        assert "tools" in resp["result"]["capabilities"]
+
+
+@pytest.mark.asyncio
+async def test_initialize_unknown_version_offers_newest_legacy():
+    resp = await handle_request(
+        {"method": "initialize", "id": 1, "params": {"protocolVersion": "1999-01-01"}}
+    )
+    assert resp["result"]["protocolVersion"] == LEGACY_VERSIONS[0]
+
+
+@pytest.mark.asyncio
+async def test_server_info_matches_package_version():
     resp = await handle_request({"method": "initialize", "id": 1, "params": {}})
-    assert resp["result"]["protocolVersion"] == "2024-11-05"
-    assert "tools" in resp["result"]["capabilities"]
+    assert resp["result"]["serverInfo"] == {
+        "name": "beads-village",
+        "version": __version__,
+    }
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    m = re.search(r'^version = "([^"]+)"', pyproject.read_text(), re.M)
+    assert m and m.group(1) == __version__
+
+
+@pytest.mark.asyncio
+async def test_instructions_tool_count_is_accurate():
+    resp = await handle_request({"method": "initialize", "id": 1, "params": {}})
+    assert f"({len(TOOLS)} tools)" in resp["result"]["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_notifications_get_no_response():
+    assert await handle_request({"method": "notifications/initialized"}) is None
+    assert await handle_request({"method": "notifications/whatever"}) is None
 
 
 @pytest.mark.asyncio
 async def test_tools_list_count():
     resp = await handle_request({"method": "tools/list", "id": 2, "params": {}})
     tools = resp["result"]["tools"]
-    assert len(tools) >= 21
+    assert len(tools) == len(TOOLS)
     names = [t["name"] for t in tools]
     assert "init" in names
     assert "claim" in names
@@ -22,7 +79,7 @@ async def test_tools_list_count():
 
 
 @pytest.mark.asyncio
-async def test_unknown_tool_returns_error():
+async def test_unknown_tool_returns_invalid_params():
     resp = await handle_request(
         {
             "method": "tools/call",
@@ -30,7 +87,12 @@ async def test_unknown_tool_returns_error():
             "params": {"name": "nonexistent", "arguments": {}},
         }
     )
-    assert "error" in resp
+    assert resp["error"]["code"] == -32602
+
+
+@pytest.mark.asyncio
+async def test_unknown_method():
+    resp = await handle_request({"method": "nope", "id": 9, "params": {}})
     assert resp["error"]["code"] == -32601
 
 
@@ -38,3 +100,64 @@ async def test_unknown_tool_returns_error():
 async def test_ping():
     resp = await handle_request({"method": "ping", "id": 4, "params": {}})
     assert resp["result"] == {}
+
+
+# ---- modern (per-request _meta, 2026-07-28) ----
+
+
+@pytest.mark.asyncio
+async def test_server_discover():
+    resp = await handle_request(
+        {"method": "server/discover", "id": "d1", "params": modern_meta()}
+    )
+    r = resp["result"]
+    assert r["resultType"] == "complete"
+    assert MODERN in r["supportedVersions"]
+    assert "tools" in r["capabilities"]
+    assert r["_meta"]["io.modelcontextprotocol/serverInfo"]["version"] == __version__
+    assert r["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_modern_unsupported_version():
+    resp = await handle_request(
+        {"method": "tools/list", "id": 5, "params": modern_meta("1900-01-01")}
+    )
+    err = resp["error"]
+    assert err["code"] == -32022
+    assert err["data"]["requested"] == "1900-01-01"
+    assert MODERN in err["data"]["supported"]
+
+
+@pytest.mark.asyncio
+async def test_modern_missing_client_capabilities():
+    resp = await handle_request(
+        {"method": "tools/list", "id": 6, "params": modern_meta(caps=False)}
+    )
+    assert resp["error"]["code"] == -32602
+
+
+@pytest.mark.asyncio
+async def test_modern_tools_list_without_handshake():
+    resp = await handle_request(
+        {"method": "tools/list", "id": 7, "params": modern_meta()}
+    )
+    r = resp["result"]
+    assert r["resultType"] == "complete"
+    assert len(r["tools"]) == len(TOOLS)
+    assert "io.modelcontextprotocol/serverInfo" in r["_meta"]
+
+
+@pytest.mark.asyncio
+async def test_modern_rejects_initialize():
+    resp = await handle_request(
+        {"method": "initialize", "id": 8, "params": modern_meta()}
+    )
+    assert "error" in resp
+
+
+@pytest.mark.asyncio
+async def test_legacy_results_have_no_modern_fields():
+    resp = await handle_request({"method": "tools/list", "id": 2, "params": {}})
+    assert "resultType" not in resp["result"]
+    assert "_meta" not in resp["result"]
