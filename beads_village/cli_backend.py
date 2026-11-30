@@ -1042,7 +1042,9 @@ class BeadsBackend:
         if isinstance(plan, dict) and "error" in plan:
             if "JSONL file not found" in str(plan["error"]):
                 return None, _NO_REVIEW  # nothing to import
-            return {"error": f"cannot check the import: {_br_reason(plan)}", "code": "SYNC_CHECK_FAILED", "hint": _READ_THE_DIFF}, _NO_REVIEW
+            why = _br_reason(plan)
+            return {"error": f"cannot check the import: {why}", "code": "SYNC_CHECK_FAILED",
+                    **({"hint": _READ_THE_DIFF} if "line " in why else {})}, _NO_REVIEW  # a line number: the JSONL is at fault, not the database
         try:
             path = os.path.realpath(plan["jsonl_path"])
         except (KeyError, TypeError, ValueError):
@@ -1058,7 +1060,8 @@ class BeadsBackend:
         try:
             before, after = self._trial_import(data, t)
         except _TrialError as e:
-            return {"error": f"cannot check the import: {_plain(e)} Nothing was imported.", "code": "SYNC_CHECK_FAILED", "hint": _READ_THE_DIFF}, _NO_REVIEW
+            return {"error": f"cannot check the import: {_plain(e)} Nothing was imported.", "code": "SYNC_CHECK_FAILED",
+                    **({"hint": _READ_THE_DIFF} if "br refuses this JSONL" in str(e) else {})}, _NO_REVIEW
         changed: List[str] = []
         approved: Dict[str, Tuple[str, str]] = {}
         hidden_ok = set()

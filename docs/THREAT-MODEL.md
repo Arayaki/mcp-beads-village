@@ -264,8 +264,8 @@ Known limits:
   healthy database it keeps owners). The guard does not judge timestamps, and it compares only assignee,
   status and the template flag: the title,
   description and notes of a claimed issue are not compared, so a JSONL change
-  can rewrite what an agent reads in its own claim. **The post-import check** (a last guard,
-  since br now reads the snapshot): after the import the claimed issues are read again; any whose
+  can rewrite what an agent reads in its own claim. **The post-import check** (a last guard, since br now reads the snapshot; the check is not atomic with a `br`
+  run by hand): after the import the claimed issues are read again; any whose
   assignee or status changed is put back (`br update --assignee --status
   --no-auto-flush`, so the JSONL is left for a person to read) and the call
   reports each id with what it found (`ok:0`, "put back"). An accepted id is
