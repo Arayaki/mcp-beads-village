@@ -327,14 +327,19 @@ async def test_b4_cleanup_removes_expired_locks_only(br_ws):
 
     from beads_village.state import reservation_dir
 
+    from beads_village.helpers import path_hash
+
     d = reservation_dir()
     now = datetime.now()
+    # L1 only treats files named by path_hash as locks (A7), so name the fixtures that way.
+    files = {}
     for name, exp in (("old", now - timedelta(minutes=5)), ("live", now + timedelta(minutes=5))):
-        with open(os.path.join(d, f"{name}.json"), "w") as f:
+        files[name] = os.path.join(d, f"{path_hash(name)}.json")
+        with open(files[name], "w") as f:
             json.dump({"agent": "a-1", "path": name, "expires": exp.isoformat()}, f)
     r = await call("cleanup", {"days": 1})
     assert r["locks_expired"] == 1
-    assert not os.path.exists(os.path.join(d, "old.json")) and os.path.exists(os.path.join(d, "live.json"))
+    assert not os.path.exists(files["old"]) and os.path.exists(files["live"])
 
 
 @pytest.mark.asyncio
