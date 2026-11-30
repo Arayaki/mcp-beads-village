@@ -300,8 +300,8 @@ status(include_bv=True)
 ┌─────────────────────────────────────────────────────────────┐
 │  In the workspace:   .beads/ (tasks, shared via Git)        │
 │                      .reservations/ (file locks, local)     │
-│  In ~/.beads-village/: mail.db per workspace and per team,  │
-│                      agent registry (private, 0700/0600)    │
+│  In ~/.beads-village/: mail.db + context.db per workspace,  │
+│                      team mail, agent registry (0700/0600)  │
 └─────────────────────────────────────────────────────────────┘
         ▲               ▲                  ▲
         │               │                  │
@@ -366,7 +366,7 @@ What this means in practice:
 - Every tool call is checked against a strict schema. Ids, team and agent names are validated before they become a path, a file name or a `br` argument, and `br` always gets `--` before user values.
 - `init(ws=...)` cannot leave the start workspace unless you allow it (`BEADS_ALLOWED_WS`, `BEADS_ALLOW_ANY_WS=1`).
 - `done` and `update` act only on your own issues (or unassigned ones); take over abandoned work with `reclaim`.
-- Mail databases and the agent registry live in `~/.beads-village/`, not in the repo. File locks (`.reservations/`) and the stored-output index (`.mail/context.db`) stay in the workspace. All of it is private (directories 0700, files 0600), and a symlink in one of these places is refused.
+- Mail databases and the agent registry live in `~/.beads-village/`, not in the repo. Mail databases, the stored-output index (`context.db`, per workspace in `~/.beads-village/.workspaces/<hash>/`) and the agent registry live there; only file locks (`.reservations/`) stay in the workspace. All of it is private (directories 0700, files 0600), and a symlink in one of these places is refused.
 - Nothing from the repo is executed: no `bv` from the workspace, relative `PATH` entries are ignored when looking for `br`, `bv` and terminals, and the launcher keeps the current directory off Python's import path.
 - Install steps are pinned and verified (see Quick Start). The setup wizard asks before it installs or writes anything.
 - Teams are separate namespaces, not an access boundary. Do not put secrets in messages.
@@ -416,7 +416,7 @@ npx beads-village@<version> --help
 - `init(ws=)` stays inside the start workspace or `BEADS_ALLOWED_WS` (`BEADS_ALLOW_ANY_WS=1` restores the old behaviour); `init` changes nothing when it fails; an invalid `BEADS_AGENT` stops the server at start
 - `done` and `update` are owner-only and use `--if-unchanged`; `done` releases only your own locks
 - Locks: linear-time glob matching, symlinks resolved, `ttl` 1-3600, max 50 paths per call and 100 locks per agent, forged lock files bounded; one cross-platform lock primitive
-- Messaging: read/ack state per agent, `search_messages` only returns messages you may read, `ack_message(global=)` removes cross-mailbox ambiguity, replies only for `ack_required`; workspace `mail.db` moved to `~/.beads-village/.workspaces/<hash>/` (old local mail in `<workspace>/.mail/*.db` is not migrated); agent registry moved to `~/.beads-village/<team>/agents/registry/`
+- Messaging: read/ack state per agent, `search_messages` only returns messages you may read, `ack_message(global=)` removes cross-mailbox ambiguity, replies only for `ack_required`; workspace `mail.db` and the stored-output index `context.db` moved to `~/.beads-village/.workspaces/<hash>/` (old local mail in `<workspace>/.mail/*.db` is not migrated); agent registry moved to `~/.beads-village/<team>/agents/registry/`
 - Dashboard: no markup injection, agents come from the registry only, `br show` gets a validated id
 - `doctor()` is check-only (`repair=true` repairs); `cleanup(days)` prunes stored output and expired locks, closed issues only with `issues=true`; `defer(until=)` works
 - `batch` refuses `cleanup`, `doctor`, `reclaim`, and more than 10 writes
@@ -443,7 +443,7 @@ npx beads-village@<version> --help
 - Agent heartbeat is refreshed on every tool call
 
 - Context saving, adapted from [context-mode](https://github.com/mksglu/context-mode):
-  - Run, then replace: any tool result over 4 KB is chunked into a local SQLite FTS5 index (`.mail/context.db`); the agent gets the chunks that best match `intent=` (BM25), a `ref`, and `find(query, ref)` for the rest. `full=true` bypasses
+  - Run, then replace: any tool result over 4 KB is chunked into a local SQLite FTS5 index (`context.db`, in `~/.beads-village/.workspaces/<hash>/`, outside the repo); the agent gets the chunks that best match `intent=` (BM25), a `ref`, and `find(query, ref)` for the rest. `full=true` bypasses
   - `batch(ops, queries)`: gather and ask in one round trip; only the chunks that answer the queries return. Without queries, results are clipped head 60% + tail 40%
   - `resume()`: deterministic 2 KB state block (task, acceptance left, last note, locks, unread, recent errors), whole items or pointers, never cut text. Finds open claims by assignee after a restart
   - Every call is journaled; `status(include_stats=true)` shows raw vs sent bytes per tool
@@ -571,7 +571,7 @@ npx beads-village@<version> --help
 <summary><strong>v1.1.2</strong> - Role-Based Task Assignment</summary>
 
 - **Leader/Worker agents** - `init(leader=true)` for leaders, `init(role="fe")` for workers
-- **Role tags on tasks** - `add(tags=["fe"])` to assign tasks to specific roles
+- **Role tags on tasks** - `add(title="...", tags=["fe"])` to assign tasks to specific roles
 - **Auto-filtered claim** - Workers only see tasks matching their role
 - **assign() tool** - Leaders can explicitly assign tasks to roles
 </details>

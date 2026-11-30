@@ -72,3 +72,18 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
 Windows paths and ACLs, NFS flock semantics, Windows reserved names
 (`CON`, `NUL`) as team names, and `br` 0.8+ flag changes are not covered.
 The Windows branch of `file_lock` is untested.
+
+Known limits:
+
+- **Stored output and mail are per agent id, and the id is self-chosen.** The
+  context store and the mail databases live in `~/.beads-village/` (outside the
+  repo), so a repo cannot ship one. Another same-user process can still write rows
+  tagged with your agent id.
+- **`assign` has no owner check.** It only adds a role label; `leader` is
+  self-granted.
+- **Installer trust.** The setup wizard verifies the sha256 of the pinned
+  `install.sh`; that script then trusts GitHub release assets. A project `.npmrc`,
+  a local `node_modules/beads-village` and pyenv/asdf shims that read
+  `.python-version` from the current directory are not handled.
+- **Legacy mail.** Senders of old `.mail/*.json` files are shown as
+  `legacy:<file>` and are never an agent id.

@@ -251,9 +251,9 @@ A team is a separate **namespace** for team mail and the agent registry. It is *
 └── default/               # All unassigned agents
 ```
 
-**Scoping**: Workspace mail (`~/.beads-village/.workspaces/<hash>/mail.db`) = this workspace only. Team mail (`~/.beads-village/{team}/mail/`) = all agents in team. Directories are created 0700 and files 0600; a symlink in place of one of these directories is refused. Older workspace mail kept in `<workspace>/.mail/*.db` is not read or migrated.
+**Scoping**: Workspace mail (`~/.beads-village/.workspaces/<hash>/mail.db`) = this workspace only; the stored-output index (`find`) lives next to it (`context.db`). Team mail (`~/.beads-village/{team}/mail/`) = all agents in team. Directories are created 0700 and files 0600; a symlink in place of one of these directories is refused. Older workspace mail kept in `<workspace>/.mail/*.db` is not read or migrated.
 
-Files that come from the repo (`.mail/*.json`, `.reservations/*.json`, `.beads-village/agents.json`) are treated as untrusted. Liveness data read from them is advisory and never decides who owns an issue. Stored tool output (`find`) still lives in `<workspace>/.mail/context.db`.
+Files that come from the repo (`.mail/*.json`, `.reservations/*.json`, `.beads-village/agents.json`) are treated as untrusted. Liveness data read from them is advisory and never decides who owns an issue. Stored tool output (`find`) lives in `~/.beads-village/.workspaces/<hash>/context.db`, outside the repo, so a repo cannot ship a database for the server to open.
 
 ---
 

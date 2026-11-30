@@ -270,7 +270,9 @@ init(team="alpha")
 │   ├── mail/                    # Team broadcasts
 │   └── agents/registry/         # Team registry, one file per agent
 ├── internal-tools/              # Team B (separate namespace)
-├── .workspaces/<hash>/mail.db   # Workspace mail, kept outside the repo
+├── .workspaces/<hash>/          # Per workspace, kept outside the repo
+│   ├── mail.db                  # Workspace mail
+│   └── context.db               # Stored tool output (find)
 └── default/                     # Unassigned agents
 ```
 
