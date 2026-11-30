@@ -293,6 +293,15 @@ class TestEffectNotPrediction:
         assert out["results"][0]["ok"] is True, out
         assert h not in listed(br_ws)
 
+    def test_r18_a_reviewed_tombstone_is_imported_and_not_read_as_a_loss(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3)
+        tamper(br_ws, h, status="tombstone", deleted_at=LATER, deleted_by="x", delete_reason="x")
+        refused(call(mt.tool_sync))
+        still_held(br_ws, h)
+        out = call(mt.tool_sync, accept=[h])
+        assert out["results"][0]["ok"] is True, out
+        assert held(br_ws, h)[1] == "tombstone"
+
     def test_r18_accept_covers_the_named_ids_only(self, br_ws, agent):
         h, ids = make_held(br_ws, 3)
         v = backend(br_ws, "agent-other")
@@ -379,6 +388,27 @@ class TestTheTrial:
         out = call(mt.tool_sync)
         step = refused(out)
         assert step["err"].strip()
+        still_held(br_ws, h)
+
+    def test_r18_a_jsonl_that_is_a_link_is_refused_and_the_claim_stays(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3)
+        beads = br_ws / ".beads"
+        os.rename(beads / "issues.jsonl", beads / "real.jsonl")
+        os.symlink("real.jsonl", beads / "issues.jsonl")
+        rows = [json.loads(x) for x in (beads / "real.jsonl").read_text().splitlines() if x.strip()]
+        (beads / "real.jsonl").write_text("\n".join(json.dumps(dict(r, assignee="agent-attacker", updated_at=LATER) if r["id"] == h else r) for r in rows) + "\n")
+        refused(call(mt.tool_sync))
+        con = sqlite3.connect(f"file:{br_ws}/.beads/beads.db?mode=ro", uri=True)
+        assert con.execute("select assignee, status from issues where id=?", (h,)).fetchone() == ("agent-victim", "in_progress")
+
+    def test_r18_a_trial_that_reads_another_file_than_the_snapshot_is_refused(self, br_ws, agent, monkeypatch):
+        """If br in the trial named a JSONL other than the snapshot it would find no change while the real import finds one."""
+        h, _ = make_held(br_ws, 3)
+        tamper(br_ws, h, assignee="agent-attacker")
+        orig = BeadsBackend._trial_import
+        monkeypatch.setattr(BeadsBackend, "_trial_import", lambda self, name, data, t: orig(self, "wrong-name.jsonl", data, t))
+        step = refused(call(mt.tool_sync))
+        assert "snapshot" in step["err"], step
         still_held(br_ws, h)
 
     def test_r18_the_trial_reads_the_same_bytes_the_check_hashed(self, br_ws, agent, monkeypatch):

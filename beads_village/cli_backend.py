@@ -1047,7 +1047,7 @@ class BeadsBackend:
                     "with an id, a symlink, or too large). Nothing was imported.", "code": "SYNC_CHECK_FAILED",
                     "hint": "A person reads `git diff .beads/issues.jsonl` and fixes or reverts it. The database and the owners are as they were."}, _NO_REVIEW
         try:
-            before, after = self._trial_import(path, data, t)
+            before, after = self._trial_import(plan["jsonl_path"], data, t)
         except _TrialError as e:
             return {"error": f"cannot check the import: {_plain(e)} Nothing was imported.", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         digest = _digest(data)
@@ -1091,7 +1091,7 @@ class BeadsBackend:
             return None, review
         return self._refusal(changed, ""), review
 
-    def _trial_import(self, path: str, data: bytes, t: float) -> Tuple[Dict[str, Tuple[str, str, int]], Dict[str, Tuple[str, str, int]]]:
+    def _trial_import(self, jsonl_name: str, data: bytes, t: float) -> Tuple[Dict[str, Tuple[str, str, int]], Dict[str, Tuple[str, str, int]]]:
         """Run the import on a private copy of the database, reading `data` (the snapshot of the JSONL), and return
         the held rows before (the real database) and after (the copy). The copy lives in a 0700 directory of the
         village's own data (outside the repo) and is removed whatever happens. Raises _TrialError."""
@@ -1109,15 +1109,15 @@ class BeadsBackend:
             beads = os.path.join(tdir, ".beads")
             os.mkdir(beads, 0o700)
             real = self.beads_dir()
-            before = _held_rows(self.db_path(), True)
             copy = os.path.join(beads, "beads.db")
             _copy_db(self.db_path(), copy)
+            before = _held_rows(copy, True)  # read from the copy, so before and after are one database, not two reads of a live one
             for name in (br_settings.PROJECT_CONFIG, "metadata.json"):  # small files `workspace_error` has judged: br reads them on import
                 src = _read_small_file(os.path.join(real, name))
                 if src is not None:
                     with open(os.path.join(beads, name), "wb") as f:
                         f.write(src)
-            snap = os.path.join(beads, os.path.basename(path))
+            snap = os.path.join(beads, os.path.basename(jsonl_name))
             with open(snap, "wb") as f:
                 f.write(data)
             self._run_trial(snap, copy, t)
@@ -1130,16 +1130,29 @@ class BeadsBackend:
     def _run_trial(self, snap: str, copy: str, t: float) -> None:
         """`br sync --import-only` on the copy, with the argv and the scrubbed environment of the real import, in the
         copy's own directory. Raises _TrialError when br refuses it or fails: the real import would."""
-        cmd = [("--db=" + copy) if a.startswith("--db=") else a for a in self.build_cmd("sync", "--import-only")]
         tdir = os.path.dirname(os.path.dirname(copy))
         env = trusted_env(self.actor, self.working_dir)
         env["BEADS_DIR"] = os.path.dirname(copy)
+
+        def br(*args: str):
+            cmd = [("--db=" + copy) if a.startswith("--db=") else a for a in self.build_cmd(*args)]
+            try:
+                return subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=tdir, env=env)
+            except subprocess.TimeoutExpired:
+                raise _TrialError("the trial import timed out.") from None
+            except FileNotFoundError as e:
+                raise _TrialError(str(e) or "br CLI not found.") from None
+
+        # The trial must read the file it was given: br names its JSONL itself (metadata.json, the directory's files),
+        # and an import that found no file, or another one, would show no change while the real import shows one.
+        plan = br("sync", "--reconcile", "--dry-run")
         try:
-            proc = subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=tdir, env=env)
-        except subprocess.TimeoutExpired:
-            raise _TrialError("the trial import timed out.") from None
-        except FileNotFoundError as e:
-            raise _TrialError(str(e) or "br CLI not found.") from None
+            seen = os.path.realpath(json.loads(plan.stdout.decode())["jsonl_path"])
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+            seen = None
+        if seen != os.path.realpath(snap):
+            raise _TrialError("br did not read the snapshot of the JSONL in the trial.")
+        proc = br("sync", "--import-only")
         if proc.returncode != 0:
             out = proc.stdout.decode("utf-8", "replace").strip() if proc.stdout else ""
             msg = _json_error_message(out) or (proc.stderr.decode("utf-8", "replace")[:200] if proc.stderr else "") or f"br exited with code {proc.returncode}"
