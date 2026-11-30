@@ -134,10 +134,18 @@ Known limits:
   with the import**: the guard reads the JSONL, then br reads it again, and a
   writer that is not a village agent (a `git pull`) can change the file in
   between. So after the import the claimed issues are read again; any whose
-  assignee or status changed and was not accepted is put back
-  (`br update --assignee --status`) and the call reports the ids (`ok:0`, "put
-  back"). Residual: a `br` run by hand in that window can still write, and the
-  restore is a new write, so the JSONL stays newer than the database until a
+  assignee or status changed is put back (`br update --assignee --status
+  --no-auto-flush`, so the JSONL is left for a person to read) and the call
+  reports each id with what it found (`ok:0`, "put back"). An accepted id is
+  checked against the row the reviewer saw, not exempted. The restore runs under
+  the owner lock, as does `reclaim`, so a legitimate takeover cannot land inside
+  an import. The guard and the check read who holds what with `br show` as well as
+  `br list`, because `list` does not show template rows (a held issue turned into
+  a template would vanish from every check); a JSONL row with `is_template` for a
+  held issue is refused like an owner change. Residual: a row that the racing
+  writer turns into a `tombstone` cannot be restored (`br update` and `reopen`
+  refuse tombstones): the reply says so, naming the id; a `br` run by hand in
+  that window can still write; the JSONL stays newer than the database until a
   person imports or reverts it. `done` never syncs. The refusal names the ids; until a
   person imports or reverts the JSONL, br answers `SYNC_CONFLICT` to every read
   (a single edit of `issues.jsonl` can freeze reads for all agents: a known

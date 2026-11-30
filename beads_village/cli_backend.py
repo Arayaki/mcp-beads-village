@@ -181,6 +181,7 @@ _OWNED: Dict[Tuple[str, ...], slice] = {
     ("dep", "add"): slice(0, 1),
 }
 _UNOWNED_OK = {("delete",): frozenset({"closed", "tombstone"})}
+_LOCKED_WRITES = {("coordination", "reclaim")}
 _NEEDS_CLEAN_JSONL = {("create",)}  # a write with no owner read before it
 _CONDITIONAL = {("update",), ("close",)}  # take --if-unchanged: the sink adds it from its own read
 _GROUPS = {"dep", "coordination"}  # commands whose 2nd token is a subcommand
@@ -235,6 +236,14 @@ def _json_error_message(stdout: str) -> str:
     code = err.get("code", "")
     message = err.get("message", "")
     return f"{code}: {message}" if code else str(message)
+
+
+def _valid_id(i: str) -> bool:
+    try:
+        safety.validate_issue_id(i)
+        return True
+    except safety.SafetyError:
+        return False
 
 
 _MAX_REDIRECT_BYTES = 4096
@@ -536,6 +545,11 @@ class BeadsBackend:
             bad = self.workspace_error()
             if bad:
                 return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}
+            if key in _LOCKED_WRITES:
+                # reclaim has its own policy (not `_OWNED`) but must not interleave with the guarded import,
+                # whose post-check would take a legitimate takeover for a JSONL change.
+                with self._owner_lock(t):
+                    return self._exec(cmd, t, unwrap, report_nonzero)
             if key in _NEEDS_CLEAN_JSONL:
                 # `create` does not read first, and its auto-flush would record a JSONL nobody imported
                 # as exported, after which `sync` imports nothing and every read answers SYNC_CONFLICT
@@ -612,6 +626,44 @@ class BeadsBackend:
                     return broken, proc
             return None, proc
 
+    def _show_existing(self, ids: List[str], t: float, budget: Optional[List[int]] = None) -> Optional[List[dict]]:
+        """`show --allow-stale` for ids, tolerating ids that are not in the database (br fails the whole
+        call for one of them, so a failing chunk is halved). Ids a village agent could not hold (the id
+        validator refuses them) are skipped. None when a call fails for another reason or the budget (60
+        calls) runs out: the caller fails closed."""
+        budget = [60] if budget is None else budget
+        ok_ids = []
+        for i in ids:
+            try:
+                ok_ids.append(safety.validate_issue_id(i))
+            except safety.SafetyError:
+                continue
+        found: List[dict] = []
+        for k in range(0, len(ok_ids), 50):
+            chunk = ok_ids[k:k + 50]
+            if budget[0] <= 0:
+                return None
+            budget[0] -= 1
+            cmd = self._build("show", *chunk)[1]
+            cmd.insert(cmd.index("--"), "--allow-stale")  # not in the grammar: the JSONL is newer than the database here
+            out = self._exec(cmd, t, True, False)
+            if isinstance(out, dict) and out.get("code") == "ISSUE_NOT_FOUND" and len(chunk) > 1:
+                half = len(chunk) // 2
+                a = self._show_existing(chunk[:half], t, budget)
+                b = self._show_existing(chunk[half:], t, budget)
+                if a is None or b is None:
+                    return None
+                found += a + b
+            elif isinstance(out, dict) and out.get("code") == "ISSUE_NOT_FOUND":
+                continue
+            elif isinstance(out, dict) and "error" not in out and "id" in out:
+                found.append(out)
+            elif isinstance(out, list):
+                found += out
+            else:
+                return None
+        return found
+
     def _claims(self, t: float) -> Optional[Dict[str, Tuple[str, str]]]:
         """{id: (assignee, status)} of every issue somebody holds, read from the database as it is
         (`--allow-stale`: the JSONL may be newer). None when it cannot be read."""
@@ -622,7 +674,7 @@ class BeadsBackend:
             r["id"]: (r.get("assignee") or "", r.get("status") or "")
             for r in db
             if isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("assignee")
-            and r.get("status") not in ("closed", "tombstone")
+            and r.get("status") not in ("closed", "tombstone") and _valid_id(r["id"])
         }
 
     def _undo_unapproved(self, before: Dict[str, Tuple[str, str]], accepted: set, t: float) -> Optional[dict]:
@@ -635,25 +687,40 @@ class BeadsBackend:
                     "code": "SYNC_CHECK_FAILED"}
         cur = {r["id"]: (r.get("assignee") or "", r.get("status") or "")
                for r in now if isinstance(r, dict) and isinstance(r.get("id"), str)}
-        changed = [i for i, held in before.items() if i not in accepted and cur.get(i) != held]
+        # What each held issue must look like now: what it was, or for an accepted id what the reviewed
+        # row said (a change after the review is not covered).
+        approved = getattr(self, "_approved", {})
+        want = {i: (approved.get(i, held) if i in accepted else held) for i, held in before.items()}
+        hidden_ok = getattr(self, "_hidden_ok", set())  # reviewed as a template: it is meant to leave `list`
+        changed = [i for i, w in want.items() if cur.get(i) != w and not (i in accepted and i in hidden_ok and i not in cur)]
         if not changed:
             return None
         failed = []
+        seen = []
         for iid in changed:
-            assignee, status = before[iid]
-            # Not in the grammar on purpose (`update --status` can close or reopen): added here, after the
-            # validated argv, for this one undo and nothing a caller can reach.
-            cmd = self._build("update", iid)[1]
-            cmd[cmd.index("--"):cmd.index("--")] = [f"--assignee={assignee}", f"--status={status}"]
-            out = self._exec(cmd, t, True, False)
-            if isinstance(out, dict) and out.get("error"):
-                failed.append(iid)
-        shown = ", ".join(changed[:20])
+            seen.append(f"{iid}: {cur[iid][0] or '-'}/{cur[iid][1]}" if iid in cur else f"{iid}: not listed")
+            assignee, status = want[iid]
+            if iid not in cur:
+                failed.append(iid)  # gone from `list` (a template or a tombstone): `update` cannot bring it back
+                continue
+            try:
+                # Not in the grammar on purpose (`update --status` can close or reopen): added here, after the
+                # validated argv, for this one undo and nothing a caller can reach. No auto-flush: the JSONL is
+                # left as it is, so the person can see what was written to it.
+                cmd = self._build("update", iid)[1]
+                cut = cmd.index("--")
+                cmd[cut:cut] = [f"--assignee={assignee}", f"--status={status}", "--no-auto-flush"]
+                out = self._exec(cmd, t, True, False)
+                if isinstance(out, dict) and out.get("error"):
+                    failed.append(iid)
+            except Exception:
+                failed.append(iid)  # one failing id must not stop the others
         return {
-            "error": f"the JSONL changed while the import ran and changed claimed issues: {shown}. "
+            "error": f"the JSONL changed while the import ran and changed claimed issues ({'; '.join(seen[:20])}). "
             + ("They could not all be put back (" + ", ".join(failed[:20]) + "): check them with show(). "
                if failed else "The owner and status were put back. ")
-            + "Review `git diff .beads/issues.jsonl`; br answers SYNC_CONFLICT until the JSONL is imported or reverted.",
+            + "Review `git diff .beads/issues.jsonl` (git log -p tells who edited it); br answers SYNC_CONFLICT "
+            "until the JSONL is imported or reverted.",
             "code": "NOT_OWNER",
             "ids": changed[:100],
         }
@@ -689,7 +756,17 @@ class BeadsBackend:
             return {"error": "cannot check the import: JSONL or database unreadable", "code": "SYNC_CHECK_FAILED"}
         wanted = set(ids) if isinstance(ids, list) and len(ids) >= updated else None  # None: preview was cut
         have = {r.get("id"): r for r in db if isinstance(r, dict)}
+        # `br list` does not list template rows, so a held issue that is one would be invisible to this
+        # check. Rows br will write (or, with a cut preview, any row of the file) that `list` did not show
+        # are read with `show`, which does (R10 break 2 P1-1).
+        missing = [r["id"] for r in rows if r["id"] not in have and (wanted is None or r["id"] in wanted)]
+        if missing:
+            found = self._show_existing(missing, t)
+            if found is None:
+                return {"error": "cannot check the import: some rows could not be read", "code": "SYNC_CHECK_FAILED"}
+            have.update({r["id"]: r for r in found if isinstance(r, dict) and isinstance(r.get("id"), str)})
         changed = []
+        approved, hidden_ok = {}, set()
         for row in rows:
             cur = have.get(row.get("id"))
             if cur is None or (wanted is not None and row["id"] not in wanted):
@@ -699,9 +776,14 @@ class BeadsBackend:
             # br's own plan (`wanted`) says which rows it will write. "Newer than the database row" is not
             # re-derived here: br and Python read timestamps differently (nanoseconds, >64 characters, `UTC`,
             # `:60`). Only when the preview was cut (wanted is None) is every row compared, whatever its age.
-            if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status"):
+            # A held issue turned into a template drops out of `br list` and out of every later check.
+            if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status") or row.get("is_template"):
                 if row["id"] not in changed:
                     changed.append(row["id"])
+                approved[row["id"]] = (row.get("assignee") or "", row.get("status") or "")
+                if row.get("is_template"):
+                    hidden_ok.add(row["id"])
+        self._approved, self._hidden_ok = approved, hidden_ok  # what an `accept` vouches for, per id: `run_import` checks the result against it
         if not changed:
             return None
         accepted = set(accept or ())
@@ -715,7 +797,7 @@ class BeadsBackend:
                 return self._refusal(rest, "not covered by accept=")
             if any(
                 isinstance(r, dict) and r.get("assignee") == self.actor and r.get("status") not in ("closed", "tombstone")
-                for r in db
+                for r in have.values()
             ):
                 return {
                     "error": f"agent {self.actor} holds a claim and cannot accept an import of other agents' changes. "

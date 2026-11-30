@@ -698,6 +698,7 @@ def _utf8(s: str) -> bool:
         return False
 
 
+_NOTE_BAD = set("*?[]{}\"'`\\")  # glob characters and quotes: the note would give wrong advice or read as text
 _NOTE_SCAN_LIMIT = 2000  # shortcut: only the first N top-level entries are looked at, enough for a hint
 
 
@@ -717,7 +718,7 @@ def _top_dirs() -> List[str]:
                 except OSError:
                     continue
                 name = entry.name
-                if is_dir and name.isprintable() and len(name) <= 100 and _utf8(name):
+                if is_dir and name.isprintable() and len(name) <= 40 and _utf8(name) and not (set(name) & _NOTE_BAD):
                     found.append(name)
     except OSError:
         pass
