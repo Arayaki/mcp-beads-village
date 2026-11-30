@@ -390,6 +390,23 @@ def test_open_private_refuses_fifo_without_hanging(tmp_path):
 
 
 @needs_posix
+def test_open_private_truncates_only_our_regular_files(tmp_path):
+    p = tmp_path / "f"
+    p.write_text("old data")
+    os.close(sf.open_private(str(p), os.O_WRONLY | os.O_TRUNC))
+    assert p.read_text() == ""
+    victim = tmp_path / "victim"
+    victim.write_text("keep me")
+    (tmp_path / "ln").symlink_to(victim)
+    with pytest.raises(UnsafePath):
+        sf.open_private(str(tmp_path / "ln"), os.O_WRONLY | os.O_TRUNC)
+    assert victim.read_text() == "keep me"
+    os.mkfifo(tmp_path / "fifo")
+    with pytest.raises((UnsafePath, OSError)):
+        sf.open_private(str(tmp_path / "fifo"), os.O_RDWR | os.O_TRUNC)
+
+
+@needs_posix
 def test_open_private_refuses_directory_and_device(tmp_path):
     with pytest.raises(UnsafePath):
         sf.open_private(str(tmp_path), os.O_RDONLY)
@@ -563,6 +580,7 @@ def test_load_json_dict_ok(tmp_path):
     b"\xff\xfe{}", b"\x00", "{'a': 1}",
     "[" * 200_000, '{"a":' * 100_000, "[" * 200_000 + "]" * 200_000,
     "1" * 5000, '{"n": ' + "9" * 6000 + "}",
+    '{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}',
 ])
 def test_load_json_dict_returns_none_on_bad_content(tmp_path, body):
     assert sf.load_json_dict(_w(tmp_path, body)) is None

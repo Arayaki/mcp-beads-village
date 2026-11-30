@@ -324,13 +324,16 @@ def open_private(path: str, flags: int, mode: int = 0o600) -> int:
     """`os.open` that refuses symlinks and non-regular files. Returns an fd.
 
     Adds O_NOFOLLOW, O_CLOEXEC and O_NONBLOCK (so a FIFO cannot block the
-    server). New files get `mode` (default 0600). An existing file owned by the
+    server). New files get `mode` (default 0600); O_TRUNC truncates only after the checks. An existing file owned by the
     current user that is looser than `mode` is tightened with fchmod. Raises
     UnsafePath for a symlink, a FIFO/device/dir, or a file owned by someone
     else; other OS errors (ENOENT, EACCES) propagate as OSError.
     """
+    # O_TRUNC is applied only after the checks below: truncating first would
+    # already have destroyed a file that turns out not to be ours.
+    truncate = bool(flags & os.O_TRUNC)
     try:
-        fd = os.open(path, flags | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK | _O_BINARY, mode)
+        fd = os.open(path, (flags & ~os.O_TRUNC) | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK | _O_BINARY, mode)
     except OSError as e:
         if e.errno in _symlink_errnos():
             raise UnsafePath("refusing to open a symlink") from None
@@ -341,6 +344,8 @@ def open_private(path: str, flags: int, mode: int = 0o600) -> int:
             raise UnsafePath("not a regular file owned by the current user")
         if (st.st_mode & 0o777) & ~mode and hasattr(os, "fchmod"):
             os.fchmod(fd, (st.st_mode & 0o777) & mode)
+        if truncate:
+            os.ftruncate(fd, 0)
     except BaseException:
         os.close(fd)
         raise
@@ -438,10 +443,14 @@ except ImportError:  # Windows
 
 # ---------------------------------------------------------------- untrusted files
 
+def _reject_constant(name: str) -> None:
+    raise ValueError(name)  # NaN / Infinity / -Infinity are not JSON
+
+
 def load_json_dict(path: str, max_bytes: int = 1 << 20) -> Optional[dict]:
     """Read a JSON object from an untrusted file. Returns None on ANY problem
-    (missing, symlink, FIFO, not ours, too big, bad UTF-8, bad JSON, nesting too
-    deep, not an object). Never raises. Size is checked on the open descriptor,
+    (missing, symlink, FIFO, not ours, too big, bad UTF-8, bad JSON, NaN/Infinity,
+    nesting too deep, not an object). Never raises. Size is checked on the open descriptor,
     so a file that grows after the check is still capped at `max_bytes`."""
     try:
         fd = open_private(path, os.O_RDONLY)
@@ -454,7 +463,7 @@ def load_json_dict(path: str, max_bytes: int = 1 << 20) -> Optional[dict]:
             os.close(fd)
         if len(raw) > max_bytes:
             return None
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
     except Exception:  # includes RecursionError, MemoryError, ValueError, OSError, UnsafePath
         return None
     return data if isinstance(data, dict) else None
