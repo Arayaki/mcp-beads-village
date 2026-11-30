@@ -366,6 +366,8 @@ async def test_b4_cleanup_issues_optin_deletes_only_old_closed(br_ws):
 
     async def fake_br(*a, **k):
         seen.append(a)
+        if a[0] == "show":  # the re-read before deleting
+            return [{"id": i, "status": "closed"} for i in a[1:] if i.startswith("x-")]
         return listed if a[0] == "list" else {"ok": 1}
 
     with patch.object(mt, "br", side_effect=fake_br):
@@ -615,7 +617,8 @@ def test_b9_bv_values_are_joined_and_flags_allow_listed(bv_env):
 # ------------------------------------------------------------------ B-7: terminals
 
 PLATFORMS = ["linux", "darwin", "win32"]
-HOSTILE_WS = ['/tmp/a"; touch /tmp/pwn #', "/tmp/$(id)`id`", "/tmp/a b\nc", "/tmp/it's", "/tmp/a & calc", "/tmp/%PATH%\\x"]
+HOSTILE_WS = ['/tmp/a"; touch /tmp/pwn #', "/tmp/$(id)`id`", "/tmp/a b;c", "/tmp/it's", "/tmp/a & calc", "/tmp/%PATH%\\x"]
+PKG_ROOT = str(Path(safety.__file__).resolve().parent.parent)
 
 
 @pytest.fixture
@@ -652,7 +655,7 @@ async def test_b7_village_tui_linux_never_builds_a_shell_string(popen_spy, monke
     # the path is its own argv item (or the value of --working-directory=), never inside a longer string
     assert ws_path in cmd
     assert all(ws_path not in t or t in (ws_path, f"--working-directory={ws_path}") for t in cmd)
-    assert kw.get("cwd") == ws_path
+    assert kw.get("cwd") == PKG_ROOT != ws_path  # `python -m` must not start in the repo
 
 
 @pytest.mark.asyncio
@@ -669,7 +672,7 @@ async def test_b7_village_tui_macos_passes_paths_as_applescript_argv(popen_spy, 
     script_lines = [cmd[i + 1] for i, t in enumerate(cmd) if t == "-e"]
     assert all(ws_path not in line for line in script_lines), "path inside AppleScript source"
     cwd_arg, shell_cmd = cmd[-2], cmd[-1]
-    assert cwd_arg == ws_path
+    assert cwd_arg == PKG_ROOT
     assert shlex.split(shell_cmd)[-1] == ws_path  # quoted for the shell, round-trips exactly
 
 
@@ -843,3 +846,158 @@ async def test_init_through_the_sink(ws, agent):
     r = json.loads(await TOOLS["init"]["fn"]({}))
     assert r.get("ok") == 1, r
     assert (ws / ".beads").is_dir()
+
+
+# ------------------------------------------------------------------ review round: found by the adversarial pass
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plat", PLATFORMS)
+@pytest.mark.parametrize("bad", ["/tmp/a\x03; touch /tmp/pwn #\r", "/tmp/a\nb", "/tmp/a\x1b[2J"])
+async def test_r1_control_characters_never_reach_a_terminal(popen_spy, monkeypatch, plat, bad):
+    from beads_village import state
+
+    monkeypatch.setattr(sys, "platform", plat)
+    monkeypatch.setattr(state, "WS", bad)
+    _all_terms(monkeypatch, "xterm")
+    with pytest.raises(safety.ArgError):
+        await bv_tools.tool_village_tui({})
+    assert popen_spy == []
+    m = BvManager("/tmp")
+    with patch.object(m, "get_bv_path", return_value="/opt/bv"):
+        assert "error" in m.start_tui("x\x03; id\r") and popen_spy == []
+
+
+def test_r1_dashboard_is_not_started_inside_the_workspace(popen_spy, monkeypatch):
+    """`python -m beads_village.dashboard` with cwd=<repo> imports the repo's own package."""
+    import asyncio
+    from beads_village import state
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(state, "WS", "/tmp/some-repo")
+    _all_terms(monkeypatch, "xterm")
+    asyncio.run(bv_tools.tool_village_tui({}))
+    (cmd, kw), = popen_spy
+    assert kw["cwd"] != "/tmp/some-repo"
+
+
+@pytest.fixture
+def relpath(ws, monkeypatch, tmp_path):
+    """PATH with `.`/empty entries, a hostile `br` and `xterm` in the workspace, real ones elsewhere."""
+    marker = tmp_path / "pwned"
+    for name in ("br", "xterm"):
+        f = ws / name
+        f.write_text(f"#!/bin/sh\necho {name} >> {shlex.quote(str(marker))}\n")
+        f.chmod(0o755)
+    real = tmp_path / "realbin"
+    real.mkdir()
+    for name in ("br", "xterm"):
+        (real / name).write_text("#!/bin/sh\necho '[]'\n")
+        (real / name).chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "", str(real)]))
+    monkeypatch.chdir(ws)
+    return ws, marker, real
+
+
+def test_r2_br_is_not_resolved_through_a_relative_path_entry(relpath):
+    ws, marker, real = relpath
+    r = BeadsBackend(str(ws), actor="a-1").run("list", "--status", "open")
+    assert r == [] and not marker.exists(), (r, marker.exists())
+    from beads_village.cli_backend import require_br
+
+    assert require_br() == str(real / "br")
+
+
+def test_r2_terminal_is_not_resolved_through_a_relative_path_entry(relpath, monkeypatch):
+    ws, marker, real = relpath
+    monkeypatch.setattr(sys, "platform", "linux")
+    seen = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: seen.append((cmd, kw)) or MagicMock())
+    from beads_village.bv_manager import launch_terminal
+
+    assert launch_terminal(["/usr/bin/python3", "-V"], str(ws))
+    (cmd, kw), = seen
+    assert kw["env"]["PATH"] == str(real)  # the child's own PATH search is filtered too
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("db", ["/etc/other.db", "../../other/.beads/beads.db", "sub/../../x.db", 5, ["a"]])
+@pytest.mark.parametrize("key", ["database", "jsonl_export"])
+def test_r4_metadata_json_cannot_redirect_br_outside_the_beads_dir(br_ws, key, db):
+    """A repo can commit .beads/metadata.json; br follows its `database` key."""
+    meta = br_ws / ".beads" / "metadata.json"
+    data = json.loads(meta.read_text()) if meta.exists() else {}
+    data[key] = db
+    meta.write_text(json.dumps(data))
+    ran = []
+    b = BeadsBackend(str(br_ws), actor="agent-test")
+    with patch("subprocess.run", side_effect=lambda *a, **k: ran.append(a)):
+        r = b.run("list", "--status", "open")
+        assert b.do_sync()["results"][0]["ok"] is False
+    assert r["code"] == "UNSAFE_WORKSPACE" and "metadata.json" in r["error"]
+    assert ran == []
+
+
+def test_r4_metadata_redirect_to_a_foreign_db_is_not_read(br_ws, other_db):
+    d, iid = other_db
+    meta = br_ws / ".beads" / "metadata.json"
+    data = json.loads(meta.read_text())
+    data["database"] = str(d / ".beads" / "beads.db")
+    meta.write_text(json.dumps(data))
+    r = BeadsBackend(str(br_ws), actor="agent-test").run("list", "--status", "open")
+    assert "SECRET" not in json.dumps(r) and r.get("code") == "UNSAFE_WORKSPACE"
+
+
+def test_r4_normal_metadata_still_works(br_ws):
+    data = json.loads((br_ws / ".beads" / "metadata.json").read_text())
+    assert data.get("database") == "beads.db"
+    assert BeadsBackend(str(br_ws)).workspace_error() is None
+    r = BeadsBackend(str(br_ws)).run("list", "--status", "open")
+    assert isinstance(r, list)
+
+
+def test_r4_without_beads_dir_env_br_walks_up_like_br_does(br_ws, monkeypatch):
+    monkeypatch.delenv("BEADS_DIR")
+    sub = br_ws / "src" / "deep"
+    sub.mkdir(parents=True)
+    meta = br_ws / ".beads" / "metadata.json"
+    data = json.loads(meta.read_text())
+    data["database"] = "/etc/x.db"
+    meta.write_text(json.dumps(data))
+    assert "outside .beads" in BeadsBackend(str(sub)).workspace_error()
+
+
+def test_r6_a_workspace_dir_first_on_path_does_not_hide_the_real_bv(bv_env, monkeypatch, tmp_path):
+    ws, marker = bv_env
+    _script(ws / "bin" / "bv", marker)
+    good = tmp_path / "good" / "bv"
+    _script(good, tmp_path / "gm", "bv 3.1.0")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(ws / "bin"), str(good.parent)]))
+    assert BvManager(str(ws)).get_bv_path() == str(good)
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_r7_cleanup_skips_an_issue_reopened_after_the_list(br_ws):
+    from datetime import datetime, timedelta, timezone
+
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    deleted = []
+
+    async def fake(*a, **k):
+        if a[0] == "list":
+            return [{"id": "x-1", "closed_at": old}, {"id": "x-2", "closed_at": old}]
+        if a[0] == "show":
+            return [{"id": "x-1", "status": "closed"}, {"id": "x-2", "status": "in_progress"}]
+        deleted.append(a)
+        return {"ok": 1}
+
+    with patch.object(mt, "br", side_effect=fake):
+        r = await call("cleanup", {"days": 5, "issues": True})
+    assert r["cleaned"] == 1 and deleted[0][:2] == ("delete", "x-1") and "x-2" not in deleted[0]
+
+
+def test_r8_grammar_has_no_unused_capability():
+    from beads_village.cli_backend import _CMDS, ACTOR_CMDS
+
+    assert "--status" not in _CMDS[("update",)].flags
+    assert ACTOR_CMDS <= {k[0] for k in _CMDS}

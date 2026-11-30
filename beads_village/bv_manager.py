@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from . import safety
+from .cli_backend import trusted_env, trusted_path
 from .safety import ArgError
 
 BV_ENV = "BEADS_BV"  # absolute path to a bv binary outside the workspace
@@ -64,6 +65,9 @@ def build_robot_cmd(bv: str, args: List[str]) -> List[str]:
     return out
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def _inside(path: str, root: str) -> bool:
     path, root = os.path.realpath(path), os.path.realpath(root)
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
@@ -77,12 +81,16 @@ def launch_terminal(argv: List[str], cwd: str) -> bool:
     character. macOS passes them to AppleScript as `argv` items and lets
     `quoted form of` do the shell quoting there.
     """
-    if not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd:
-        raise ArgError("invalid workspace path")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or _CONTROL.search(cwd):
+        raise ArgError("invalid working directory")
+    # Control characters (^C, CR, ESC) are typed into the pty by macOS Terminal.
     argv = [safety.check_text(a, "argument", 4096, 1) for a in argv]
+    if any(_CONTROL.search(a) for a in argv):
+        raise ArgError("invalid argument")
+    env = trusted_env()
     if sys.platform == "win32":
         flag = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)
-        subprocess.Popen(argv, cwd=cwd, creationflags=flag)
+        subprocess.Popen(argv, cwd=cwd, creationflags=flag, env=env)
         return True
     if sys.platform == "darwin":
         script = (
@@ -94,10 +102,10 @@ def launch_terminal(argv: List[str], cwd: str) -> bool:
         cmd = ["osascript"]
         for line in script:
             cmd += ["-e", line]
-        subprocess.Popen(cmd + [cwd, " ".join(shlex.quote(a) for a in argv)])
+        subprocess.Popen(cmd + [cwd, " ".join(shlex.quote(a) for a in argv)], env=env)
         return True
     for term in ("gnome-terminal", "konsole", "alacritty", "kitty", "xfce4-terminal", "xterm"):
-        if not shutil.which(term):
+        if not shutil.which(term, path=trusted_path()):
             continue
         if term == "gnome-terminal":
             cmd = [term, f"--working-directory={cwd}", "--", *argv]
@@ -105,7 +113,7 @@ def launch_terminal(argv: List[str], cwd: str) -> bool:
             cmd = [term, "-x", *argv]
         else:
             cmd = [term, "-e", *argv]
-        subprocess.Popen(cmd, cwd=cwd, start_new_session=True)
+        subprocess.Popen(cmd, cwd=cwd, start_new_session=True, env=env)
         return True
     return False
 
@@ -161,11 +169,12 @@ class BvManager:
             found.append(configured)  # must be absolute, checked below
 
         # PATH, minus relative entries ("" and "." mean the current directory,
-        # which can be the repo).
-        path_dirs = [d for d in env.get("PATH", "").split(os.pathsep) if os.path.isabs(d)]
-        on_path = shutil.which("bv", path=os.pathsep.join(path_dirs))
-        if on_path:
-            found.append(on_path)
+        # which can be the repo). One dir at a time, so a workspace dir that
+        # comes first on PATH does not hide the real bv behind it.
+        for d in trusted_path(env).split(os.pathsep):
+            on_path = shutil.which("bv", path=d) if d else None
+            if on_path:
+                found.append(on_path)
 
         gopath = env.get("GOPATH", "")
         home = env.get("HOME", env.get("USERPROFILE", ""))

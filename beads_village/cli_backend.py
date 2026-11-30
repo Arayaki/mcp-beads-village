@@ -21,6 +21,7 @@ leading non-dash tokens after the command are its positionals.
 """
 
 import json
+import os
 import shutil
 import subprocess
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
@@ -55,10 +56,7 @@ ACTOR_CMDS = {
     "create",
     "update",
     "close",
-    "reopen",
     "dep",
-    "label",
-    "comments",
     "defer",
     "undefer",
     "coordination",
@@ -96,7 +94,7 @@ _CMDS: Dict[Tuple[str, ...], _Cmd] = {
     ("update",): _Cmd(_ID, 1, 1, {
         "--claim": False, "--design": True, "--append-notes": True,
         "--check-acceptance": True, "--add-acceptance": True, "--add-label": True,
-        "--status": True, "--if-unchanged": True,
+        "--if-unchanged": True,
     }),
     ("close",): _Cmd(_ID, 1, 1, {"--reason": True, "--if-unchanged": True}),
     ("dep", "add"): _Cmd(_ID, 2, 2, {"--type": True}),
@@ -117,9 +115,21 @@ _CMDS: Dict[Tuple[str, ...], _Cmd] = {
 _GROUPS = {"dep", "coordination"}  # commands whose 2nd token is a subcommand
 _MAX_TEXT = 4096
 
+def trusted_path(environ: Dict[str, str] = os.environ) -> str:
+    """PATH without relative entries. "" and "." mean the current directory,
+    which for a child started with `cwd=<workspace>` is the repo, so a file
+    named `br` or `xterm` there would run instead of the real one."""
+    return os.pathsep.join(d for d in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(d))
+
+
+def trusted_env() -> Dict[str, str]:
+    """Environment for child processes: ours, with `trusted_path()`."""
+    return {**os.environ, "PATH": trusted_path()}
+
+
 def require_br() -> str:
     """Return the br path, or raise FileNotFoundError with an install hint."""
-    path = shutil.which(BINARY)
+    path = shutil.which(BINARY, path=trusted_path())
     if not path:
         raise FileNotFoundError(f"br CLI not found. {INSTALL_HINT}")
     return path
@@ -162,6 +172,37 @@ class BeadsBackend:
         # The server's own agent identity. Never taken from a tool argument.
         self.actor = actor
 
+    def workspace_error(self) -> Optional[str]:
+        """Why br must not run here, or None.
+
+        br follows `database` and `jsonl_export` in `.beads/metadata.json`. A
+        repo can commit that file and point them at another project's DB, so a
+        value that resolves outside the `.beads` dir is refused.
+        """
+        beads = os.environ.get("BEADS_DIR")
+        if not beads:
+            d = os.path.realpath(self.working_dir or ".")
+            while True:
+                if os.path.isdir(os.path.join(d, ".beads")):
+                    beads = os.path.join(d, ".beads")
+                    break
+                parent = os.path.dirname(d)
+                if parent == d:
+                    return None
+                d = parent
+        meta = safety.load_json_dict(os.path.join(beads, "metadata.json"))
+        root = os.path.realpath(beads)
+        for key in ("database", "jsonl_export"):
+            val = (meta or {}).get(key)
+            if val is None:
+                continue
+            if not isinstance(val, str) or "\x00" in val:
+                return f"unsafe .beads/metadata.json: {key} is not a path"
+            target = os.path.realpath(os.path.join(root, val))
+            if target != root and not target.startswith(root + os.sep):
+                return f"unsafe .beads/metadata.json: {key} points outside .beads"
+        return None
+
     def sync_cmds(self) -> List[List[str]]:
         return [self.build_cmd("sync", mode) for mode in SYNC_MODES]
 
@@ -172,13 +213,18 @@ class BeadsBackend:
     def do_sync(self) -> Dict[str, Any]:
         """Run flush + import. Never raises."""
         results = []
+        bad = self.workspace_error()
         for cmd in self.sync_cmds():
+            if bad:
+                results.append({"cmd": cmd, "ok": False})
+                continue
             try:
                 r = subprocess.run(
                     cmd,
                     capture_output=True,
                     timeout=self.timeout,
                     cwd=self.working_dir,
+                    env=trusted_env(),
                 )
                 results.append({"cmd": cmd, "ok": r.returncode == 0})
             except Exception:
@@ -266,11 +312,16 @@ class BeadsBackend:
         """
         t = timeout if timeout is not None else self.timeout
         try:
+            cmd = self.build_cmd(*args)
+            bad = self.workspace_error()
+            if bad:
+                return {"error": bad, "code": "UNSAFE_WORKSPACE"}
             result = subprocess.run(
-                self.build_cmd(*args),
+                cmd,
                 capture_output=True,
                 timeout=t,
                 cwd=self.working_dir,
+                env=trusted_env(),
             )
 
             stdout = result.stdout.decode().strip() if result.stdout else ""

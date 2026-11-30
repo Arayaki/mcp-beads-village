@@ -1,3 +1,4 @@
+import os
 import sys
 
 from .. import safety
@@ -143,9 +144,13 @@ async def tool_village_tui(args: dict) -> str:
 
     # argv list, never a shell string: the workspace path is data (see
     # bv_manager.launch_terminal).
+    # `python -m` puts the current directory first on sys.path, so it must not
+    # be the workspace (a repo could ship its own beads_village package): run
+    # from the directory this package was loaded from.
     argv = [sys.executable, "-m", "beads_village.dashboard", _state.WS]
+    home = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     try:
-        if not launch_terminal(argv, _state.WS):
+        if not launch_terminal(argv, home):
             return j(
                 {
                     "error": "No terminal emulator found",

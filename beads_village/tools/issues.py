@@ -379,7 +379,12 @@ async def tool_update(args: dict) -> str:
     try:
         safety.assert_owner(issue, lifecycle.AGENT)
     except safety.NotOwner as e:
-        return j({"error": str(e), "hint": "Use reclaim() if the owner is gone."})
+        return j(
+            {
+                "error": str(e),
+                "hint": "Use reclaim() if the owner is gone. After a restart set BEADS_AGENT to keep your id.",
+            }
+        )
     if issue.get("updated_at"):
         flags += ["--if-unchanged", issue["updated_at"]]
 

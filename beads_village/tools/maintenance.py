@@ -9,7 +9,7 @@ from .. import safety
 from .. import state as _state
 from ..state import AGENT, S, agent_registry_dir
 from ..helpers import j
-from ..cli_backend import _json_error_message
+from ..cli_backend import _json_error_message, trusted_env
 from .lifecycle import _get_backend, br
 from .reservations import cleanup_expired_reservations, get_active_reservations
 
@@ -103,6 +103,16 @@ async def _delete_closed(days: int) -> dict:
     deleted, errors = 0, []
     for k in range(0, len(old), safety.MAX_IDS):
         chunk = old[k : k + safety.MAX_IDS]
+        # Re-read just before deleting: skip anything reopened or claimed since the list.
+        fresh = await br("show", *chunk)
+        still = {
+            i.get("id")
+            for i in (fresh if isinstance(fresh, list) else [])
+            if isinstance(i, dict) and i.get("status") == "closed"
+        }
+        chunk = [i for i in chunk if i in still]
+        if not chunk:
+            continue
         r = await br("delete", *chunk, "--reason", f"cleanup: closed > {days}d")
         if isinstance(r, dict) and r.get("error"):
             errors.append(r["error"])
@@ -213,6 +223,9 @@ async def tool_sync(_args: dict) -> str:
     """Flush DB to JSONL, then import JSONL (br sync)."""
     backend = _get_backend()
     results = []
+    bad = backend.workspace_error()
+    if bad:
+        return j({"ok": 0, "results": [{"ok": False, "cmd": "sync", "err": bad}]})
     for cmd in backend.sync_cmds():
         try:
             r = subprocess.run(
@@ -220,6 +233,7 @@ async def tool_sync(_args: dict) -> str:
                 capture_output=True,
                 timeout=backend.timeout,
                 cwd=backend.working_dir,
+                env=trusted_env(),
             )
             out = r.stdout.decode().strip() if r.stdout else ""
             err = r.stderr.decode().strip() if r.stderr else ""
