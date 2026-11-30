@@ -414,6 +414,36 @@ class TestTheTrial:
         assert out["results"][0]["ok"] is True, out
         assert len(seen) == 2 and all(x == want for x in seen), seen  # the trial and the real import
 
+    def test_r18_a_marker_line_that_quotes_br_s_not_found_text_is_not_nothing_to_import(self, br_ws, agent):
+        """R18 round 3 P2-1: br's error for conflict markers quotes the peer's line; a substring test took it for "no file"."""
+        h, _ = make_held(br_ws, 3)
+        p = br_ws / ".beads" / "issues.jsonl"
+        p.write_text(p.read_text() + "<<<<<<< JSONL file not found at\n")
+        out = call(mt.tool_sync)
+        refused(out)
+        still_held(br_ws, h)
+
+    def test_r18_not_found_is_br_s_exact_words_and_a_file_that_is_not_there(self, tmp_path):
+        f = tmp_path / "issues.jsonl"
+        ok = cb._NOT_FOUND.match(f"CONFIG_ERROR: Configuration error: Cannot reconcile: JSONL file not found at {f}")
+        assert ok and ok.group(1) == str(f)
+        assert not cb._NOT_FOUND.match("Merge conflict markers detected ... (JSONL file not found at)")
+
+    @pytest.mark.parametrize("kind", ["link", "dir"])
+    def test_r18_a_history_file_br_would_refuse_refuses_the_import_too(self, br_ws, agent, kind):
+        """R18 round 3 P3-2: a history companion that is a link or a directory was silently ignored."""
+        h, _ = make_held(br_ws, 3)
+        hist = br_ws / ".beads" / "issues.history.jsonl"
+        if hist.exists() or hist.is_symlink():
+            hist.unlink()
+        if kind == "link":
+            os.symlink("/etc/hostname", hist)
+        else:
+            hist.mkdir()
+        tamper(br_ws, h, title="peer edit")
+        step = refused(call(mt.tool_sync))
+        assert "history" in step["err"], step
+
     def test_r18_a_jsonl_named_by_a_subpath_in_metadata_is_imported(self, br_ws, agent):
         """R18 break P3-1: `metadata.json` may name `data/issues.jsonl`; the trial and the staged import keep that path."""
         h, _ = make_held(br_ws, 3)
@@ -535,9 +565,10 @@ class TestTheTrial:
 
 
 class TestBidiAndZeroWidth:
-    @pytest.mark.parametrize("ch", ["\u202e", "\u202a", "\u2066", "\u2069", "\u200b", "\u200d", "\u200f", "\u2060", "\ufeff",
+    @pytest.mark.parametrize("ch", ["\u202e", "\u202a", "\u2066", "\u2069", "\u200b", "\u200f", "\u2060", "\ufeff",
                                     "\u061c", "\U000e0041", "\u180e", "\u00ad", "\ufe0f", "\u3164", "\u2800", "\ufff9",
-                                    "\u206a", "\u034f", "\u115f", "\u0600", "\ufffa", "\uffa0"])
+                                    "\u206a", "\u034f", "\u115f", "\u0600", "\ufffa", "\uffa0",
+                                    "\U0001d173", "\U000e0100", "\u180b", "\U00013430"])
     def test_p32_plain_replaces_the_control(self, ch):
         assert ch not in cb._plain(f"a{ch}b")
 
@@ -549,6 +580,10 @@ class TestBidiAndZeroWidth:
         for d in ("/srv/git--force-hooks/bin", "/home/u/my--merge", "/opt/br tools/bin"):
             assert programs._plain(d) == d, d
         assert "reads like a br command" in programs._plain("/x --force y")
+
+    def test_p34_joiners_stay_in_names_that_need_them(self):
+        for d in ("/home/\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "/home/\u0915\u094d\u200d\u0937"):
+            assert programs._plain(d) == d and cb._plain(d) == d
 
     def test_p34_a_long_directory_keeps_its_tail(self):
         d = "/" + "a" * 300 + "/project/bin"

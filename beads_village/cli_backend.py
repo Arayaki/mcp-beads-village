@@ -343,6 +343,7 @@ def _plain(message: Any, limit: int = 300) -> str:
     return text if len(text) <= limit else text[:limit] + "..."
 
 
+_NOT_FOUND = re.compile(r"(?:CONFIG_ERROR: )?Configuration error: Cannot reconcile: JSONL file not found at (.+)")
 _READ_THE_DIFF = "A person reads `git diff .beads/issues.jsonl`, then fixes or reverts it. The database and the owners are as they were."
 
 
@@ -1052,8 +1053,9 @@ class BeadsBackend:
         # br's own dry-run plan is used for one thing only: which file it will read.
         plan = self.run("sync", "--reconcile", "--dry-run", timeout=t, unwrap=False)
         if isinstance(plan, dict) and "error" in plan:
-            if "JSONL file not found" in str(plan["error"]):
-                return None, _NO_REVIEW  # nothing to import
+            m = _NOT_FOUND.match(str(plan["error"]).strip())
+            if m and not os.path.lexists(m.group(1)):
+                return None, _NO_REVIEW  # nothing to import (br's exact words, and the file is not there: a conflict-marker line can quote them)
             why = _br_reason(plan)
             return {"error": f"cannot check the import: {why}", "code": "SYNC_CHECK_FAILED",
                     **({"hint": _READ_THE_DIFF} if "line " in why else {})}, _NO_REVIEW  # a line number: the JSONL is at fault, not the database
@@ -1069,7 +1071,11 @@ class BeadsBackend:
             return {"error": "cannot check the import: the JSONL is not a plain file of readable rows (a line that is not a JSON object "
                     "with an id, a symlink, or too large). Nothing was imported.", "code": "SYNC_CHECK_FAILED",
                     "hint": "A person reads `git diff .beads/issues.jsonl` and fixes or reverts it. The database and the owners are as they were."}, _NO_REVIEW
-        history = _read_snapshot(os.path.splitext(path)[0] + ".history.jsonl")  # br: `jsonl.with_extension("history.jsonl")`
+        hist_path = os.path.splitext(path)[0] + ".history.jsonl"  # br: `jsonl.with_extension("history.jsonl")`
+        history = _read_snapshot(hist_path)
+        if history is None and os.path.lexists(hist_path):  # a link, a directory, unreadable or huge: br refuses it, so does the check
+            return {"error": "cannot check the import: the history file next to the JSONL is not a plain file of a sane size. Nothing was imported.",
+                    "code": "SYNC_CHECK_FAILED", "hint": _READ_THE_DIFF}, _NO_REVIEW
         try:
             before, after = self._trial_import(data, history, t)
         except _TrialError as e:

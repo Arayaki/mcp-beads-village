@@ -185,8 +185,9 @@ def find_all(name: str, environ=None, workspace: Optional[str] = None, dirs: Opt
     return found
 
 
-# control, line separator, bidi, zero-width and other invisible format characters (Unicode Cf and the fillers that draw nothing)
-INVISIBLE = r"\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\uffa0\U000e0000-\U000e007f"
+# control, line separator, bidi, zero-width and other invisible format characters (Unicode Cf and the fillers that draw nothing).
+# U+200C/U+200D (joiners) stay: Persian, Devanagari and emoji text needs them.
+INVISIBLE = r"\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\uffa0\U000e0000-\U000e007f\U000e0100-\U000e01ef\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f" + INVISIBLE + "]")
 _LOOKS_LIKE_BR = re.compile(r"`\s*br\s|(?:^|\s)--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)(?=$|[\s=])")
 
