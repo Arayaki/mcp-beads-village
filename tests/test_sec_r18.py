@@ -27,7 +27,7 @@ from beads_village.cli_backend import BeadsBackend
 from beads_village.tools import maintenance as mt
 
 from .test_sec_r6 import backend, needs_br  # noqa: F401
-from .test_sec_r8 import held, synced, tamper  # noqa: F401  (fixtures)
+from .test_sec_r8 import digest_of, held, synced, tamper  # noqa: F401  (fixtures)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LATER = "2099-01-01T00:00:00Z"
@@ -212,7 +212,7 @@ class TestExistingIdWithAHiddenRef:
         h = self.build(br_ws, 3)
         out = call(mt.tool_sync)
         refused(out)
-        out = call(mt.tool_sync, accept=[h])
+        out = call(mt.tool_sync, accept=[h], digest=digest_of(br_ws))
         assert out["results"][0]["ok"] is True, out
 
 
@@ -289,7 +289,7 @@ class TestEffectNotPrediction:
         step = refused(call(mt.tool_sync))
         assert h in json.dumps(step)
         still_held(br_ws, h)
-        out = call(mt.tool_sync, accept=[h])
+        out = call(mt.tool_sync, accept=[h], digest=digest_of(br_ws))
         assert out["results"][0]["ok"] is True, out
         assert h not in listed(br_ws)
 
@@ -298,7 +298,7 @@ class TestEffectNotPrediction:
         tamper(br_ws, h, status="tombstone", deleted_at=LATER, deleted_by="x", delete_reason="x")
         refused(call(mt.tool_sync))
         still_held(br_ws, h)
-        out = call(mt.tool_sync, accept=[h])
+        out = call(mt.tool_sync, accept=[h], digest=digest_of(br_ws))
         assert out["results"][0]["ok"] is True, out
         assert held(br_ws, h)[1] == "tombstone"
 
@@ -309,7 +309,7 @@ class TestEffectNotPrediction:
         assert raw_br(br_ws, "sync", "--flush-only")[0] == 0
         tamper(br_ws, h, assignee="agent-attacker")
         tamper(br_ws, ids[0], assignee="agent-attacker")
-        out = call(mt.tool_sync, accept=[h])
+        out = call(mt.tool_sync, accept=[h], digest=digest_of(br_ws))
         step = refused(out)
         assert ids[0] in step["ids"] and h not in step["ids"], step
         assert held(br_ws, ids[0])[0] == "agent-other"

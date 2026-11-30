@@ -28,7 +28,7 @@ from beads_village.tools import lifecycle as lc
 from beads_village.tools import maintenance as mt
 
 from .test_sec_r6 import backend, needs_br  # noqa: F401
-from .test_sec_r8 import held, synced, tamper  # noqa: F401  (fixtures)
+from .test_sec_r8 import digest_of, held, synced, tamper  # noqa: F401  (fixtures)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -579,7 +579,7 @@ class TestAnAliasedRowIsChecked:
         h = self.setup_ws(br_ws, 3)
         self.alias(br_ws, h, assignee="agent-new", status="in_progress")
         assert call(mt.tool_sync)["ok"] == 0
-        out = call(mt.tool_sync, accept=[h])
+        out = call(mt.tool_sync, accept=[h], digest=digest_of(br_ws))
         assert out["results"][0]["ok"] is True, out
 
 
@@ -642,7 +642,7 @@ class TestTwoRowsOneIssueAndTheRest:
         h = TestAnAliasedRowIsChecked().setup_ws(br_ws, 3)
         TestAnAliasedRowIsChecked().alias(br_ws, h, assignee="agent-new", is_template=True)
         assert call(mt.tool_sync)["ok"] == 0
-        out = call(mt.tool_sync, accept=[h])
+        out = call(mt.tool_sync, accept=[h], digest=digest_of(br_ws))
         assert out["results"][0]["ok"] is True, out  # a hidden_ok keyed by the row id would put the row back / refuse
 
     def test_p3_exec_keeps_the_newline_it_is_cut_on(self, ws, monkeypatch):

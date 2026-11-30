@@ -150,6 +150,11 @@ def held(ws, iid):
     return rec["assignee"], rec["status"]
 
 
+def digest_of(ws):
+    """The digest a refusal of the JSONL as it is now carries (`sync(accept=[ids], digest=...)`). Nothing is imported."""
+    return BeadsBackend(str(ws), actor="agent-probe")._import_refusal(30)[1].digest
+
+
 def sync(**_):
     return json.loads(run(mt.tool_sync({})))
 

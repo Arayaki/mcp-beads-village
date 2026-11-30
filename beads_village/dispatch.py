@@ -14,7 +14,7 @@ exception text, path or SQL reaches the agent.
 Schema subset understood by `validate_args` (anything else is a bug and is
 caught by tests/test_dispatch.py::test_schemas_use_supported_keywords):
   type: string | integer | boolean | array | object
-  properties, required, additionalProperties, items, anyOf
+  properties, required, dependentRequired, additionalProperties, items, anyOf
   enum, minimum, maximum, minLength, maxLength, minItems, maxItems
   pattern  (matched with fullmatch: implicitly anchored, so a trailing "\\n"
             cannot pass a `$`)
@@ -49,7 +49,7 @@ GATE_PARAMS = ("intent", "full")
 SUPPORTED_KEYWORDS = frozenset({
     "type", "properties", "required", "additionalProperties", "items", "anyOf",
     "enum", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems",
-    "pattern", "description",
+    "pattern", "description", "dependentRequired",
 })
 SUPPORTED_TYPES = frozenset({"string", "integer", "boolean", "array", "object"})
 
@@ -137,6 +137,10 @@ def _validate(v: Any, schema: dict, path: str) -> Any:
         missing = [k for k in schema.get("required", []) if k not in out]
         if missing:
             raise ArgError(f"missing required argument: {', '.join(missing)}")
+        for k, needs in schema.get("dependentRequired", {}).items():
+            lacking = [n for n in needs if n not in out] if k in out else []
+            if lacking:
+                raise ArgError(f"{k} needs: {', '.join(lacking)}")
         return out
 
     raise ArgError(f"{path} has an unsupported schema")  # a bug in a schema, not in the call

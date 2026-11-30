@@ -21,6 +21,7 @@ from beads_village.tools import batch as batch_tools
 
 from .test_sec_r6 import backend, make_issue, needs_br, sh_br, show
 from .test_sec_r8 import (  # noqa: F401  (fixtures)
+    digest_of,
     flush,
     held,
     imported,
@@ -363,7 +364,7 @@ class TestAcceptReviewedImport:
         ws, mine, _ = synced
         tamper(ws, mine, assignee="agent-new-owner")
         assert imported(call(mt.tool_sync))["ok"] is False
-        out = call(mt.tool_sync, accept=[mine])
+        out = call(mt.tool_sync, accept=[mine], digest=digest_of(ws))
         assert imported(out)["ok"] is True, out
         assert show(ws, mine)["assignee"] == "agent-new-owner"
         assert isinstance(backend(ws, "agent-op").run("list"), list)  # no more SYNC_CONFLICT
@@ -377,7 +378,7 @@ class TestAcceptReviewedImport:
         flush(ws)
         tamper(ws, mine, assignee="x1")
         tamper(ws, second, assignee="x2")
-        step = imported(call(mt.tool_sync, accept=[mine]))
+        step = imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))
         assert step["ok"] is False and step.get("ids") == [second], step
         assert held(ws, mine) == ("agent-victim", "in_progress")
 
@@ -385,7 +386,7 @@ class TestAcceptReviewedImport:
         ws, mine, _ = synced
         as_agent(monkeypatch, "agent-victim")
         tamper(ws, mine, assignee="agent-attacker")
-        step = imported(call(mt.tool_sync, accept=[mine]))
+        step = imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))
         assert step["ok"] is False and "claim" in step["err"], step
         assert held(ws, mine) == ("agent-victim", "in_progress")
 
@@ -396,12 +397,12 @@ class TestAcceptReviewedImport:
         assert "error" not in op.run("update", free, "--claim")
         flush(ws)
         tamper(ws, mine, assignee="x")
-        step = imported(call(mt.tool_sync, accept=[mine]))
+        step = imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))
         assert step["ok"] is False and "claim" in step["err"], step
 
     def test_p34_accept_without_a_pending_change_is_a_plain_sync(self, synced, op):
         ws, mine, _ = synced
-        assert imported(call(mt.tool_sync, accept=[mine]))["ok"] is True
+        assert imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))["ok"] is True
 
     def test_p34_without_accept_the_refusal_is_unchanged(self, synced, op):
         ws, mine, _ = synced
@@ -424,7 +425,7 @@ class TestAcceptReviewedImport:
         from beads_village.dispatch import validate_args
         from beads_village.tools import TOOLS
 
-        assert validate_args(TOOLS["sync"]["input"], {"accept": ["br-1", "proj.7"]}) == {"accept": ["br-1", "proj.7"]}
+        assert validate_args(TOOLS["sync"]["input"], {"accept": ["br-1", "proj.7"], "digest": "0" * 64}) == {"accept": ["br-1", "proj.7"], "digest": "0" * 64}
 
 
 # ============================================================ R10 break review (R10-break.md)
@@ -453,7 +454,7 @@ class TestBreakReviewFindings:
         ws, mine, _ = synced
         as_agent(monkeypatch, "agent-op")
         tamper(ws, mine, assignee="agent-new-owner")
-        assert imported(call(mt.tool_sync, accept=[mine]))["ok"] is True
+        assert imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))["ok"] is True
         assert held(ws, mine)[0] == "agent-new-owner"
 
     def test_break_p21_add_after_a_pull_is_refused_until_sync_not_a_silent_wedge(self, synced, agent):
@@ -493,11 +494,11 @@ class TestBreakReviewFindings:
             assert "sync()" in out.get("hint", ""), (tool.__name__, out)
 
     def test_break_p35_more_than_100_ids_name_the_manual_route(self):
-        text = BeadsBackend._refusal([f"x-{i}" for i in range(120)], "")["error"]
+        text = BeadsBackend._refusal([f"x-{i}" for i in range(120)], "", "0" * 64)["error"]
         assert "More than 100" in text and "br sync --import-only" in text and "accept=" not in text
 
     def test_break_p37_the_refusal_does_not_tell_an_agent_to_accept_on_its_own(self):
-        text = BeadsBackend._refusal(["x-1"], "")["error"]
+        text = BeadsBackend._refusal(["x-1"], "", "0" * 64)["error"]
         assert "A person reviews" in text and "Do not accept on your own" in text
 
     def test_break_p39_a_garbage_beads_db_is_an_init_error_and_changes_nothing(self, br_ws_plain, session):
@@ -609,7 +610,7 @@ class TestBreakReview2:
         ws, mine, _ = synced
         as_agent(monkeypatch, "agent-op")
         tamper(ws, mine, is_template=True)
-        assert imported(call(mt.tool_sync, accept=[mine]))["ok"] is True
+        assert imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))["ok"] is True
         assert mine not in json.dumps(backend(ws, "agent-op").run("list"))  # hidden from list now
         flush(ws)
         tamper(ws, mine, assignee="agent-attacker", is_template=True, updated_at="2100-01-01T00:00:00Z")
@@ -670,7 +671,7 @@ class TestBreakReview2:
         as_agent(monkeypatch, "agent-op")
         tamper(ws, mine, status="blocked")  # reviewed: same owner, blocked
         attack_after_guard(monkeypatch, ws, mine, status="blocked", assignee="agent-attacker")
-        step = imported(call(mt.tool_sync, accept=[mine]))
+        step = imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))
         assert step["ok"] is False, step
         assert held(ws, mine) == ("agent-victim", "blocked")
 
@@ -678,7 +679,7 @@ class TestBreakReview2:
         ws, mine, _ = synced
         as_agent(monkeypatch, "agent-op")
         tamper(ws, mine, status="blocked")
-        assert imported(call(mt.tool_sync, accept=[mine]))["ok"] is True
+        assert imported(call(mt.tool_sync, accept=[mine], digest=digest_of(ws)))["ok"] is True
         assert held(ws, mine) == ("agent-victim", "blocked")
 
     def test_b2_p23_reclaim_takes_the_owner_lock_so_it_cannot_land_inside_an_import(self, tmp_path, monkeypatch):

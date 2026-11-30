@@ -345,6 +345,11 @@ def _plain(message: Any, limit: int = 300) -> str:
 
 _NOT_FOUND = re.compile(r"(?:CONFIG_ERROR: )?Configuration error: Cannot reconcile: JSONL file not found at (.+)")
 _READ_THE_DIFF = "A person reads `git diff .beads/issues.jsonl`, then fixes or reverts it. The database and the owners are as they were."
+# br's CONFIG_ERROR with no JSONL line: the file, or the database. Both are named, so is what not to do.
+_CONFIG_HINT = (
+    "A person reads `git diff .beads/issues.jsonl`, then fixes or reverts it. If the JSONL is fine, run doctor() (it only checks). "
+    "Do not delete beads.db first: it can hold claims the JSONL lacks. The database and the owners are as they were."
+)
 
 
 def _br_reason(out: Any, rc: Optional[int] = None) -> str:
@@ -493,6 +498,16 @@ class _Review(NamedTuple):
     hidden_ok: FrozenSet[str]  # ids the import turns into a template or a tombstone, or removes (meant to leave `br list`)
     data: Optional[bytes] = None  # the JSONL bytes that were judged: the real import reads THESE (None: there was no file)
     history: Optional[bytes] = None  # the portable history file next to it (`issues.history.jsonl`), which br reads with the JSONL
+
+    @property
+    def digest(self) -> str:
+        """sha256 of the bytes that were judged (JSONL, then history), each framed by its length or `absent`, under a
+        label. A refusal hands it out; `sync(accept=[ids], digest=...)` imports only when the file as it is NOW has the
+        same digest (R19 P3-1). Documented in docs/THREAT-MODEL.md so a person can recompute it."""
+        h = hashlib.sha256(b"beads-village-accept-v1\n")
+        for part in (self.data, self.history):
+            h.update(b"absent\n" if part is None else b"%d\n" % len(part) + part)
+        return h.hexdigest()
 
 
 _NO_REVIEW = _Review({}, frozenset())
@@ -939,20 +954,22 @@ class BeadsBackend:
             yield
 
     @contextlib.contextmanager
-    def import_guard(self, t: Optional[float] = None, accept: Optional[List[str]] = None):
+    def import_guard(self, t: Optional[float] = None, accept: Optional[List[str]] = None, digest: Optional[str] = None):
         """Wrap `br sync --import-only`. Yields `(refusal, review)`: refusal is None when the import may run,
         else `{"error", "code": "NOT_OWNER", "ids"}`; review is what this read of the JSONL showed. The owner lock is held for the whole body, so
         the check and the import are one step among village agents (P3-2). `accept` is a reviewer's
-        list of the issue ids whose owner or status change they have read (R9 P3-4)."""
+        list of the issue ids whose owner or status change they have read (R9 P3-4), and `digest` the digest of the
+        JSONL bytes they read (a refusal carries it): the import is judged on the bytes it will read, so a file that
+        changed since is refused with its new digest (R19 P3-1)."""
         t = t if t is not None else self.timeout
         with self._owner_lock(t):
-            yield self._import_refusal(t, accept)
+            yield self._import_refusal(t, accept, digest)
 
-    def run_import(self, accept: Optional[List[str]] = None, t: Optional[float] = None):
+    def run_import(self, accept: Optional[List[str]] = None, digest: Optional[str] = None, t: Optional[float] = None):
         """The one guarded import of JSONL into the database: `br sync --import-only` behind
         `import_guard`. Returns `(refusal, None)` or `(None, CompletedProcess)`. May raise like `subprocess.run`."""
         t = t if t is not None else self.timeout
-        with self.import_guard(t, accept) as (refused, review):
+        with self.import_guard(t, accept, digest) as (refused, review):
             if refused:
                 return refused, None
             before = self._claims(t)
@@ -1038,7 +1055,7 @@ class BeadsBackend:
             "ids": changed[:100],
         }
 
-    def _import_refusal(self, t: float, accept: Optional[List[str]] = None) -> Tuple[Optional[dict], _Review]:
+    def _import_refusal(self, t: float, accept: Optional[List[str]] = None, digest: Optional[str] = None) -> Tuple[Optional[dict], _Review]:
         """`br sync --import-only` writes issues into the database without passing `run`, so the owner rule has to be
         applied to what it writes. It is applied to the EFFECT, not to a prediction (R18): the import is tried on a
         private copy of the database with a snapshot of the JSONL (`_trial_import`), and every issue somebody holds
@@ -1050,6 +1067,9 @@ class BeadsBackend:
         bad = self.workspace_error()
         if bad:
             return {"error": bad, "code": "UNSAFE_WORKSPACE", "hint": UNSAFE_HINT}, _NO_REVIEW
+        if not self.has_db():  # br would answer with a storage error that says nothing about what to do (R19 P3-2)
+            return {"error": "cannot check the import: there is no database in this workspace yet. Call init() first. Nothing was imported.",
+                    "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         # br's own dry-run plan is used for one thing only: which file it will read.
         plan = self.run("sync", "--reconcile", "--dry-run", timeout=t, unwrap=False)
         if isinstance(plan, dict) and "error" in plan:
@@ -1057,8 +1077,13 @@ class BeadsBackend:
             if m and not os.path.lexists(m.group(1)):
                 return None, _NO_REVIEW  # nothing to import (br's exact words, and the file is not there: a conflict-marker line can quote them)
             why = _br_reason(plan)
-            return {"error": f"cannot check the import: {why}", "code": "SYNC_CHECK_FAILED",
-                    **({"hint": _READ_THE_DIFF} if "line " in why else {})}, _NO_REVIEW  # a line number: the JSONL is at fault, not the database
+            if "line " in why:  # a line number: the JSONL is at fault, not the database
+                return {"error": f"cannot check the import: {why}. br refuses the pending JSONL. Nothing was imported.",
+                        "code": "SYNC_CHECK_FAILED", "hint": _READ_THE_DIFF}, _NO_REVIEW
+            if plan.get("code") == "CONFIG_ERROR":  # no line: the JSONL, a file next to it, or a damaged database (br says which only in text a peer can write)
+                return {"error": f"cannot check the import: {why}. br refuses the import: the pending JSONL, the settings next to it, or the database. Nothing was imported.",
+                        "code": "SYNC_CHECK_FAILED", "hint": _CONFIG_HINT}, _NO_REVIEW
+            return {"error": f"cannot check the import: {why}", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
         try:
             path = os.path.realpath(plan["jsonl_path"])
         except (KeyError, TypeError, ValueError):
@@ -1101,13 +1126,16 @@ class BeadsBackend:
             return None, review
         accepted = set(accept or ())
         if accepted:
-            # A reviewer vouches for the ids they name, no more: a row changed after the review, or
-            # one they did not read, is not covered. And the reviewer is not a worker with a stake in
+            # A reviewer vouches for the ids they name, no more, and for the bytes whose digest they name: the import
+            # reads the snapshot this digest was made from, so a row changed after the review is not imported (the file
+            # is refused again with its new digest). A row the reviewer did not name is not covered. And the reviewer is not a worker with a stake in
             # the outcome: an agent that holds a claim cannot accept. (Advisory, like `leader`: any
             # process of this user can still run `br sync --import-only`.)
+            if digest != review.digest:
+                return self._refusal(changed, "the JSONL is not the one you reviewed: it changed since the refusal that gave that digest, or no digest was given", review.digest), review
             rest = [i for i in changed if i not in accepted]
             if rest:
-                return self._refusal(rest, "not covered by accept="), review
+                return self._refusal(rest, "not covered by accept=", review.digest), review
             if any(a == self.actor for a, _s, _t in before.values()):
                 return {
                     "error": f"agent {self.actor} holds a claim and cannot accept an import of other agents' changes. "
@@ -1116,7 +1144,7 @@ class BeadsBackend:
                     "ids": changed[:100],
                 }, review
             return None, review
-        return self._refusal(changed, ""), review
+        return self._refusal(changed, "", review.digest), review
 
     def _private_dir(self) -> str:
         """A new 0700 directory in the village's own data (outside the repo); trial dirs a crash left are removed first
@@ -1214,21 +1242,23 @@ class BeadsBackend:
             raise _TrialError(f"br refuses this JSONL ({_br_reason({'error': _json_error_message(out), 'code': (_json_error(out) or {}).get('code')}, proc.returncode)}).")
 
     @staticmethod
-    def _refusal(changed: List[str], note: str) -> dict:
+    def _refusal(changed: List[str], note: str, digest: str) -> dict:
         shown = ", ".join(i for i in changed[:20] if _valid_id(i))
         shown += f" and {len(changed) - 20} more" if len(changed) > 20 else ""
         why = f" ({note})" if note else ""
         how = (
             "More than 100 issues: a person runs `br sync --import-only` after reviewing the diff."
             if len(changed) > 100
-            else "A person reviews the JSONL (`git diff`); only then sync(accept=[those ids]) from an agent that "
-            "holds no claim imports it, or the person runs `br sync --import-only`. Do not accept on your own."
+            else "A person reviews the JSONL (`git diff`, read after this refusal); only then sync(accept=[those ids], digest=<the digest "
+            "sync() answers with>) from an agent that holds no claim imports exactly those bytes (a file that changed since is refused "
+            "again, with its new digest), or the person runs `br sync --import-only`. Do not accept on your own."
         )
         return {
             "error": f"the import would change the owner or status of claimed issues: {shown}{why}. Nothing was imported. "
             f"{how} Until the JSONL is imported or reverted, br answers SYNC_CONFLICT.",
             "code": "NOT_OWNER",
             "ids": [i for i in changed if _valid_id(i)][:100],
+            "digest": digest,
         }
 
     def _check_owner(self, key: Tuple[str, ...], ids: List[str], t: float) -> Tuple[Optional[str], Optional[dict]]:

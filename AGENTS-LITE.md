@@ -40,7 +40,7 @@
 
 ### Status & Maintenance
 - `status(include_agents?, include_bv?)` — Workspace overview + teammate discovery
-- `sync(accept?)` — Flush DB to JSONL and import JSONL. Every write tool (`add`, `claim`, `update`, `done`, `assign`, `reclaim`, `defer`, `undefer`) answers `warn` ("not yet in .beads/issues.jsonl") when a pull blocked the export: call `sync()`, after `done` before the session ends. A JSONL change to a claimed issue is refused (`ids` named); after review `accept=[ids]` imports it (not for an agent that holds a claim)
+- `sync(accept?, digest?)` — Flush DB to JSONL and import JSONL. Every write tool (`add`, `claim`, `update`, `done`, `assign`, `reclaim`, `defer`, `undefer`) answers `warn` ("not yet in .beads/issues.jsonl") when a pull blocked the export: call `sync()`, after `done` before the session ends. A JSONL change to a claimed issue is refused (`ids` named); the refusal carries a `digest` of the JSONL it judged; after review (read the diff after the refusal) `accept=[ids], digest=<that digest>` imports exactly those ids and those bytes (both are required together; a file that changed since is refused again with its new digest; not for an agent that holds a claim)
 - `cleanup(days?, issues?)` — Prune stored output and expired locks; `issues=true` also deletes old closed issues
 - `doctor(verbose?, repair?)` — Check database; `repair=true` rebuilds it
 

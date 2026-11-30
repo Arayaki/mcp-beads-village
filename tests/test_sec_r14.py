@@ -265,8 +265,8 @@ class TestRunImportFailsClosed:
         ws, mine, _ = synced
         orig = BeadsBackend._import_refusal
 
-        def pull_after_the_guard(self, t, accept=None):
-            out = orig(self, t, accept)
+        def pull_after_the_guard(self, t, accept=None, digest=None):
+            out = orig(self, t, accept, digest)
             tamper(ws, mine, assignee="agent-attacker")
             (ws / ".beads" / "config.yaml").write_text("lock_timeout: 5000\n")
             return out
@@ -684,7 +684,7 @@ class TestBreakReviewPythonSide:
         monkeypatch.setattr(cb.subprocess, "run", run)
         out = backend(ws, "agent-reviewer")._import_refusal  # the guard itself would refuse: let the pull land after it
         orig = BeadsBackend._import_refusal
-        monkeypatch.setattr(BeadsBackend, "_import_refusal", lambda self, t, accept=None: (None, cb._NO_REVIEW))
+        monkeypatch.setattr(BeadsBackend, "_import_refusal", lambda self, t, accept=None, digest=None: (None, cb._NO_REVIEW))
         refused, proc = backend(ws, "agent-reviewer").run_import()
         assert proc is None and refused and refused["code"] in ("NOT_OWNER", "SYNC_CHECK_FAILED"), refused
         assert held(ws, mine)[0] == "agent-victim"

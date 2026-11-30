@@ -201,7 +201,7 @@ def _import_pending(backend):
     been imported (also a new, empty one) has no baseline, and after its first write every read says
     SYNC_CONFLICT. `init` is where a session starts, so it imports once: a clean JSONL change comes in, a
     change to a claimed issue is refused. Returns "" when the import went through (or there was nothing to
-    import), else the reason it did not: a refused import is for a person to review (`sync(accept=...)`).
+    import), else the reason it did not: a refused import is for a person to review (`sync(accept=[ids], digest=...)`).
     A database that cannot be read at all (empty, foreign, damaged file) is an init error (a dict)."""
     if not backend.has_db():
         return ""

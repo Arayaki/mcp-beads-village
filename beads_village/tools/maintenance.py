@@ -230,8 +230,11 @@ def _run_sync(backend, cmd: list):
 async def tool_sync(args: dict) -> str:
     """Flush DB to JSONL, then import JSONL (br sync). This is the only road a JSONL change takes into
     the database (every br write is sent with --no-auto-import). `accept=[ids]` imports a change that
-    the import guard refused, for exactly those ids, after a person reviewed it (P3-4)."""
+    the import guard refused, for exactly those ids and exactly the bytes whose `digest` the refusal gave
+    (a person reviewed them, P3-4; R19 P3-1). The schema requires the two together; the backend refuses
+    accept without the right digest."""
     accept = safety.opt_str_list(args, "accept", 100, 64) or None
+    digest = safety.opt_str(args, "digest", None, 64)
     backend = _get_backend()
     results = []
     bad = backend.workspace_error()
@@ -244,10 +247,11 @@ async def tool_sync(args: dict) -> str:
             if "--import-only" in cmd:
                 # The import writes issues without passing the br sink, so the owner rule is applied
                 # to what it would write first (P3-2). The check and the import share one lock.
-                refused, r = backend.run_import(accept)
+                refused, r = backend.run_import(accept, digest)
                 if refused:
                     results.append({"ok": False, "cmd": "sync --import-only", "err": refused["error"],
-                                    "ids": refused.get("ids", []), **({"hint": refused["hint"]} if refused.get("hint") else {})})
+                                    "ids": refused.get("ids", []), **({"digest": refused["digest"]} if refused.get("digest") else {}),
+                                    **({"hint": refused["hint"]} if refused.get("hint") else {})})
                     continue
             else:
                 r = _run_sync(backend, cmd)

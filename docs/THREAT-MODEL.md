@@ -231,8 +231,8 @@ Known limits:
   environment) on that private copy against the snapshot bytes, and (4) reads every issue somebody holds, from the real
   database and from the copy, straight from the `issues` table (read-only; templates and tombstones included,
   which no br command shows). A change to the assignee, the status or the template flag of a held issue, or a
-  held row that is gone, is a change to review: the import is refused with the ids, and `sync(accept=[ids])`
-  imports exactly those, as before. Only then does the real import run, and it reads the SAME bytes: the snapshot is
+  held row that is gone, is a change to review: the import is refused with the ids and a `digest` of the bytes judged, and `sync(accept=[ids], digest=...)`
+  imports exactly those ids and exactly those bytes (below). Only then does the real import run, and it reads the SAME bytes: the snapshot is
   written to a private file and named to br with `BEADS_JSONL` and `--allow-external-jsonl` (br otherwise reads
   `<the --db directory>/issues.jsonl` whatever `BEADS_DIR` says, so a `git pull` that lands between the check and
   br's open can no longer change what is imported; a break review found that window, R18 break P1-1). The copy
@@ -275,7 +275,7 @@ Known limits:
   assignee or status changed is put back (`br update --assignee --status
   --no-auto-flush`, so the JSONL is left for a person to read) and the call
   reports each id with what it found (`ok:0`, "put back"). An accepted id is
-  checked against the row the reviewer saw, not exempted. The restore runs under
+  checked against the row the reviewer saw, not exempted: the reviewed row is the one in the snapshot the `digest` names. The restore runs under
   the owner lock, as does `reclaim`, so a legitimate takeover cannot land inside
   an import. The effect check reads who holds what from the table, because `br list`
   does not show template rows; a JSONL row with `is_template` for a
@@ -287,12 +287,18 @@ Known limits:
   person imports or reverts it. `done` never syncs. The refusal names the ids; until a
   person imports or reverts the JSONL, br answers `SYNC_CONFLICT` to every read
   (a single edit of `issues.jsonl` can freeze reads for all agents: a known
-  cost of failing closed). The way out: after reading the diff, `sync(accept=[ids])`
-  imports exactly the ids named. It is refused when an id is not named, and for an
+  cost of failing closed). The way out: after reading the diff, `sync(accept=[ids], digest=<digest>)`
+  imports exactly the ids named, from exactly the bytes the digest names. The digest is in the refusal
+  (`results[].digest`): sha256 of `beads-village-accept-v1\n`, then for the JSONL and then for its
+  `issues.history.jsonl` either `absent\n` or `<length>\n<bytes>` (R19 P3-1; a person can recompute it
+  with `sha256sum`-style tools over those bytes). `accept` without `digest` (or the reverse) is `-32602`; a digest that is not
+  the current one (the file changed since the refusal, so it is not what was read) refuses again with the new digest and the ids, and
+  imports nothing; the real import reads the same snapshot the digest was made from. Read the diff after the refusal:
+  a change between your reading and the refusal is not covered. It is refused when an id is not named, and for an
   agent that holds a claim of its own (a worker has a stake in the outcome). It is
   advisory like `leader`: any process of the same user can run
-  `br sync --import-only`, and an agent without a claim can call `accept` without
-  a person having looked.
+  `br sync --import-only`, and an agent without a claim can call `accept` with the
+  digest without a person having looked.
   `create --deps blocks:<id>` adds a dependency to an issue another agent owns and
   is not guarded.
 - **A closed issue can be deleted by anyone** through `cleanup(issues=true)`

@@ -70,7 +70,7 @@ digraph lifecycle {
 | `ack_message(id, global?)` | Acknowledge message | Replies only if `ack_required`; `ambiguous` result: retry with `global` |
 | `cleanup(days?, issues?)` / `doctor(repair?)` | Housekeeping | Not allowed in `batch`. `doctor` only checks unless `repair=true` |
 | `status(include_agents?)` | Workspace overview | Teammate discovery |
-| `sync()` | Git sync | Auto-called by done() |
+| `sync(accept?, digest?)` | Flush DB to JSONL, import JSONL. A refused import carries a `digest`; after a person reads the diff, `accept=[ids], digest=<that digest>` imports exactly those ids and bytes | Not called by done(): call it before the session ends |
 
 ### Patterns
 

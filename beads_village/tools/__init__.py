@@ -280,7 +280,7 @@ TOOLS = {
     },
     "sync": {
         "fn": tool_sync,
-        "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes. The import is refused when it would change the owner or status of a claimed issue; after reviewing the JSONL, accept=[ids] imports exactly those ids (refused for an agent that holds a claim).",
+        "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes. The import is refused when it would change the owner or status of a claimed issue; after reviewing the JSONL, accept=[ids] with digest=<the digest the refusal gave> imports exactly those ids and exactly the bytes that digest names (a file that changed since is refused again with its new digest; refused for an agent that holds a claim). accept and digest go together.",
         "input": {
             "type": "object",
             "properties": {
@@ -289,10 +289,16 @@ TOOLS = {
                     "minItems": 1,
                     "maxItems": 100,
                     "items": {"type": "string", "pattern": ID_PATTERN},
-                    "description": "Issue IDs from a refused import that you reviewed and accept",
+                    "description": "Issue IDs from a refused import that you reviewed and accept (needs digest)",
+                },
+                "digest": {
+                    "type": "string",
+                    "pattern": "[0-9a-f]{64}",
+                    "description": "The digest the refusal gave: sha256 of the JSONL bytes (and history) you reviewed. Read the diff after the refusal, then send it back (needs accept)",
                 },
             },
             "required": [],
+            "dependentRequired": {"accept": ["digest"], "digest": ["accept"]},
             "additionalProperties": False,
         },
         "annotations": {

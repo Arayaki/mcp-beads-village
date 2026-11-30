@@ -21,7 +21,7 @@ from beads_village.tools import br_tools
 from beads_village.tools import maintenance as mt
 
 from .test_sec_r6 import backend, make_issue, needs_br, other_titles, sh_br, victim  # noqa: F401  (fixture)
-from .test_sec_r8 import flush, held, imported, synced, tamper  # noqa: F401  (fixtures)
+from .test_sec_r8 import digest_of, flush, held, imported, synced, tamper  # noqa: F401  (fixtures)
 
 
 def call(tool, **args):
@@ -417,10 +417,10 @@ class TestAcceptCannotUseAnEarlierReview:
         tamper(ws, mine, assignee="agent-attacker")
         refused, _ = att.run_import()
         assert refused and refused["code"] == "NOT_OWNER"  # 1: refused (this call used to prime the stale review)
-        refused, _ = att.run_import([mine])
+        refused, _ = att.run_import([mine], digest_of(ws))
         assert refused and "holds a claim" in refused["error"]  # 2: a claim holder cannot accept
         (ws / ".beads" / "issues.jsonl").write_text(original)  # 3: a person reverts the file
-        refused, proc = att.run_import([mine])  # 4: the review of step 1 must be gone
+        refused, proc = att.run_import([mine], digest_of(ws))  # 4: the review of step 1 must be gone
         assert refused is None and proc is not None, refused
         assert held(ws, mine) == ("agent-victim", "in_progress")
 
@@ -430,7 +430,7 @@ class TestAcceptCannotUseAnEarlierReview:
         tamper(ws, mine, assignee="agent-attacker")
         before = dict(vars(att))
         att.run_import()
-        att.run_import([mine])
+        att.run_import([mine], digest_of(ws))
         assert vars(att) == before  # no attribute was added or changed by an import
 
     def test_p22_the_review_of_one_call_does_not_reach_the_next_call_of_another_backend_object_either(self, synced):
@@ -439,7 +439,7 @@ class TestAcceptCannotUseAnEarlierReview:
         reviewer = backend(ws, "agent-reviewer")
         refused, _ = reviewer.run_import()  # what the refusal learned about `mine`
         assert refused and mine in refused["ids"]
-        refused, _ = reviewer.run_import([mine])  # a reviewer with no claim may accept it
+        refused, _ = reviewer.run_import([mine], digest_of(ws))  # a reviewer with no claim may accept it
         assert refused is None
         assert held(ws, mine) == ("agent-attacker", "in_progress")  # the accepted change, and only it
 
