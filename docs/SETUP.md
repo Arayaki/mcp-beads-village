@@ -31,10 +31,22 @@ Complete setup instructions for all supported AI coding agents and IDEs.
 
 ### Required: Install Beads CLI
 
-Install `br` (beads_rust):
+The easiest way is `npx beads-village@<version> --setup`: it asks first, then installs `br` v0.7.6 from a pinned, checksum-verified installer (or via `cargo`). `--yes` accepts every prompt.
+
+To do it yourself, install the same pinned `br` (v0.7.6, commit `ad4212f`). Download the installer, check it, then run it. Nothing is piped into a shell:
 
 ```bash
-cargo install --git https://github.com/Dicklesworthstone/beads_rust
+d=$(mktemp -d)
+curl -fsSL -o "$d/install.sh" https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/ad4212f562ca59864946b8620c1361f0933ee4a8/install.sh
+echo "702b654f0740d648c9bbe9ae71f551e206fbdf223e25caa58aee00ec03c1ab9f  $d/install.sh" | sha256sum -c -   # macOS: shasum -a 256 -c -
+bash "$d/install.sh" --version v0.7.6 --no-gum --skip-skills
+br --version
+```
+
+Or, with Rust installed (the only route on Windows):
+
+```bash
+cargo install --git https://github.com/Dicklesworthstone/beads_rust.git --rev ad4212f562ca59864946b8620c1361f0933ee4a8 --locked
 br --version
 ```
 
@@ -42,7 +54,7 @@ br --version
 
 | Requirement | Version |
 |-------------|---------|
-| Python | 3.8+ |
+| Python | 3.10+ (checked at start; must be on `PATH`, outside the project folder) |
 | Node.js | 16+ (for npx) |
 | Git | Latest |
 
@@ -52,14 +64,57 @@ br --version
 
 ```bash
 # Option 1: npx (recommended)
-npx beads-village
+npx beads-village@<version>
 
 # Option 2: npm global
-npm install -g beads-village
+npm install -g beads-village@<version>
 
 # Option 3: pip
-pip install beads-village
+pip install beads-village==<version>
 ```
+
+`<version>` in every `npx` command below is the release you have reviewed (`npm view beads-village version` shows the newest). Pinning means a new npm release cannot change what your editor runs by itself. To upgrade, change the number.
+
+The launcher keeps the project folder off Python's import path, ignores relative `PYTHONPATH` entries, and looks up Python only on absolute `PATH` entries outside the project folder and `node_modules/.bin`.
+
+### Setup wizard
+
+```bash
+npx beads-village@<version> --setup          # asks before each step
+npx beads-village@<version> --setup --yes    # accepts every prompt
+```
+
+It asks before it installs `br` (default: skip), before it writes each config file or the skill, and before it installs `textual` (default: no). An existing config is copied to `<file>.bak-<timestamp>` first and is not touched if it is not valid JSON; in that case the wizard prints the snippet to add by hand.
+
+### Environment variables
+
+Set these in the client's `env` block. Read once at start.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `BEADS_AGENT` | `agent-<pid>` | Agent id. Letters, digits, `. _ @ + -`, at most 64. Invalid value stops the server. Keep it stable to keep ownership across restarts |
+| `BEADS_WS` | current dir | Start workspace |
+| `BEADS_TEAM` | `default` | Team name (namespace, not an access boundary) |
+| `BEADS_ALLOWED_WS` | none | Extra roots for `init(ws=...)`, separated by `:` (`;` on Windows) |
+| `BEADS_ALLOW_ANY_WS` | off | `1` lets `init(ws=...)` use any existing directory |
+| `BEADS_VILLAGE_BASE` | `~/.beads-village` | Team data directory (not a symlink) |
+| `BEADS_BV` | none | Absolute path of a `bv` binary outside the workspace |
+
+Example:
+
+```json
+{
+  "mcpServers": {
+    "beads-village": {
+      "command": "npx",
+      "args": ["-y", "beads-village@<version>"],
+      "env": { "BEADS_AGENT": "agent-be-1", "BEADS_TEAM": "proj" }
+    }
+  }
+}
+```
+
+See the [threat model](THREAT-MODEL.md) for what these settings do and do not protect.
 
 ---
 
@@ -79,7 +134,7 @@ pip install beads-village
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -93,13 +148,13 @@ pip install beads-village
 
 ```bash
 # Current project only
-claude mcp add beads-village --scope local -- npx beads-village
+claude mcp add beads-village --scope local -- npx beads-village@<version>
 
 # All projects (user scope)
-claude mcp add beads-village --scope user -- npx beads-village
+claude mcp add beads-village --scope user -- npx beads-village@<version>
 
 # Shared project config (.mcp.json)
-claude mcp add beads-village --scope project -- npx beads-village
+claude mcp add beads-village --scope project -- npx beads-village@<version>
 ```
 
 **Via `.mcp.json`** (project root):
@@ -109,7 +164,7 @@ claude mcp add beads-village --scope project -- npx beads-village
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -130,7 +185,7 @@ claude mcp add beads-village --scope project -- npx beads-village
 1. Open Settings (`Ctrl+,` / `Cmd+,`)
 2. Search "MCP" → **Features > MCP Servers**
 3. Click **Add Server**
-4. Configure: Name=`beads-village`, Command=`npx`, Args=`beads-village`
+4. Configure: Name=`beads-village`, Command=`npx`, Args=`beads-village@<version>`
 
 **Method 2: Config file**
 
@@ -141,7 +196,7 @@ Create `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -158,7 +213,7 @@ Create `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
   "github.copilot.chat.mcp.servers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -171,7 +226,7 @@ Create `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
   "servers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -187,10 +242,10 @@ Create `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
 
 ```bash
 # Workspace
-amp mcp add --workspace beads-village -- npx beads-village
+amp mcp add --workspace beads-village -- npx beads-village@<version>
 
 # Global
-amp mcp add beads-village -- npx beads-village
+amp mcp add beads-village -- npx beads-village@<version>
 ```
 
 **Via config** (`.amp/settings.json` or `.vscode/settings.json`):
@@ -200,7 +255,7 @@ amp mcp add beads-village -- npx beads-village
   "amp.mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -214,7 +269,7 @@ amp mcp add beads-village -- npx beads-village
 
 1. `Ctrl+Shift+P` → "Kilo Code: Open Settings"
 2. Navigate to **MCP Servers**
-3. Add: Name=`beads-village`, Type=`stdio`, Command=`npx`, Args=`["beads-village"]`
+3. Add: Name=`beads-village`, Type=`stdio`, Command=`npx`, Args=`["beads-village@<version>"]`
 
 **Method 2: settings.json**
 
@@ -224,7 +279,7 @@ amp mcp add beads-village -- npx beads-village
     "beads-village": {
       "type": "stdio",
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -241,7 +296,7 @@ Create `~/.windsurf/mcp.json` or project-level config:
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -255,7 +310,7 @@ Create `~/.windsurf/mcp.json` or project-level config:
 
 ```bash
 # Add MCP server
-opencode mcp add beads-village -- npx beads-village
+opencode mcp add beads-village -- npx beads-village@<version>
 ```
 
 **Via config** (`opencode.json` or `opencode.jsonc`):
@@ -266,7 +321,7 @@ opencode mcp add beads-village -- npx beads-village
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -294,7 +349,7 @@ opencode mcp add beads-village -- npx beads-village
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -322,7 +377,7 @@ opencode mcp add beads-village -- npx beads-village
     "beads-village": {
       "transport": "stdio",
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   }
 }
@@ -344,7 +399,7 @@ Open Zed settings (`Cmd+,`) and add to `context_servers`:
     "beads-village": {
       "command": {
         "path": "npx",
-        "args": ["beads-village"]
+        "args": ["beads-village@<version>"]
       }
     }
   }
@@ -368,7 +423,7 @@ mcpServers:
   - name: beads-village
     command: npx
     args:
-      - beads-village
+      - beads-village@<version>
 ```
 
 **Via config.json** (legacy):
@@ -379,7 +434,7 @@ mcpServers:
     {
       "name": "beads-village",
       "command": "npx",
-      "args": ["beads-village"]
+      "args": ["beads-village@<version>"]
     }
   ]
 }
@@ -400,7 +455,7 @@ Aider supports MCP through external tools like `aider-mcp-server` or `mcpm-aider
 pip install mcpm
 
 # Add beads-village
-mcpm add beads-village --command "npx beads-village"
+mcpm add beads-village --command "npx beads-village@<version>"
 ```
 
 **Using aider-mcp-server:**
@@ -439,11 +494,13 @@ pip install aider-mcp-server
 
 | Issue | Solution |
 |-------|----------|
-| `br: command not found` | Install Beads Rust CLI: `cargo install --git https://github.com/Dicklesworthstone/beads_rust` |
-| MCP server not starting | Check Node.js 16+ installed |
+| `br: command not found` | Install the pinned `br` (see Prerequisites) |
+| MCP server not starting | Check Node.js 16+ and Python 3.10+ are installed and on `PATH` |
+| `invalid arguments` (`-32602`) | A tool argument has an unknown name, wrong type or is out of range |
+| `init(ws=...)` refused | The path is outside the start workspace: add it to `BEADS_ALLOWED_WS` |
 | Tools not appearing | Restart IDE after config changes |
 | Permission errors | Ensure write access to workspace |
-| Connection timeout | Check `npx beads-village` runs manually |
+| Connection timeout | Check `npx beads-village@<version>` runs manually |
 
 ### Verify Installation
 
@@ -455,7 +512,7 @@ br --version
 node --version
 
 # Test MCP server
-npx beads-village --help
+npx beads-village@<version> --help
 ```
 
 ---

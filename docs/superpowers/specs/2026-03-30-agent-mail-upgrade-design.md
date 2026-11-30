@@ -1,3 +1,5 @@
+> **Historical design (2026-03-30).** Since the security fixes, the workspace database is `~/.beads-village/.workspaces/<hash>/mail.db` (outside the repo), read and ack state is kept per agent, and `search_messages` only returns messages the caller may read. See `AGENTS.md` and `docs/THREAT-MODEL.md`.
+
 # Agent Mail Upgrade — SQLite Messaging + Smart Reservations
 
 ## Summary

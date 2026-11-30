@@ -5,44 +5,44 @@
 ## Workflow
 
 ```
-# Leader: init(team, leader=true) → add(tags=["role"]) → assign(id, role) → monitor
+# Leader: init(team, leader=true) → add(title, tags=["role"]) → assign(id, role) → monitor
 # Worker: init(team, role="fe") → claim() → reserve(paths) → work → done(id, msg?) → restart
 ```
 
 ## Tools (34)
 
 ### Lifecycle
-- `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op)
+- `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op). `ws` must be inside the start workspace or `BEADS_ALLOWED_WS`; on any failure nothing changes
 - `claim()` — Atomically claim the best ready task (auto-filtered by role)
 - `reclaim(id?)` — List stale claims, or take over an abandoned one
-- `update(id?, plan?, note?, check?, ac?)` — Plan, notes, tick acceptance items
-- `batch(ops, queries?)` — Run several tools in one call; with queries only matching chunks return
-- `find(query, ref?)` — Search output that was kept out of context (results >4 KB are stored)
+- `update(id?, plan?, note?, check?, ac?)` — Plan, notes, tick acceptance items (owner only)
+- `batch(ops, queries?)` — Run several tools in one call (max 20 ops, max 10 writes; no `cleanup`/`doctor`/`reclaim`); with queries only matching chunks return
+- `find(query, ref?)` — Search your own output that was kept out of context (results >4 KB are stored)
 - `resume()` — 2 KB "where was I" after compaction/restart
-- `done(id, msg?)` — Complete task, auto-releases files (msg optional but strongly recommended)
+- `done(id, msg?)` — Complete task, auto-releases files (msg optional but strongly recommended). Owner only
 
 ### Issues
 - `add(title, desc?, typ?, pri?, tags?, parent?, deps?)` — Create issue
-- `assign(id, role, notify?)` — Assign to role (leader only)
+- `assign(id, role, notify?)` — Assign to role (leader by convention; `leader` is self-granted, not a security check)
 - `ls(status?, limit?, offset?)` — List issues (open/closed/ready/in_progress/all)
 - `show(id)` — Get issue details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing; paths may be globs like `src/auth/**` (mode: exclusive/shared, region: edit scope hint)
+- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing; paths may be globs like `src/auth/**` (mode: exclusive/shared, region: edit scope hint; 1-50 paths, ttl 1-3600 s, max 100 locks per agent)
 - `release(paths?)` — Unlock (empty=all)
 - `reservations()` — Check active locks (shows mode/region)
 
 ### Messaging
-- `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` — Send/broadcast
-- `inbox(n?, unread?, global?, thread?)` — Check messages
-- `search_messages(query, status?, limit?)` — FTS5 search across messages
-- `ack_message(id)` — Acknowledge a message (auto-replies to sender)
+- `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` — Send/broadcast (`to` = agent id or `all`)
+- `inbox(n?, unread?, global?, thread?)` — Check messages (read state is per agent)
+- `search_messages(query, status?, limit?)` — FTS5 search across messages you can read
+- `ack_message(id, global?)` — Acknowledge a message (replies only if `ack_required`). If the id exists in both mailboxes you get `ambiguous`: retry with `global=true|false`
 
 ### Status & Maintenance
 - `status(include_agents?, include_bv?)` — Workspace overview + teammate discovery
 - `sync()` — Sync with git
-- `cleanup(days?)` — Remove old closed issues
-- `doctor()` — Fix database
+- `cleanup(days?, issues?)` — Prune stored output and expired locks; `issues=true` also deletes old closed issues
+- `doctor(verbose?, repair?)` — Check database; `repair=true` rebuilds it
 
 ### Dashboard & Graph (requires bv)
 - `village_tui()` — TUI dashboard
@@ -56,6 +56,11 @@
 - `defer(ids, until?)` / `undefer(ids)` — Schedule for later
 
 ## Quick Facts
+
+**Identity**: your agent id is `BEADS_AGENT` (default `agent-<pid>`, new on every restart). Keep it stable or you cannot `done`/`update` your own earlier claims (use `reclaim()`).
+**Arguments are strict**: unknown args, wrong types and out-of-range values fail with `-32602` and change nothing. Ids/team/role: letters, digits, `. _ -`, no `..`, no leading `-`.
+**Teams** are separate namespaces, not an access boundary ([threat model](docs/THREAT-MODEL.md)).
+**Env**: `BEADS_AGENT`, `BEADS_WS`, `BEADS_TEAM`, `BEADS_ALLOWED_WS`, `BEADS_ALLOW_ANY_WS=1`, `BEADS_VILLAGE_BASE`, `BEADS_BV` (table in AGENTS.md).
 
 **Types**: task (default), bug, feature, epic, chore
 **Priority**: 0=critical, 1=high, 2=medium (default), 3=low, 4=backlog

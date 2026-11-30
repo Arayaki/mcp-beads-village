@@ -1,3 +1,5 @@
+> **Historical design (2026-03-30).** The wizard no longer pipes `install.sh` into a shell, supports only `br`, asks before installing or writing anything, backs up configs it changes and writes `beads-village@<version>` into them. Current behaviour: see the README Quick Start and `docs/SETUP.md`.
+
 # Setup Wizard Design — `npx beads-village --setup`
 
 ## Summary
@@ -38,8 +40,8 @@ Detected in `bin/beads-village.js` — if `process.argv` includes `--setup`, run
 
 ### br (Rust) — default
 - **Detect**: `which br` / `where br`
-- **Linux/macOS**: `curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh | bash`
-- **Windows**: `cargo install --git https://github.com/Dicklesworthstone/beads_rust.git`
+- **Linux/macOS** (as shipped now): download `install.sh` from a pinned commit, verify its sha256, run it with `--version v0.7.6 --no-gum --skip-skills` (never `curl ... | bash`)
+- **Windows**: `cargo install --git https://github.com/Dicklesworthstone/beads_rust.git --rev <pinned commit> --locked`
 - **Fallback**: If curl install fails, try `cargo install`
 
 ### bd (Go)
