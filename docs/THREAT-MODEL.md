@@ -233,13 +233,16 @@ Known limits:
   issue (a template or tombstone is not listed, and the post-import undo cannot put it back:
   R16 break P1-1). The import check therefore pairs every row with the database rows it can
   mean: the row's id, and any row sharing its `external_ref`; the ids br's plan names are read
-  too (a held template is not in `br list`). A held id the plan names that no row explains
-  (br also matches a row whose content equals the issue's, e.g. a renamed id) is compared with
-  every row the database does not know: one that changes owner or status is a change to review,
-  and with no such row at all the import is refused. Limit: when br's plan preview is cut (more
-  than 50 updated rows) the plan names no ids, so a content-equal alias of a held row, without an
-  `external_ref`, is only caught by the post-import check (which puts a listed row back, not a
-  template). The village never
+  too (a held template is not in `br list`). br 0.7.6 matches on the id and on the `external_ref` after trimming it
+  (a row with the same content and no ref is a new issue). The ref is therefore trimmed on both
+  sides. A held id the plan names that no row explains is still compared with every row the
+  database does not know (a net for a key we do not know): one that changes owner or status is a
+  change to review, and with no such row at all the import is refused. An id that two rows map
+  to is refused (br applies the rows in file order, the last wins). Limit: when br's plan preview
+  is cut (more than 50 updated rows) the plan names no ids, `br list` hides templates, and no br
+  command finds a row by ref, so every new row that carries an `external_ref` is read by a person
+  (`SYNC_CHECK_FAILED`, ids named; every new row was, before R16). The refusal of an alias names
+  the row that carries the change ("through row ..."). The village never
   passes `--force`. A pull that carries a newer edit of an issue that was closed (or changed) only locally
   reopens it on the next `sync()`: br's import takes the newer row, as it did before R14. `done` therefore
   says to call `sync()` before the session ends, so the close is in the JSONL before a pull can overwrite it. The imports left are

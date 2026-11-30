@@ -1045,15 +1045,41 @@ class BeadsBackend:
         by_ref: Dict[str, List[str]] = {}
         for i, r in have.items():
             if isinstance(i, str) and isinstance(r.get("external_ref"), str) and r["external_ref"]:
-                by_ref.setdefault(r["external_ref"], []).append(i)
+                by_ref.setdefault(r["external_ref"].strip(), []).append(i)  # br trims a ref before it matches
         changed = []
         approved, hidden_ok = {}, set()
+        via: Dict[str, str] = {}  # database id -> the row of another id that br pairs with it (for the reviewer)
         mapped = set()  # database ids some JSONL row explains
+        twice = sorted({i for i in (ids if isinstance(ids, list) else []) if ids.count(i) > 1 and isinstance(have.get(i), dict)
+                        and have[i].get("assignee") and have[i].get("status") not in ("closed", "tombstone")})
+        if twice:
+            # br applies the rows in file order and the last one wins; which one that is, the check does not model
+            return {"error": f"the import would update claimed issues from more than one JSONL row ({', '.join(i for i in twice if _valid_id(i))[:300]}). "
+                    "Nothing was imported.", "code": "SYNC_CHECK_FAILED", "ids": [i for i in twice if _valid_id(i)][:20],
+                    "hint": "A person reads `git diff .beads/issues.jsonl` (two rows for one issue, e.g. a shared `external_ref`), then reverts it. "
+                    "The database and the owners are as they were."}, _NO_REVIEW
+        if wanted is None:
+            # The plan names no ids, and no br command says whether a ref belongs to a template (`br list` hides
+            # them), so a new row that carries a ref might be an alias of a hidden held issue (R16 delta P1-1).
+            # Every new row was read by a person under a cut preview before R16; only these still are.
+            risky = [r["id"] for r in rows if r["id"] not in have and isinstance(r.get("external_ref"), str) and r["external_ref"].strip()
+                     and r["external_ref"].strip() not in by_ref]
+            if risky:
+                shown = [i for i in risky if _valid_id(i)][:20]
+                return {"error": f"cannot check the import: the plan is cut and {len(risky)} new rows carry an external_ref that could belong to a hidden "
+                        f"(template) claimed issue{': ' + ', '.join(shown) if shown else ''}{' and more' if len(risky) > len(shown) else ''}. Nothing was imported.",
+                        "code": "SYNC_CHECK_FAILED", "ids": shown,
+                        "hint": "A person reads `git diff .beads/issues.jsonl`, then imports it by hand (`br sync --import-only`) or reverts it. "
+                        "The database and the owners are as they were."}, _NO_REVIEW
         for row in rows:
             targets = [row["id"]] if row["id"] in have else []
             ref = row.get("external_ref")
-            if isinstance(ref, str) and ref:
+            ref = ref.strip() if isinstance(ref, str) else ""
+            if ref:
                 targets += [i for i in by_ref.get(ref, []) if i not in targets]
+                if tid_via := [i for i in by_ref.get(ref, []) if i != row["id"]]:
+                    for i in tid_via:
+                        via.setdefault(i, row["id"])
             for tid in targets:
                 cur = have[tid]
                 if wanted is not None and tid not in wanted:
@@ -1074,9 +1100,10 @@ class BeadsBackend:
         unexplained = [i for i in sorted(wanted or ()) if i not in mapped and isinstance(have.get(i), dict)
                        and have[i].get("assignee") and have[i].get("status") not in ("closed", "tombstone")]
         if unexplained:
-            # br will update a held issue from a row that has neither its id nor its external_ref (br also matches a row
-            # whose content equals the issue's: a renamed id). Which row that is, is br's business, so every row the
-            # database does not know must agree with the held issue on owner and status, else it is a change to review.
+            # br will update a held issue from a row that has neither its id nor its external_ref as we read it (br 0.7.6
+            # matches on id and on the trimmed external_ref; this is the net for a key we do not know). Which row that is,
+            # is br's business, so every row the database does not know must agree with the held issue on owner and
+            # status, else it is a change to review.
             orphans = [r for r in rows if r["id"] not in have]
             if not orphans:
                 shown = [i for i in unexplained if _valid_id(i)][:20]
@@ -1104,7 +1131,7 @@ class BeadsBackend:
             # process of this user can still run `br sync --import-only`.)
             rest = [i for i in changed if i not in accepted]
             if rest:
-                return self._refusal(rest, "not covered by accept="), review
+                return self._refusal(rest, "not covered by accept=", via), review
             if any(
                 isinstance(r, dict) and r.get("assignee") == self.actor and r.get("status") not in ("closed", "tombstone")
                 for r in have.values()
@@ -1116,11 +1143,14 @@ class BeadsBackend:
                     "ids": changed[:100],
                 }, review
             return None, review
-        return self._refusal(changed, ""), review
+        return self._refusal(changed, "", via), review
 
     @staticmethod
-    def _refusal(changed: List[str], note: str) -> dict:
-        shown = ", ".join(changed[:20]) + (f" and {len(changed) - 20} more" if len(changed) > 20 else "")
+    def _refusal(changed: List[str], note: str, via: Optional[Dict[str, str]] = None) -> dict:
+        via = via or {}
+        # an id changed through a row of another id (same external_ref): the diff shows that row, say so
+        shown = ", ".join(i + (f" (through row {via[i]}, same external_ref)" if i in via and _valid_id(via[i]) else "") for i in changed[:20])
+        shown += f" and {len(changed) - 20} more" if len(changed) > 20 else ""
         why = f" ({note})" if note else ""
         how = (
             "More than 100 issues: a person runs `br sync --import-only` after reviewing the diff."

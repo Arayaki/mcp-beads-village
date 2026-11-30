@@ -598,7 +598,7 @@ class TestAnAliasedRowIsChecked:
         br("sync", "--flush-only")
         return held_id
 
-    def alias(self, ws, held_id, **fields):
+    def alias(self, ws, held_id, **fields):  # the row `<held id>x` carries `fields`
         p = ws / ".beads" / "issues.jsonl"
         rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
         out = []
@@ -660,6 +660,121 @@ class TestAnAliasedRowIsChecked:
 
 def fillers_touch(row):
     return row.get("title", "").startswith("filler")
+
+
+@needs_br
+class TestHeldTemplateAlias:
+    """Delta break P1-1: a held issue that is a template is not in `br list`; with a cut plan preview the plan names
+    no ids either, so an alias row (new id, same external_ref) mapped to nothing and the owner changed."""
+
+    def template_held(self, ws, fillers):
+        h = TestAnAliasedRowIsChecked().setup_ws(ws, fillers)
+        p = ws / ".beads" / "issues.jsonl"
+        rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        rows = [dict(r, is_template=True, updated_at="2098-01-01T00:00:00Z") if r["id"] == h else r for r in rows]
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        db = "--db=" + str(ws / ".beads" / "beads.db")
+        assert subprocess.run(["br", "sync", "--import-only", "--json", db], cwd=str(ws), env=cb.trusted_env("agent-victim"), capture_output=True).returncode == 0
+        return h
+
+    @pytest.mark.parametrize("ref", ["EXT-1", "EXT-1 "], ids=["exact", "trailing-space"])
+    def test_p1_a_cut_preview_alias_of_a_held_template_is_refused(self, br_ws, agent, ref):
+        h = self.template_held(br_ws, 60)
+        p = br_ws / ".beads" / "issues.jsonl"
+        out = []
+        for r in (json.loads(x) for x in p.read_text().splitlines() if x.strip()):
+            if r["id"] == h:
+                r = dict(r, id=h + "x", external_ref=ref, assignee="agent-attacker", updated_at="2099-01-01T00:00:00Z")
+            else:
+                r = dict(r, title=r["title"] + "!", updated_at="2099-01-01T00:00:00Z")
+            out.append(r)
+        p.write_text("\n".join(json.dumps(r) for r in out) + "\n")
+        res = call(mt.tool_sync)
+        assert res["ok"] == 0 and res["results"][0]["ok"] is False, res  # refused at the import step
+        assert held(br_ws, h)[0] == "agent-victim"
+
+    def test_p1_a_trailing_space_ref_pairs_with_a_listed_row_too(self, br_ws, agent):
+        h = TestAnAliasedRowIsChecked().setup_ws(br_ws, 3)
+        TestAnAliasedRowIsChecked().alias(br_ws, h, assignee="agent-attacker", external_ref="EXT-1 ")
+        out = call(mt.tool_sync)
+        assert out["ok"] == 0 and h in json.dumps(out), out
+        assert held(br_ws, h)[0] == "agent-victim"
+
+    def test_p1_new_rows_with_a_ref_under_a_cut_preview_are_refused_for_review(self, br_ws, agent):
+        """The limit of the fix: no br command says whether a ref belongs to a hidden template, so every new row that
+        carries one is read by a person when the plan preview is cut (every new row was, before R16)."""
+        h = TestAnAliasedRowIsChecked().setup_ws(br_ws, 60)
+        p = br_ws / ".beads" / "issues.jsonl"
+        rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        rows = [dict(r, title=r["title"] + "!", updated_at="2099-01-01T00:00:00Z") for r in rows]
+        rows.append(dict(rows[1], id="zz-new1", title="peer", external_ref="GH-77", updated_at="2099-01-01T00:00:00Z", assignee=None, status="open"))
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        out = call(mt.tool_sync)
+        step = out["results"][0]
+        assert step["ok"] is False and "zz-new1" in json.dumps(step) and "git diff" in step.get("hint", ""), out
+        assert held(br_ws, h)[0] == "agent-victim"
+
+    def test_p1_new_rows_without_a_ref_under_a_cut_preview_are_imported(self, br_ws, agent):
+        h = TestAnAliasedRowIsChecked().setup_ws(br_ws, 60)
+        p = br_ws / ".beads" / "issues.jsonl"
+        rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        rows = [dict(r, title=r["title"] + "!", updated_at="2099-01-01T00:00:00Z") for r in rows]
+        rows.append(dict(rows[1], id="zz-new1", title="peer", external_ref=None, updated_at="2099-01-01T00:00:00Z", assignee=None, status="open"))
+        rows[-1].pop("external_ref")
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        assert call(mt.tool_sync)["results"][0]["ok"] is True
+
+
+@needs_br
+class TestTwoRowsOneIssueAndTheRest:
+    def test_p3_two_rows_for_one_database_id_are_not_imported_blindly(self, ws, monkeypatch):
+        b = BeadsBackend(str(ws), actor="agent-reviewer")
+        beads = ws / ".beads"
+        beads.mkdir(exist_ok=True)
+        rows = [{"id": "x-1", "assignee": "agent-a", "status": "in_progress", "external_ref": "E2"},
+                {"id": "x-1x", "assignee": "agent-victim", "status": "in_progress", "external_ref": "E1"}]
+        (beads / "issues.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        plan = {"plan": {"updated": 2}, "previews": {"updated_ids": ["x-1", "x-1"]}, "jsonl_path": str(beads / "issues.jsonl")}
+        db = [{"id": "x-1", "assignee": "agent-victim", "status": "in_progress", "external_ref": "E1"}]
+        monkeypatch.setattr(b, "workspace_error", lambda: None)
+        monkeypatch.setattr(b, "run", lambda *a, **k: plan if a[0] == "sync" else db)
+        monkeypatch.setattr(b, "_show_existing", lambda ids, t, budget=None: [])
+        refused, _ = b._import_refusal(5, accept=["x-1"])
+        assert refused and "x-1" in refused["error"], refused  # was: accepted, and the undo wrote agent-a
+
+    def test_p3_an_older_alias_row_that_br_skips_is_not_a_change(self, ws, monkeypatch):
+        b = BeadsBackend(str(ws), actor="agent-test")
+        beads = ws / ".beads"
+        beads.mkdir(exist_ok=True)
+        rows = [{"id": "x-1x", "assignee": "agent-attacker", "status": "in_progress", "external_ref": "E1"},
+                {"id": "x-2", "assignee": None, "status": "open"}]
+        (beads / "issues.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        plan = {"plan": {"updated": 1}, "previews": {"updated_ids": ["x-2"]}, "jsonl_path": str(beads / "issues.jsonl")}
+        db = [{"id": "x-1", "assignee": "agent-victim", "status": "in_progress", "external_ref": "E1"},
+              {"id": "x-2", "assignee": None, "status": "open"}]
+        monkeypatch.setattr(b, "workspace_error", lambda: None)
+        monkeypatch.setattr(b, "run", lambda *a, **k: plan if a[0] == "sync" else db)
+        monkeypatch.setattr(b, "_show_existing", lambda ids, t, budget=None: [])
+        assert b._import_refusal(5)[0] is None
+
+    def test_p3_an_accepted_template_alias_is_keyed_by_the_database_id(self, br_ws, agent):
+        h = TestAnAliasedRowIsChecked().setup_ws(br_ws, 3)
+        TestAnAliasedRowIsChecked().alias(br_ws, h, assignee="agent-new", is_template=True)
+        assert call(mt.tool_sync)["ok"] == 0
+        out = call(mt.tool_sync, accept=[h])
+        assert out["results"][0]["ok"] is True, out  # a hidden_ok keyed by the row id would put the row back / refuse
+
+    def test_p3_the_refusal_names_the_row_that_carries_the_change(self, br_ws, agent):
+        h = TestAnAliasedRowIsChecked().setup_ws(br_ws, 3)
+        TestAnAliasedRowIsChecked().alias(br_ws, h, assignee="agent-attacker")
+        step = call(mt.tool_sync)["results"][0]
+        assert h in step["err"] and f"through row {h}x" in step["err"], step
+
+    def test_p3_exec_keeps_the_newline_it_is_cut_on(self, ws, monkeypatch):
+        monkeypatch.setattr(cb.subprocess, "run", lambda *a, **k: refuse("Export would lose 1\nHint: do x", code="CONFIG_ERROR"))
+        monkeypatch.setattr(cb, "require_br", lambda workspace=None: "/usr/bin/br")
+        out = BeadsBackend(str(ws), actor="agent-test")._exec(["br", "list"], 5, False, False)
+        assert "\nHint:" in out["error"], out
 
 
 class TestUnmappedUpdatedId:
