@@ -335,7 +335,7 @@ class TestGlobCannotPoisonOrStall:
     def test_a3_many_stars_pattern_is_fast(self):
         t = time.monotonic()
         assert res.paths_overlap("*a" * 7 + "b", "a" * 40) is False
-        assert res.paths_overlap("**/" * 7 + "z", "a/" * 100 + "y") is False
+        assert res.glob_match("**/" * 7 + "z", "a/" * 100 + "y") is False
         # beyond the wildcard limit a stored pattern is not compiled: treated as overlapping
         assert res.paths_overlap("*a" * 9 + "b", "a" * 40) is True
         assert time.monotonic() - t < 0.5
@@ -359,7 +359,8 @@ GLOB_CASES = [
     ("src/*", "src/a/b.py", False),
     ("**/*.py", "a.py", True),
     ("**/*.py", "x/y/a.py", True),
-    ("**/*.py", "a.pyc", False),
+    ("**/*.py", "a.pyc", True),  # `a.pyc` may be a directory holding x.py
+    ("src/*.py", "src/a.pyc", False),
     ("a?c", "abc", True),
     ("a?c", "a/c", False),
     ("[a-c]x", "bx", True),
@@ -1153,7 +1154,7 @@ class TestWorkspaceDataDirOutsideTheRepo:
         d = st.ws_data_dir()
         import hashlib
 
-        key = hashlib.sha256(os.path.realpath(ws).encode()).hexdigest()[:16]
+        key = hashlib.sha256(os.path.realpath(ws).encode()).hexdigest()[:32]
         assert d == os.path.join(st.BEADS_VILLAGE_BASE, ".workspaces", key)
         assert not d.startswith(str(ws) + os.sep)
         assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
@@ -1268,3 +1269,119 @@ class TestAgentIdFromTheEnvironment:
 
     def test_a_pid_fallback_id_is_itself_valid(self):
         sf.validate_agent(f"agent-{os.getpid()}")
+
+
+# ============================================================== found by the adversarial review
+
+
+class TestReviewFindings:
+    def test_dir_lock_conflicts_with_a_glob_that_can_match_inside_it(self, ws, agent, monkeypatch):
+        for held, want in [("src", "src/x*/z"), ("src/xy", "src/x*/z"), ("src", "s?c/*.py"),
+                           ("src", "**/x.py"), ("src", "*/x.py"), ("src", "[s]rc/q.py")]:
+            for f in (ws / ".reservations").glob("*.json") if (ws / ".reservations").exists() else []:
+                f.unlink()
+            as_agent(monkeypatch, "agent-A")
+            reserve([held])
+            as_agent(monkeypatch, "agent-B")
+            out = reserve([want])
+            assert out["granted"] == [] and out["conflicts"], (held, want)
+
+    def test_dir_lock_does_not_conflict_with_an_unrelated_glob(self, ws, agent, monkeypatch):
+        as_agent(monkeypatch, "agent-A")
+        reserve(["src"])
+        as_agent(monkeypatch, "agent-B")
+        assert reserve(["docs/*.md", "lib/**", "s?x/*.py"])["conflicts"] == []
+
+    def test_dotdot_after_a_symlink_is_resolved_like_the_os(self, ws, agent, monkeypatch):
+        (ws / "real" / "sub").mkdir(parents=True)
+        os.symlink(ws / "real" / "sub", ws / "lnk")
+        assert helpers.normalize_path("lnk/../f.py") == "real/f.py"
+        reserve(["real/f.py"])
+        as_agent(monkeypatch, "agent-B")
+        assert reserve(["lnk/../f.py"])["conflicts"]
+
+    @pytest.mark.parametrize("p", ["**/..", "src/**/../x", "*/../x", "a/[b]/../c"])
+    def test_dotdot_after_a_glob_is_refused(self, ws, p):
+        with pytest.raises(ValueError):
+            helpers.normalize_path(p)
+
+    def test_nfd_symlink_name_is_looked_up_as_given(self, ws, agent, monkeypatch):
+        nfd = unicodedata.normalize("NFD", "caf\u00e9")
+        (ws / "real").mkdir()
+        os.symlink(ws / "real", ws / nfd)
+        assert helpers.normalize_path(nfd + "/g.py") == "real/g.py"
+
+    def test_workspace_path_with_glob_characters(self, tmp_path, monkeypatch):
+        w = tmp_path / "w[1]*"
+        w.mkdir()
+        monkeypatch.setattr(st, "WS", str(w))
+        assert helpers.normalize_path(str(w / "src" / "*.py")) == "src/*.py"
+        assert helpers.normalize_path(str(w / "a.py")) == "a.py"
+
+    @pytest.mark.parametrize("mtime", [-1e12, -1.0, 0.0, 1e15, 2**40])
+    def test_odd_mtime_cannot_make_every_operation_raise(self, ws, agent, mtime):
+        p = forge(ws, "0123456789ab.json", lock_body(path="x", agent="mallory"))
+        try:
+            os.utime(p, (mtime, mtime))
+        except (OverflowError, OSError, ValueError):
+            pytest.skip("this file system refuses that mtime")
+        assert reserve(["foo"])["granted"] == ["foo"]
+        assert isinstance(listing(), list)
+        assert isinstance(res.cleanup_expired_reservations(), int)
+        assert call(res.tool_release, {"paths": ["foo"]})["released"] == ["foo"]
+
+    def test_done_survives_an_unusable_lock_file(self, ws, agent, life):
+        reserve(["mine.py"])
+        st.S.issue = "x-1"
+        lockfile = ws / ".reservations" / ".lock"
+        lockfile.unlink()
+        os.mkfifo(lockfile)
+        with patch.object(lc, "br", br_mock(assignee=agent)):
+            out = json.loads(run(lc.tool_done({"id": "x-1"})))
+        assert out["ok"] == 1 and st.S.issue is None and "release" in out["hint"]
+        assert st.S.reserved_files == {"mine.py"}  # still ours to release later
+
+    def test_cleanup_is_best_effort_on_an_unusable_lock_file(self, ws, agent):
+        reserve(["a.py"])
+        lockfile = ws / ".reservations" / ".lock"
+        lockfile.unlink()
+        os.mkfifo(lockfile)
+        assert res.cleanup_expired_reservations() == 0
+
+    def test_a_granted_lock_is_always_readable_back(self, ws, agent):
+        """4-byte characters used to escape to 12 bytes each and push the file over the read cap."""
+        emoji = "\U0001F600"
+        out = reserve([emoji * 1000], reason=emoji * 500, region=emoji * 500)
+        assert out["granted"] == [emoji * 1000]
+        assert [r["path"] for r in listing()] == [emoji * 1000]
+
+    def test_an_oversize_lock_is_refused_not_silently_granted(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(res, "_MAX_LOCK_BYTES", 300)
+        out = reserve(["a.py"], reason="r" * 400)
+        assert out["granted"] == [] and out["errors"]
+        assert holders() == []
+
+    def test_cap_cannot_be_dodged_by_unreadable_locks(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(res, "MAX_LOCKS_PER_AGENT", 3)
+        emoji = "\U0001F600"
+        out = reserve([f"{emoji * 1000}{i}" for i in range(10)], reason=emoji * 500, region=emoji * 500)
+        assert len(out["granted"]) == 3
+
+    def test_many_long_patterns_do_not_make_other_agents_calls_slow(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(res, "MAX_LOCKS_PER_AGENT", 100)
+        as_agent(monkeypatch, "agent-evil")
+        evil = [f"src/**/{chr(97 + i % 26) * 900}{i}" for i in range(50)]
+        out = reserve(evil)
+        assert len(out["granted"]) == 50, out
+        as_agent(monkeypatch, "agent-victim")
+        t = time.monotonic()
+        out = reserve([f"src/dir{i}/f{i}.py" for i in range(50)])
+        assert time.monotonic() - t < 2.0
+        assert len(out["conflicts"]) == 50  # `src/**/aaaa...` can match under every one of them
+
+    def test_cleanup_and_release_see_past_the_scan_limit(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(res, "MAX_LOCK_FILES", 5)
+        for i in range(12):
+            forge(ws, f"{i:012x}.json", lock_body(path=f"p{i}", agent="mallory", ttl=-100))
+        assert res.cleanup_expired_reservations() == 12
+        assert reserve(["ok.py"])["granted"] == ["ok.py"]
