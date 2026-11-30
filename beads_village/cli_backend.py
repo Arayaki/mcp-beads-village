@@ -122,8 +122,13 @@ class BeadsBackend:
             cmd += ["--actor", self.actor]
         return cmd
 
-    def run(self, *args: str, timeout: float | None = None) -> Any:
-        """Run br. Returns parsed JSON, or {"error", "code"?} on failure."""
+    def run(
+        self, *args: str, timeout: float | None = None, unwrap: bool = True
+    ) -> Any:
+        """Run br. Returns parsed JSON, or {"error", "code"?} on failure.
+
+        unwrap=True turns br's {"issues": [...], "total": ...} into the list.
+        """
         t = timeout if timeout is not None else self.timeout
         try:
             result = subprocess.run(
@@ -155,7 +160,7 @@ class BeadsBackend:
                 return {"output": stdout}
 
             # br wraps list output: {"issues": [...], "total": ...}
-            if isinstance(data, dict) and isinstance(data.get("issues"), list):
+            if unwrap and isinstance(data, dict) and isinstance(data.get("issues"), list):
                 return data["issues"]
             return data
 

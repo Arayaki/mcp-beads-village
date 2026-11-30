@@ -1,5 +1,6 @@
 from .lifecycle import tool_init, tool_claim, tool_done
-from .issues import tool_add, tool_assign, tool_ls, tool_show
+from .issues import tool_add, tool_assign, tool_ls, tool_show, tool_update
+from .batch import tool_batch
 from .reservations import tool_reserve, tool_release, tool_reservations
 from .coordination import tool_reclaim
 from .messaging import tool_msg, tool_inbox, tool_search_messages, tool_ack_message
@@ -43,10 +44,6 @@ TOOLS = {
                     "type": "boolean",
                     "description": "If true, agent can assign tasks to others.",
                 },
-                "start_tui": {
-                    "type": "boolean",
-                    "description": "Deprecated/no-op. Kept for backward compatibility; use village_tui() to launch manually.",
-                },
             },
             "required": [],
         },
@@ -70,12 +67,13 @@ TOOLS = {
     },
     "done": {
         "fn": tool_done,
-        "desc": "Complete task. Auto-releases files, syncs. Restart session after.",
+        "desc": "Complete task. Refuses while acceptance items are unticked (force=true overrides). Releases files.",
         "input": {
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "Issue ID to close"},
                 "msg": {"type": "string", "description": "What was done"},
+                "force": {"type": "boolean", "description": "Close even with unticked acceptance items"},
             },
             "required": ["id"],
         },
@@ -110,6 +108,11 @@ TOOLS = {
                     "description": "type:id format",
                 },
                 "parent": {"type": "string", "description": "Parent issue ID"},
+                "ac": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Acceptance criteria (checklist)",
+                },
             },
             "required": ["title"],
         },
@@ -204,8 +207,12 @@ TOOLS = {
     },
     "doctor": {
         "fn": tool_doctor,
-        "desc": "Check/repair database health.",
-        "input": {"type": "object", "properties": {}, "required": []},
+        "desc": "Check/repair database health. Short summary; verbose=true for full report.",
+        "input": {
+            "type": "object",
+            "properties": {"verbose": {"type": "boolean", "description": "Full br report"}},
+            "required": [],
+        },
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
@@ -215,7 +222,7 @@ TOOLS = {
     },
     "sync": {
         "fn": tool_sync,
-        "desc": "Sync with git. Pull/push changes.",
+        "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes.",
         "input": {"type": "object", "properties": {}, "required": []},
         "annotations": {
             "readOnlyHint": False,
@@ -223,6 +230,55 @@ TOOLS = {
             "idempotentHint": True,
             "openWorldHint": True,
         },
+    },
+    "update": {
+        "fn": tool_update,
+        "desc": "Record plan/notes/acceptance on a task (defaults to current). Write the plan before coding.",
+        "input": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Issue ID (default: claimed task)"},
+                "plan": {"type": "string", "description": "Implementation plan"},
+                "note": {"type": "string", "description": "Progress note (appended)"},
+                "check": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Tick acceptance items by number or unique text",
+                },
+                "ac": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Add acceptance items",
+                },
+            },
+            "required": [],
+        },
+        "annotations": {"idempotentHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    "batch": {
+        "fn": tool_batch,
+        "desc": "Run up to 20 tools in one call, in order; shares session state. Saves turns. Example ops: [{tool:'init'},{tool:'claim'},{tool:'reserve',args:{paths:['src/**']}}]",
+        "input": {
+            "type": "object",
+            "properties": {
+                "ops": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"type": "string"},
+                            "args": {"type": "object"},
+                        },
+                        "required": ["tool"],
+                    },
+                    "description": "Tool calls to run in order",
+                },
+                "stop_on_error": {"type": "boolean", "description": "Stop at first error (default: true)"},
+                "max_chars": {"type": "integer", "description": "Clip each result (default: 2000, 0=off)"},
+            },
+            "required": ["ops"],
+        },
+        "annotations": {"destructiveHint": False, "openWorldHint": True},
     },
     "reclaim": {
         "fn": tool_reclaim,
@@ -346,7 +402,7 @@ TOOLS = {
     },
     "inbox": {
         "fn": tool_inbox,
-        "desc": "Get messages. Includes global by default. Filter by thread.",
+        "desc": "Get messages. Hides own, duplicate, and low-importance notices (all=true shows them).",
         "input": {
             "type": "object",
             "properties": {
@@ -354,6 +410,7 @@ TOOLS = {
                 "unread": {"type": "boolean", "description": "Unread only"},
                 "global": {"type": "boolean", "description": "Include cross-workspace"},
                 "thread": {"type": "string", "description": "Filter by thread ID"},
+                "all": {"type": "boolean", "description": "Include own/duplicate/low messages"},
             },
             "required": [],
         },
@@ -660,6 +717,8 @@ __all__ = [
     "tool_assign",
     "tool_ls",
     "tool_show",
+    "tool_update",
+    "tool_batch",
     "tool_reserve",
     "tool_release",
     "tool_reservations",
@@ -687,7 +746,7 @@ __all__ = [
 
 
 # Output schemas for tools that always return a JSON object. Kept loose
-# (no "required") so error objects ({"error", "hint"}) also conform.
+# (no "required", extra keys allowed) so error objects also conform.
 def _obj(**props):
     return {"type": "object", "properties": props}
 
@@ -695,20 +754,28 @@ def _obj(**props):
 _S = {"type": "string"}
 _I = {"type": "integer"}
 _B = {"type": "boolean"}
-_ERR = {"error": _S, "hint": _S}
 _ISSUE_ROW = _obj(id=_S, t=_S, p=_I, s=_S)
 
 _OUTPUT_SCHEMAS = {
-    "init": _obj(ok=_I, agent=_S, ws=_S, team=_S, role={"type": ["string", "null"]}, is_leader=_B, **_ERR),
-    "claim": _obj(ok=_I, id=_S, t=_S, p=_I, s=_S, tags={"type": "array", "items": _S}, score={"type": "number"}, msg=_S, **_ERR),
-    "done": _obj(ok=_I, done=_I, **_ERR),
-    "add": _obj(id=_S, t=_S, p=_I, typ=_S, tags={"type": "array", "items": _S}, **_ERR),
-    "ls": _obj(items={"type": "array", "items": _ISSUE_ROW}, total=_I, count=_I, offset=_I, has_more=_B, **_ERR),
-    "reserve": _obj(granted={"type": "array", "items": _S}, conflicts={"type": "array", "items": {"type": "object"}}, expires={"type": ["string", "null"]}, **_ERR),
-    "release": _obj(released={"type": "array", "items": _S}, **_ERR),
-    "reclaim": _obj(ok=_I, id=_S, claims={"type": "array", "items": {"type": "object"}}, reclaimable={"type": "array", "items": _S}, **_ERR),
-    "status": _obj(agent=_S, ws=_S, team=_S, open=_I, reserved=_I, **_ERR),
+    "init": _obj(ok=_I, agent=_S, ws=_S, team=_S, role={"type": ["string", "null"]}, is_leader=_B),
+    "claim": _obj(ok=_I, id=_S, t=_S, p=_I, s=_S, tags={"type": "array", "items": _S}, score={"type": "number"}, msg=_S),
+    "done": _obj(ok=_I, done=_I),
+    "add": _obj(id=_S, t=_S, p=_I, typ=_S, tags={"type": "array", "items": _S}),
+    "ls": _obj(items={"type": "array", "items": _ISSUE_ROW}, total=_I, count=_I, offset=_I, has_more=_B),
+    "reserve": _obj(granted={"type": "array", "items": _S}, conflicts={"type": "array", "items": {"type": "object"}}, expires={"type": ["string", "null"]}),
+    "release": _obj(released={"type": "array", "items": _S}),
+    "reclaim": _obj(ok=_I, id=_S, claims={"type": "array", "items": {"type": "object"}}, reclaimable={"type": "array", "items": _S}),
+    "status": _obj(agent=_S, ws=_S, team=_S, open=_I, reserved=_I),
 }
+
+_OUTPUT_SCHEMAS["update"] = _obj(ok=_I, id=_S, ac_left={"type": "array", "items": _S})
+_OUTPUT_SCHEMAS["batch"] = _obj(ok=_I, ran=_I, of=_I, failed=_I, results={"type": "array", "items": {"type": "object"}})
+_OUTPUT_SCHEMAS["done"] = _obj(ok=_I, done=_I, ac_left={"type": "array", "items": _S})
 
 for _name, _schema in _OUTPUT_SCHEMAS.items():
     TOOLS[_name]["output"] = _schema
+
+# Tools that only work when an optional binary is installed. The server hides
+# them from tools/list when the binary is missing (they still answer if called).
+for _name in ("bv_insights", "bv_plan", "bv_priority", "bv_diff"):
+    TOOLS[_name]["requires"] = "bv"

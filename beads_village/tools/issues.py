@@ -59,6 +59,13 @@ async def tool_add(args: dict) -> str:
     if tags:
         cmd_args.extend(["--labels", ",".join(tags)])
 
+    ac = args.get("ac") or []
+    if isinstance(ac, str):
+        ac = [ac]
+    if ac:
+        checklist = "\n".join(f"- [ ] {item.strip()}" for item in ac if item.strip())
+        cmd_args.extend(["--acceptance-criteria", checklist])
+
     if deps:
         for dep in deps:
             cmd_args.extend(["--deps", dep])
@@ -228,7 +235,12 @@ async def tool_ls(args: dict) -> str:
             }
         )
 
-    r = await br("list", "--status", status)  # br accepts "all"
+    # Let br page the list so large backlogs never cross the pipe in full.
+    r = await br(
+        "list", "--status", status,  # br accepts "all"
+        "--limit", str(limit), "--offset", str(offset),
+        unwrap=False,
+    )
 
     if isinstance(r, dict) and r.get("error"):
         return j(
@@ -238,13 +250,16 @@ async def tool_ls(args: dict) -> str:
             }
         )
 
-    if not isinstance(r, list):
+    if isinstance(r, dict) and isinstance(r.get("issues"), list):
+        page = r["issues"]
+        total = r.get("total", len(page))
+    elif isinstance(r, list):  # older br: full list
+        total = len(r)
+        page = r[offset : offset + limit]
+    else:
         return j(
             {"items": [], "total": 0, "count": 0, "offset": offset, "has_more": False}
         )
-
-    total = len(r)
-    paginated = r[offset : offset + limit]
 
     items = [
         {
@@ -253,7 +268,7 @@ async def tool_ls(args: dict) -> str:
             "p": i.get("priority", 2),
             "s": i.get("status", ""),
         }
-        for i in paginated
+        for i in page
     ]
 
     return j(
@@ -290,3 +305,55 @@ async def tool_show(args: dict) -> str:
         )
 
     return j(r)
+
+
+def unchecked_acceptance(issue: dict) -> list:
+    """Unticked "- [ ] ..." items in an issue's acceptance criteria."""
+    text = issue.get("acceptance_criteria") or ""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("- [ ]"):
+            out.append(line[5:].strip())
+    return out
+
+
+async def tool_update(args: dict) -> str:
+    """Record plan, progress notes, and acceptance checks on a task.
+
+    plan  -> br design field (write the plan before coding)
+    note  -> appended to notes
+    check -> tick acceptance items by number ("1,3") or unique text
+    ac    -> append new acceptance items
+    """
+    issue_id = args.get("id") or S.issue
+    if not issue_id:
+        return j({"error": "no issue id", "hint": "Pass id, or claim() a task first."})
+
+    cmd = ["update", issue_id]
+    plan = args.get("plan")
+    if plan:
+        cmd += ["--design", plan]
+    note = args.get("note")
+    if note:
+        cmd += ["--append-notes", note]
+    check = args.get("check")
+    if check:
+        for item in check if isinstance(check, list) else [check]:
+            cmd += ["--check-acceptance", str(item)]
+    ac = args.get("ac")
+    if ac:
+        for item in ac if isinstance(ac, list) else [ac]:
+            cmd += ["--add-acceptance", item]
+
+    if len(cmd) == 2:
+        return j({"error": "nothing to update", "hint": "Pass plan, note, check, or ac."})
+
+    r = await br(*cmd)
+    if isinstance(r, dict) and r.get("error"):
+        return j({"error": r["error"], "hint": f"Use 'show {issue_id}' to check the task."})
+
+    shown = await br("show", issue_id)
+    issue = shown[0] if isinstance(shown, list) and shown else shown
+    left = unchecked_acceptance(issue) if isinstance(issue, dict) else []
+    return j({"ok": 1, "id": issue_id, "ac_left": left})

@@ -143,7 +143,8 @@ Choose the right documentation for your AI model:
 
 | Category | Tools | Description |
 |----------|-------|-------------|
-| **Lifecycle** | `init`, `claim`, `done`, `reclaim` | Task workflow (atomic claim, stale-claim takeover) |
+| **Lifecycle** | `init`, `claim`, `update`, `done`, `reclaim` | Task workflow (atomic claim, plan + acceptance criteria, stale-claim takeover) |
+| **Batch** | `batch` | Run up to 20 tools in one call to save turns and tokens |
 | **Issues** | `add`, `assign`, `ls`, `show` | Task management (`ls` supports `status="ready"`) |
 | **Files** | `reserve`, `release`, `reservations` | Conflict prevention (globs like `src/auth/**`, shared/exclusive locks, region hints) |
 | **Messages** | `msg`, `inbox`, `search_messages`, `ack_message` | SQLite-backed messaging with FTS5 search and ack tracking |
@@ -369,8 +370,17 @@ npx beads-village --help
 - Tool results carry `structuredContent`; core tools declare `outputSchema`; tool errors set `isError`
 - Agent heartbeat is refreshed on every tool call
 
+- New `batch(ops=[...])` tool runs several tools in one call (shared session state), like context-mode's batch execute
+- Acceptance criteria: `add(ac=[...])`, `update(plan, note, check, ac)`; `done()` refuses while items are unticked (`force=true` overrides)
+- Workflow guides as MCP resources: `beads://workflow/overview`, `/task-creation`, `/coordination`
+- `inbox()` hides own, duplicate, and low-importance notices by default (`all=true` shows them)
+- `doctor()` returns a short summary (`verbose=true` for br's full report); `sync()` returns counts only
+- `bv_*` tools are hidden from `tools/list` when `bv` is not installed; default-valued annotations are omitted
+- `ls()` pages in br (`--limit/--offset`) instead of loading every issue
+
 **Performance:**
-- `claim()` makes 2 br calls instead of 4, `done()` 1 instead of 3 (br auto-flushes, so the extra `sync` was redundant)
+- `claim()` makes 2 br calls instead of 4, `done()` 2 instead of 3 (one is the acceptance check; br auto-flushes, so `sync` was redundant)
+- `doctor()` output: ~20 KB → ~0.3 KB
 
 **Breaking:**
 - Dropped the `bd` (Go) backend and `BEADS_BACKEND`. Only `br` (beads_rust) is supported

@@ -112,8 +112,34 @@ async def tool_cleanup(args: dict) -> str:
     return j({"ok": 1, "days": days, "cleaned": r.get("deleted", r.get("cleaned", 0))})
 
 
-async def tool_doctor(_args: dict) -> str:
-    """Check and fix beads health (br doctor --repair)."""
+def _compact_doctor(r: dict) -> dict:
+    """Keep only health, repair outcome, and checks that are not ok."""
+    report = r.get("report", r) if isinstance(r, dict) else {}
+    checks = report.get("checks") or []
+    problems = [
+        {k: c.get(k) for k in ("name", "status", "message") if c.get(k) is not None}
+        for c in checks
+        if c.get("status") not in ("ok", "pass")
+    ]
+    out = {
+        "ok": 1 if report.get("workspace_health", "healthy") == "healthy" else 0,
+        "health": report.get("workspace_health"),
+        "checks": len(checks),
+        "problems": problems,
+    }
+    if isinstance(r, dict):
+        if r.get("repaired"):
+            out["repaired"] = True
+        if r.get("message"):
+            out["msg"] = r["message"]
+    return out
+
+
+async def tool_doctor(args: dict) -> str:
+    """Check and fix beads health (br doctor --repair).
+
+    Returns a short summary; pass verbose=true for br's full report.
+    """
     backend = _get_backend()
     cmd = backend.doctor_cmd()
     try:
@@ -135,11 +161,26 @@ async def tool_doctor(_args: dict) -> str:
             r = {"ok": 1, "output": stdout}
     except Exception as e:
         return j({"ok": 0, "error": str(e)[:100]})
-    return j(r)
+    if args.get("verbose") or "output" in r:
+        return j(r)
+    return j(_compact_doctor(r))
+
+
+def _compact_sync(cmd: list, out: str) -> dict:
+    """Pick the counts an agent needs from br sync JSON."""
+    try:
+        d = json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        return {"out": out[:200]}
+    if "--flush-only" in cmd:
+        keep = ("exported_issues", "errors")
+        return {"step": "flush", **{k: d.get(k) for k in keep if d.get(k)}}
+    keep = ("created", "updated", "orphans_removed")
+    return {"step": "import", **{k: d.get(k) for k in keep if d.get(k)}}
 
 
 async def tool_sync(_args: dict) -> str:
-    """Sync beads with git."""
+    """Flush DB to JSONL, then import JSONL (br sync)."""
     backend = _get_backend()
     results = []
     for cmd in backend.sync_cmds():
@@ -152,12 +193,14 @@ async def tool_sync(_args: dict) -> str:
             )
             out = r.stdout.decode().strip() if r.stdout else ""
             err = r.stderr.decode().strip() if r.stderr else ""
-            results.append(
-                {"cmd": cmd, "ok": r.returncode == 0, "out": out, "err": err}
-            )
+            if r.returncode == 0:
+                results.append({"ok": True, **_compact_sync(cmd, out)})
+            else:
+                msg = _json_error_message(out) or err[:200]
+                results.append({"ok": False, "cmd": " ".join(cmd[1:3]), "err": msg})
         except Exception as e:
-            results.append({"cmd": cmd, "ok": False, "err": str(e)[:100]})
-    return j({"ok": 1, "results": results})
+            results.append({"ok": False, "cmd": " ".join(cmd[1:3]), "err": str(e)[:100]})
+    return j({"ok": 1 if all(x["ok"] for x in results) else 0, "results": results})
 
 
 async def tool_status(args: dict) -> str:

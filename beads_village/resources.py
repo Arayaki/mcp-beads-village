@@ -1,0 +1,66 @@
+"""MCP resources: workflow guides agents read on demand.
+
+Keeping the long guidance here (instead of in every tool description) keeps
+tools/list small; agents fetch a guide only when they need it.
+"""
+
+WORKFLOW_OVERVIEW = """# Beads Village workflow
+
+One task = one session = one small, reviewable change.
+
+1. init(role?, team?, leader?)        join the workspace (always first)
+2. claim()                            atomically take the best ready task
+3. update(plan="...")                 write the plan BEFORE coding
+4. reserve(paths=["src/x/**"])        lock files or globs before editing
+5. work; update(note=..., check=[1])  log progress, tick acceptance items
+6. done(msg="what changed")           closes only when acceptance is met
+7. restart the session for the next task
+
+Save turns: batch(ops=[{tool:"init"},{tool:"claim"},{tool:"reserve",args:{paths:[...]}}])
+
+Stuck work: reclaim() lists stale claims; reclaim(id) takes over an
+abandoned one (owner offline, no live lock). Never duplicate it.
+
+Read next: beads://workflow/task-creation, beads://workflow/coordination
+"""
+
+TASK_CREATION = """# Creating tasks
+
+- add(title, desc, ac=[...]) : title is an action, desc says why/what/where,
+  ac is a checklist that defines done.
+- Keep each task small enough for one session and one review.
+- tags=["be"] routes work to agents with that role; untagged = anyone.
+- deps=["blocks:ID"] orders work; parent=ID links found-along-the-way work.
+- Side work found mid-task (>2 min): add(..., typ="bug"), keep going.
+"""
+
+COORDINATION = """# Coordinating with other agents
+
+- reservations() before touching new files; reserve() is exclusive by
+  default. mode="shared" + region="lines 50-120" lets agents share a file.
+- Globs: "src/auth/**" blocks every file under src/auth; disjoint globs
+  (src/api/** vs src/auth/**) do not conflict.
+- On conflict: wait, msg(to=holder), or claim() something else.
+- inbox() hides your own and low-importance notices; inbox(all=true) shows all.
+- msg(global=true, to="all") reaches every workspace in the team.
+"""
+
+RESOURCES = {
+    "beads://workflow/overview": ("Workflow overview", WORKFLOW_OVERVIEW),
+    "beads://workflow/task-creation": ("Creating good tasks", TASK_CREATION),
+    "beads://workflow/coordination": ("Locks, messages, teams", COORDINATION),
+}
+
+
+def list_resources() -> list:
+    return [
+        {"uri": uri, "name": name, "mimeType": "text/markdown"}
+        for uri, (name, _) in RESOURCES.items()
+    ]
+
+
+def read_resource(uri: str):
+    item = RESOURCES.get(uri)
+    if item is None:
+        return None
+    return [{"uri": uri, "mimeType": "text/markdown", "text": item[1]}]

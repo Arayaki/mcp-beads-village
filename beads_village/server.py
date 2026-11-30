@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional
 from . import __version__
 from .helpers import j
 from .tools import TOOLS
+from .resources import list_resources, read_resource
 
 SERVER_NAME = "beads-village"
 
@@ -39,13 +40,17 @@ ERR_METHOD_NOT_FOUND = -32601
 ERR_UNSUPPORTED_VERSION = -32022
 
 SERVER_INFO = {"name": SERVER_NAME, "version": __version__}
-CAPABILITIES: Dict[str, Any] = {"tools": {}}
+CAPABILITIES: Dict[str, Any] = {"tools": {}, "resources": {}}
 
 
 def _instructions() -> str:
-    return f"""Beads Village MCP - Multi-agent task coordination ({len(TOOLS)} tools).
+    return f"""Beads Village MCP - Multi-agent task coordination ({len(_visible_tools())} tools).
 
-WORKFLOW: init() → claim() → reserve() → work → done() → restart session
+WORKFLOW: init() → claim() → update(plan) → reserve() → work → done() → restart session
+
+SAVE TURNS: batch(ops=[...]) runs several tools in one call
+
+GUIDE: read resource beads://workflow/overview
 
 RULES: init first | reserve before edit (globs ok: src/auth/**) | add issues for >2min work
 
@@ -72,12 +77,39 @@ def _negotiate_legacy(requested: Any) -> str:
     return LEGACY_VERSIONS[0]
 
 
+# MCP spec defaults; hints equal to these are omitted to keep tools/list small.
+_ANNOTATION_DEFAULTS = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": True,
+}
+
+
+def _visible_tools() -> list:
+    """Tool names to advertise: hide tools whose optional binary is missing."""
+    import shutil
+
+    return [
+        k for k, v in TOOLS.items() if not v.get("requires") or shutil.which(v["requires"])
+    ]
+
+
 def _tool_defs() -> list:
     tools = []
-    for k, v in TOOLS.items():
-        tool_def = {"name": k, "description": v["desc"], "inputSchema": v["input"]}
-        if "annotations" in v:
-            tool_def["annotations"] = v["annotations"]
+    for k in _visible_tools():
+        v = TOOLS[k]
+        schema = v["input"]
+        if schema.get("required") == []:
+            schema = {kk: vv for kk, vv in schema.items() if kk != "required"}
+        tool_def = {"name": k, "description": v["desc"], "inputSchema": schema}
+        hints = {
+            a: val
+            for a, val in (v.get("annotations") or {}).items()
+            if _ANNOTATION_DEFAULTS.get(a) != val
+        }
+        if hints:
+            tool_def["annotations"] = hints
         if "output" in v:
             tool_def["outputSchema"] = v["output"]
         tools.append(tool_def)
@@ -186,6 +218,15 @@ async def _dispatch(method: str, params: dict, req_id: Any, modern: bool) -> dic
 
     if method == "tools/call":
         return await _call_tool(req_id, params)
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": list_resources()}}
+
+    if method == "resources/read":
+        contents = read_resource(params.get("uri", ""))
+        if contents is None:
+            return _error(req_id, -32002, f"Resource not found: {params.get('uri', '')}")
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"contents": contents}}
 
     if method == "ping":
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}

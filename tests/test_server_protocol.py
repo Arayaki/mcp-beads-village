@@ -58,7 +58,9 @@ async def test_server_info_matches_package_version():
 @pytest.mark.asyncio
 async def test_instructions_tool_count_is_accurate():
     resp = await handle_request({"method": "initialize", "id": 1, "params": {}})
-    assert f"({len(TOOLS)} tools)" in resp["result"]["instructions"]
+    from beads_village.server import _visible_tools
+
+    assert f"({len(_visible_tools())} tools)" in resp["result"]["instructions"]
 
 
 @pytest.mark.asyncio
@@ -71,7 +73,9 @@ async def test_notifications_get_no_response():
 async def test_tools_list_count():
     resp = await handle_request({"method": "tools/list", "id": 2, "params": {}})
     tools = resp["result"]["tools"]
-    assert len(tools) == len(TOOLS)
+    from beads_village.server import _visible_tools
+
+    assert len(tools) == len(_visible_tools())
     names = [t["name"] for t in tools]
     assert "init" in names
     assert "claim" in names
@@ -144,7 +148,9 @@ async def test_modern_tools_list_without_handshake():
     )
     r = resp["result"]
     assert r["resultType"] == "complete"
-    assert len(r["tools"]) == len(TOOLS)
+    from beads_village.server import _visible_tools
+
+    assert len(r["tools"]) == len(_visible_tools())
     assert "io.modelcontextprotocol/serverInfo" in r["_meta"]
 
 
@@ -194,3 +200,39 @@ async def test_tools_list_has_output_schemas():
     for name in ("claim", "done", "ls", "reserve", "reclaim"):
         assert by_name[name]["outputSchema"]["type"] == "object"
     assert "outputSchema" not in by_name["reservations"]
+
+
+@pytest.mark.asyncio
+async def test_resources_list_and_read():
+    r = await handle_request({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
+    uris = [x["uri"] for x in r["result"]["resources"]]
+    assert "beads://workflow/overview" in uris
+    r = await handle_request(
+        {"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+         "params": {"uri": "beads://workflow/overview"}}
+    )
+    assert "claim()" in r["result"]["contents"][0]["text"]
+    r = await handle_request(
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "beads://nope"}}
+    )
+    assert r["error"]["code"] == -32002
+
+
+@pytest.mark.asyncio
+async def test_default_annotations_are_omitted():
+    resp = await handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    for t in resp["result"]["tools"]:
+        for k, v in (t.get("annotations") or {}).items():
+            assert {"readOnlyHint": False, "destructiveHint": True,
+                    "idempotentHint": False, "openWorldHint": True}.get(k) != v
+
+
+@pytest.mark.asyncio
+async def test_bv_tools_hidden_without_bv(monkeypatch):
+    import shutil
+
+    real = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda c: None if c == "bv" else real(c))
+    resp = await handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    names = {t["name"] for t in resp["result"]["tools"]}
+    assert "bv_insights" not in names and "claim" in names

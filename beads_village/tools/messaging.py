@@ -114,29 +114,49 @@ async def tool_msg(args: dict) -> str:
 
 
 async def tool_inbox(args: dict) -> str:
+    """Recent messages for this agent, noise removed by default.
+
+    Drops: messages this agent sent, the same message seen in both the local
+    and team mailbox, and low-importance lock notices. all=true keeps them.
+    """
     n = args.get("n", 5)
     unread = args.get("unread", False)
     include_global = args.get("global", True)
     thread = args.get("thread", "")
+    show_all = bool(args.get("all", False))
 
-    msgs = await recv_msgs(n, unread, include_global, thread)
+    # Over-fetch so filtering still leaves n messages.
+    msgs = await recv_msgs(n if show_all else n * 4, unread, include_global, thread)
 
-    items = [
-        {
+    items = []
+    seen = set()
+    for m in msgs:
+        sender = m.get("f", "")
+        imp = m.get("imp", "normal")
+        if not show_all:
+            if sender == AGENT or imp == "low":
+                continue
+            key = (sender, m.get("s", ""), m.get("b", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+        item = {
             "id": m.get("id"),
-            "f": m.get("f", ""),
+            "f": sender,
             "s": m.get("s", ""),
             "b": m.get("b", "")[:100],
             "ts": m.get("ts", ""),
-            "imp": m.get("imp", "normal"),
-            "ws": m.get("ws", ""),
-            "global": m.get("global", False),
-            "acked": m.get("acked", False),
         }
-        for m in msgs
-    ]
+        if imp != "normal":
+            item["imp"] = imp
+        for flag in ("global", "acked"):
+            if m.get(flag):
+                item[flag] = True
+        if m.get("ws") and m.get("ws") != _state.WS:
+            item["ws"] = m["ws"]
+        items.append(item)
 
-    return j(items)
+    return j(items[-n:])
 
 
 async def tool_search_messages(args: dict) -> str:

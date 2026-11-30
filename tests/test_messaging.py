@@ -1,3 +1,4 @@
+from unittest.mock import patch
 import asyncio
 import json
 import os
@@ -371,9 +372,30 @@ class TestToolInbox:
 
         asyncio.run(tool_msg({"subj": "inbox test"}))
 
-        result = json.loads(asyncio.run(tool_inbox({"n": 5})))
+        result = json.loads(asyncio.run(tool_inbox({"n": 5, "all": True})))
         assert len(result) >= 1
         assert result[0]["s"] == "inbox test"
+
+    def test_inbox_hides_own_low_and_duplicate(self, mail_env):
+        from beads_village.tools import messaging as tm
+
+        msgs = [
+            {"id": 1, "f": tm.AGENT, "s": "mine", "b": "", "ts": "1"},
+            {"id": 2, "f": "other", "s": "lock", "b": "", "ts": "2", "imp": "low"},
+            {"id": 3, "f": "other", "s": "join", "b": "x", "ts": "3"},
+            {"id": 4, "f": "other", "s": "join", "b": "x", "ts": "4", "global": True},
+            {"id": 5, "f": "other", "s": "real", "b": "y", "ts": "5", "imp": "high"},
+        ]
+
+        async def fake(*a, **k):
+            return msgs
+
+        with patch.object(tm, "recv_msgs", side_effect=fake):
+            out = json.loads(asyncio.run(tm.tool_inbox({"n": 5})))
+            full = json.loads(asyncio.run(tm.tool_inbox({"n": 5, "all": True})))
+        assert [m["s"] for m in out] == ["join", "real"]
+        assert out[1]["imp"] == "high"
+        assert len(full) == 5
 
 
 class TestToolSearchMessages:

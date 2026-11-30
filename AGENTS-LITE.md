@@ -9,12 +9,14 @@
 # Worker: init(team, role="fe") → claim() → reserve(paths) → work → done(id, msg?) → restart
 ```
 
-## Tools (30)
+## Tools (32)
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` — Join workspace (ALWAYS FIRST; `start_tui` is deprecated no-op)
 - `claim()` — Atomically claim the best ready task (auto-filtered by role)
 - `reclaim(id?)` — List stale claims, or take over an abandoned one
+- `update(id?, plan?, note?, check?, ac?)` — Plan, notes, tick acceptance items
+- `batch(ops)` — Run several tools in one call (saves turns)
 - `done(id, msg?)` — Complete task, auto-releases files (msg optional but strongly recommended)
 
 ### Issues

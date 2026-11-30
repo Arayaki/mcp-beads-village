@@ -35,9 +35,9 @@ def _get_backend():
     return _backend
 
 
-async def br(*args, timeout: float = 30.0) -> dict:
+async def br(*args, timeout: float = 30.0, unwrap: bool = True) -> dict:
     """Run a br command in the current workspace."""
-    return _get_backend().run(*args, timeout=timeout)
+    return _get_backend().run(*args, timeout=timeout, unwrap=unwrap)
 
 
 def register_agent(capabilities: List[str] = None) -> dict:
@@ -311,6 +311,23 @@ async def tool_done(args: dict) -> str:
         )
 
     msg = args.get("msg", "completed")
+
+    # Definition of done: refuse while acceptance items are unticked.
+    if not args.get("force"):
+        from .issues import unchecked_acceptance
+
+        shown = await br("show", issue_id)
+        issue = shown[0] if isinstance(shown, list) and shown else shown
+        left = unchecked_acceptance(issue) if isinstance(issue, dict) else []
+        if left:
+            return j(
+                {
+                    "ok": 0,
+                    "error": "acceptance criteria not met",
+                    "ac_left": left,
+                    "hint": "Tick items with update(check=...), or done(force=true) to close anyway.",
+                }
+            )
 
     r = await br("close", issue_id, "--reason", msg)
     if isinstance(r, dict) and r.get("error"):

@@ -87,10 +87,12 @@ Task done?
 - `init(ws?, team?, role?, leader?, start_tui?)` → `{ok, agent, ws, team, role}` — Start of EVERY session (`start_tui` param is deprecated no-op; use `village_tui()` instead)
 - `claim()` → `{id, t, p, s, score}` or `{ok:0, msg}` — Atomically claim the best-ranked ready task (auto-filters by role, never double-assigns)
 - `reclaim(id?)` → `{claims, reclaimable}` or `{ok, id, from}` — List stale claims; with `id`, take over an abandoned one (owner dead, no live lock)
-- `done(id, msg?)` → `{ok, done, hint}` — Complete task, auto-releases files (msg optional but strongly recommended)
+- `update(id?, plan?, note?, check?, ac?)` → `{ok, id, ac_left}` — Write the plan before coding, log notes, tick acceptance items
+- `done(id, msg?, force?)` → `{ok, done, hint}` — Complete task, auto-releases files. Refuses while acceptance items are unticked
+- `batch(ops, stop_on_error?, max_chars?)` → `{ok, ran, results}` — Run several tools in one call, e.g. `batch(ops=[{tool:"init"},{tool:"claim"},{tool:"reserve",args:{paths:["src/**"]}}])`
 
 ### Issues
-- `add(title, desc?, typ?, pri?, tags?, parent?, deps?)` → `{id, t, p, typ, tags}` — Create issue
+- `add(title, desc?, typ?, pri?, tags?, parent?, deps?, ac?)` → `{id, t, p, typ, tags}` — Create issue; `ac` = acceptance checklist
 - `assign(id, role, notify?)` → `{ok, id, role}` — Assign to role (leader only)
 - `ls(status?, limit?, offset?)` → issue list — Filter: open/closed/ready/in_progress/all
 - `show(id)` → full issue object — Get details
@@ -137,7 +139,9 @@ Task done?
 - `defer(ids, until?)` — Schedule issues for later
 - `undefer(ids)` — Make deferred issues ready again
 
-**Tool count**: 30
+**Tool count**: 32 (bv_* hidden when `bv` is not installed)
+
+**Guides (MCP resources)**: `beads://workflow/overview`, `beads://workflow/task-creation`, `beads://workflow/coordination`
 
 ---
 
