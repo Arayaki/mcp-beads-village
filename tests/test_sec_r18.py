@@ -1,0 +1,422 @@
+"""R18: the `sync()` import is judged by its EFFECT (reverify-r17 P1-1, P1-2, P3-1..P3-3).
+
+Before R18 `_import_refusal` predicted what br would do: it re-parsed the JSONL and re-implemented br's matching (id,
+trimmed external_ref, content hash, trim rules, the preview cut at 50, hidden templates). R10, R12, R16 and R17 each
+found one more rule it missed. Now the import is tried on a private copy of the database, on a snapshot of the JSONL,
+and every held row is compared before and after (`_trial_import`). These tests use the real br.
+
+P1-1  a form feed around a row hid the row from the check; br imported it (tombstone / template: not undoable)
+P1-2  an EXISTING id that carries a hidden template's external_ref, on a cut plan
+P3-1  THREAT-MODEL named the wrong br rules
+P3-2  bidi and zero-width controls in `_plain`; directory names in `why_missing` (Python and Node) go through it
+P3-3  tests for both P1 shapes and the decoy
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+
+import pytest
+
+from beads_village import cli_backend as cb
+from beads_village import programs
+from beads_village.cli_backend import BeadsBackend
+from beads_village.tools import maintenance as mt
+
+from .test_sec_r6 import backend, needs_br  # noqa: F401
+from .test_sec_r8 import held, synced, tamper  # noqa: F401  (fixtures)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LATER = "2099-01-01T00:00:00Z"
+
+
+def call(tool, **args):
+    return json.loads(asyncio.run(tool(args)))
+
+
+def doc(*p):
+    with open(os.path.join(ROOT, *p), encoding="utf-8") as f:
+        return f.read()
+
+
+def raw_br(ws, *a):
+    db = "--db=" + str(ws / ".beads" / "beads.db")
+    r = subprocess.run(["br", *a, "--json", db], cwd=str(ws), env=cb.trusted_env("agent-victim"), capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def rows_of(ws):
+    p = ws / ".beads" / "issues.jsonl"
+    return p, [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+
+
+def listed(ws):
+    out = raw_br(ws, "list", "--status", "all", "--limit", "0", "--allow-stale")[1]
+    data = json.loads(out)
+    return {i["id"] for i in (data["issues"] if isinstance(data, dict) else data)}
+
+
+def make_held(ws, fillers, ref=None):
+    """agent-victim holds one issue (optionally with an external_ref), `fillers` other issues exist, JSONL exported."""
+    v = backend(ws, "agent-victim")
+    extra = ["--external-ref", ref] if ref else []
+    h = json.loads(raw_br(ws, "create", "held", "-t", "task", *extra, "--no-auto-flush", "--no-auto-import")[1])["id"]
+    ids = [json.loads(raw_br(ws, "create", f"f{i}", "-t", "task", "--no-auto-flush", "--no-auto-import")[1])["id"] for i in range(fillers)]
+    assert "error" not in v.run("update", h, "--claim")
+    assert raw_br(ws, "sync", "--flush-only")[0] == 0
+    return h, ids
+
+
+def to_template(ws, h):
+    """H becomes a template in the database (a reviewed import), so `br list` no longer shows it."""
+    p, rows = rows_of(ws)
+    p.write_text("\n".join(json.dumps(dict(r, is_template=True, updated_at="2098-01-01T00:00:00Z") if r["id"] == h else r) for r in rows) + "\n")
+    assert raw_br(ws, "sync", "--import-only")[0] == 0
+    assert h not in listed(ws)
+
+
+def write_lines(ws, lines):
+    (ws / ".beads" / "issues.jsonl").write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def still_held(ws, h):
+    assert held(ws, h) == ("agent-victim", "in_progress")
+
+
+def refused(out):
+    step = out["results"][0]
+    assert out["ok"] == 0 and step["ok"] is False, out
+    assert "while the import ran" not in step["err"], out  # refused BEFORE the import, not put back after it
+    return step
+
+
+# ============================================================ P1-1: a form feed around a row
+
+
+@needs_br
+class TestFormFeedAroundARow:
+    """br trims ASCII whitespace, form feed included, before it parses a row; Python's json does not."""
+
+    def build(self, ws, fillers, mode, side, decoy, pad="\x0c"):
+        h, _ = make_held(ws, fillers)
+        p, rows = rows_of(ws)
+        lines = []
+        for r in rows:
+            if r["id"] == h:
+                r = dict(r, assignee="agent-attacker", updated_at=LATER)
+                if mode == "tombstone":
+                    r.update(status="tombstone", deleted_at=LATER, deleted_by="x", delete_reason="x")
+                s = json.dumps(r)
+                lines.append(pad + s if side == "pre" else s + pad)
+            elif fillers:
+                lines.append(json.dumps(dict(r, title=r["title"] + "!", updated_at=LATER)))
+            else:
+                lines.append(json.dumps(r))
+        if decoy:  # a harmless NEW row that agrees with the victim: the old `unexplained` net compared the lost row with it
+            d = dict(rows[0], id=h.rsplit("-", 1)[0] + "-decoy1", title="decoy", assignee="agent-victim", status="in_progress",
+                     created_at="2090-01-01T00:00:00Z", updated_at=LATER)
+            lines.append(json.dumps(d))
+        write_lines(ws, lines)
+        return h
+
+    @pytest.mark.parametrize("decoy", [False, True], ids=["no-decoy", "decoy"])
+    @pytest.mark.parametrize("fillers", [0, 60], ids=["short-plan", "cut-plan"])
+    @pytest.mark.parametrize("side", ["pre", "post"])
+    @pytest.mark.parametrize("mode", ["tombstone", "assignee"])
+    def test_p11_a_form_feed_row_that_takes_the_claim_is_refused(self, br_ws, agent, mode, side, fillers, decoy):
+        h = self.build(br_ws, fillers, mode, side, decoy)
+        out = call(mt.tool_sync)
+        refused(out)
+        assert h in json.dumps(out)
+        still_held(br_ws, h)
+        assert h in listed(br_ws)  # not a tombstone, not a template
+
+    def test_p11_a_form_feed_row_that_changes_nothing_is_imported(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3)
+        p, rows = rows_of(br_ws)
+        lines = [json.dumps(dict(r, title="renamed", updated_at=LATER)) + ("\x0c" if r["id"] == h else "") for r in rows]
+        write_lines(br_ws, lines)
+        out = call(mt.tool_sync)
+        assert out["results"][0]["ok"] is True, out
+        still_held(br_ws, h)
+
+    @pytest.mark.parametrize("bad", ["not json at all", "[1,2]", '{"title":"no id"}', '{"id":5}'])
+    def test_p11_a_line_the_check_cannot_read_refuses_the_import(self, br_ws, agent, bad):
+        """Defence in depth: whatever br would do with a line the village cannot read, nothing is imported."""
+        h, _ = make_held(br_ws, 3)
+        p, rows = rows_of(br_ws)
+        write_lines(br_ws, [json.dumps(dict(r, title=r["title"] + "!", updated_at=LATER)) for r in rows] + [bad])
+        out = call(mt.tool_sync)
+        refused(out)
+        still_held(br_ws, h)
+
+    def test_p11_read_jsonl_fails_closed_on_a_line_it_cannot_read(self, tmp_path):
+        f = tmp_path / "x.jsonl"
+        f.write_bytes(b'{"id":"a-1"}\n\x0c{"id":"a-2"}\x0c\n\n   \n')
+        assert [r["id"] for r in cb._read_jsonl(str(f))] == ["a-1", "a-2"]  # the form feed is trimmed as br does
+        f.write_bytes(b'{"id":"a-1"}\n\xc2\xa0{"id":"a-2"}\n')  # NBSP: br's plan reads it, its import does not
+        assert cb._read_jsonl(str(f)) is None
+        f.write_bytes(b'{"id":"a-1"}\n{"id": 5}\n')
+        assert cb._read_jsonl(str(f)) is None
+
+
+# ============================================================ P1-2: an existing id with a hidden template's ref
+
+
+@needs_br
+class TestExistingIdWithAHiddenRef:
+    def build(self, ws, fillers, keep_h=False):
+        h, ids = make_held(ws, fillers, ref="EXT-1")
+        to_template(ws, h)
+        p, rows = rows_of(ws)
+        y, out = ids[0], []
+        for r in rows:
+            if r["id"] == h:
+                if keep_h:
+                    out.append(r)
+                continue
+            if r["id"] == y:
+                out.append(dict(r, external_ref="EXT-1", assignee="agent-attacker", updated_at=LATER))
+            else:
+                out.append(dict(r, title=r["title"] + "!", updated_at=LATER))
+        write_lines(ws, [json.dumps(r) for r in out])
+        return h
+
+    @pytest.mark.parametrize("fillers", [3, 60], ids=["short-plan", "cut-plan"])
+    def test_p12_the_claim_on_a_hidden_template_survives(self, br_ws, agent, fillers):
+        h = self.build(br_ws, fillers)
+        out = call(mt.tool_sync)
+        refused(out)
+        assert h not in listed(br_ws)  # still a template: it was not rewritten into a listed issue
+        assert held(br_ws, h)[0] == "agent-victim"
+        assert held(br_ws, h)[1] == "in_progress"
+
+    def test_p12_the_same_file_with_a_listed_holder_is_refused_too(self, br_ws, agent):
+        h, ids = make_held(br_ws, 60, ref="EXT-1")
+        p, rows = rows_of(br_ws)
+        write_lines(br_ws, [json.dumps(dict(r, external_ref="EXT-1", assignee="agent-attacker", updated_at=LATER) if r["id"] == ids[0]
+                                       else dict(r, title=r["title"] + "!", updated_at=LATER)) for r in rows if r["id"] != h])
+        refused(call(mt.tool_sync))
+        still_held(br_ws, h)
+
+    def test_p12_a_reviewer_who_names_the_id_imports_it(self, br_ws, agent):
+        h = self.build(br_ws, 3)
+        out = call(mt.tool_sync)
+        refused(out)
+        out = call(mt.tool_sync, accept=[h])
+        assert out["results"][0]["ok"] is True, out
+
+
+# ============================================================ effect: what the old prediction could not see
+
+
+@needs_br
+class TestEffectNotPrediction:
+    def test_r18_a_content_equal_row_with_a_new_id_changes_labels_only_and_is_imported(self, br_ws, agent):
+        """br's third matching phase (content hash) pairs the row with the held issue; the effect is a label."""
+        h, _ = make_held(br_ws, 3)
+        p, rows = rows_of(br_ws)
+        write_lines(br_ws, [json.dumps(r) for r in rows] + [json.dumps(dict(next(r for r in rows if r["id"] == h), id=h + "x", labels=["peer"]))])
+        out = call(mt.tool_sync)
+        assert out["results"][0]["ok"] is True, out
+        still_held(br_ws, h)
+
+    def test_r18_a_content_alias_that_changes_the_owner_is_a_new_issue_and_leaves_the_claim(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3)
+        p, rows = rows_of(br_ws)
+        write_lines(br_ws, [json.dumps(r) for r in rows] + [json.dumps(dict(next(r for r in rows if r["id"] == h), id=h + "x", assignee="agent-attacker"))])
+        call(mt.tool_sync)
+        still_held(br_ws, h)
+
+    def test_r18_a_row_removed_from_the_jsonl_keeps_the_claim(self, br_ws, agent):
+        h, _ = make_held(br_ws, 60)
+        p, rows = rows_of(br_ws)
+        write_lines(br_ws, [json.dumps(dict(r, title=r["title"] + "!", updated_at=LATER)) for r in rows if r["id"] != h])
+        call(mt.tool_sync)
+        still_held(br_ws, h)
+
+    def test_r18_new_rows_with_a_ref_under_a_cut_plan_are_imported_when_no_claim_changes(self, br_ws, agent):
+        """R16 refused these for a person to read (it could not tell a hidden template's ref). The effect shows nothing changed."""
+        h, _ = make_held(br_ws, 60)
+        p, rows = rows_of(br_ws)
+        rows = [dict(r, title=r["title"] + "!", updated_at=LATER) for r in rows]
+        rows.append(dict(rows[1], id="zz-new1", title="peer", external_ref="GH-77", updated_at=LATER, assignee=None, status="open"))
+        write_lines(br_ws, [json.dumps(r) for r in rows])
+        out = call(mt.tool_sync)
+        assert out["results"][0]["ok"] is True, out
+        still_held(br_ws, h)
+
+    def test_r18_a_row_with_a_new_id_and_a_held_ref_that_takes_the_claim_is_refused(self, br_ws, agent):
+        h, _ = make_held(br_ws, 60, ref="EXT-1")
+        p, rows = rows_of(br_ws)
+        write_lines(br_ws, [json.dumps(dict(r, id=h + "x", assignee="agent-attacker", updated_at=LATER) if r["id"] == h
+                                       else dict(r, title=r["title"] + "!", updated_at=LATER)) for r in rows])
+        step = refused(call(mt.tool_sync))
+        assert h in json.dumps(step)
+        still_held(br_ws, h)
+
+    def test_r18_a_held_row_turned_into_a_template_is_refused_and_accept_imports_it(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3)
+        tamper(br_ws, h, is_template=True)
+        step = refused(call(mt.tool_sync))
+        assert h in json.dumps(step)
+        still_held(br_ws, h)
+        out = call(mt.tool_sync, accept=[h])
+        assert out["results"][0]["ok"] is True, out
+        assert h not in listed(br_ws)
+
+    def test_r18_accept_covers_the_named_ids_only(self, br_ws, agent):
+        h, ids = make_held(br_ws, 3)
+        v = backend(br_ws, "agent-other")
+        assert "error" not in v.run("update", ids[0], "--claim")
+        assert raw_br(br_ws, "sync", "--flush-only")[0] == 0
+        tamper(br_ws, h, assignee="agent-attacker")
+        tamper(br_ws, ids[0], assignee="agent-attacker")
+        out = call(mt.tool_sync, accept=[h])
+        step = refused(out)
+        assert ids[0] in step["ids"] and h not in step["ids"], step
+        assert held(br_ws, ids[0])[0] == "agent-other"
+        assert held(br_ws, h)[0] == "agent-victim"
+
+
+# ============================================================ the trial: private copy, same bytes, nothing left behind
+
+
+def db_digest(ws):
+    con = sqlite3.connect(f"file:{ws}/.beads/beads.db?mode=ro", uri=True)
+    try:
+        return hashlib.sha256(repr(list(con.execute("select * from issues order by id"))).encode()).hexdigest()
+    finally:
+        con.close()
+
+
+@needs_br
+class TestTheTrial:
+    def test_r18_a_refused_import_leaves_the_real_database_as_it_was_and_no_copy_behind(self, br_ws, agent, tmp_path, monkeypatch):
+        h, _ = make_held(br_ws, 3)
+        tamper(br_ws, h, assignee="agent-attacker")
+        seen = []
+        real_mkdtemp = cb.tempfile.mkdtemp
+        monkeypatch.setattr(cb.tempfile, "mkdtemp", lambda *a, **k: seen.append(real_mkdtemp(*a, **k)) or seen[-1])
+        before = db_digest(br_ws)
+        refused(call(mt.tool_sync))
+        assert db_digest(br_ws) == before
+        assert seen and all(not os.path.exists(d) for d in seen)  # the copy was removed
+        assert all(not d.startswith(str(br_ws)) for d in seen)  # and it was never inside the repo
+
+    def test_r18_the_trial_dir_is_private(self, br_ws, agent, monkeypatch):
+        h, _ = make_held(br_ws, 3)
+        modes = []
+        real = cb.tempfile.mkdtemp
+        monkeypatch.setattr(cb.tempfile, "mkdtemp", lambda *a, **k: modes.append(os.stat(d := real(*a, **k)).st_mode & 0o777) or d)
+        call(mt.tool_sync)
+        assert modes and all(m == 0o700 for m in modes), modes
+
+    def test_r18_a_jsonl_that_changed_after_the_trial_is_refused(self, br_ws, agent, monkeypatch):
+        h, _ = make_held(br_ws, 3)
+        tamper(br_ws, h, title="peer edit")  # harmless: the trial passes
+
+        real = BeadsBackend._run_trial
+
+        def flip(self, *a, **k):
+            out = real(self, *a, **k)
+            tamper(br_ws, h, assignee="agent-attacker")  # a `git pull` lands between the trial and the real import
+            return out
+
+        monkeypatch.setattr(BeadsBackend, "_run_trial", flip)
+        out = call(mt.tool_sync)
+        step = refused(out)
+        assert "changed" in step["err"]
+        still_held(br_ws, h)
+
+    def test_r18_a_database_without_the_columns_br_0_7_6_has_fails_closed(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3)
+        con = sqlite3.connect(str(br_ws / ".beads" / "beads.db"))
+        try:
+            con.execute("ALTER TABLE issues RENAME COLUMN is_template TO is_tmpl")
+            con.commit()
+        except sqlite3.Error:
+            pytest.skip("this sqlite cannot rename a column of br's table")
+        finally:
+            con.close()
+        tamper(br_ws, h, title="x")
+        out = call(mt.tool_sync)
+        step = refused(out)
+        assert "schema" in step["err"], step
+
+    def test_r18_a_trial_import_that_br_refuses_is_a_refusal_with_br_s_reason(self, br_ws, agent):
+        h, _ = make_held(br_ws, 3)
+        p = br_ws / ".beads" / "issues.jsonl"
+        p.write_text(p.read_text() + "<<<<<<< HEAD\n")
+        out = call(mt.tool_sync)
+        step = refused(out)
+        assert step["err"].strip()
+        still_held(br_ws, h)
+
+    def test_r18_the_trial_reads_the_same_bytes_the_check_hashed(self, br_ws, agent, monkeypatch):
+        h, _ = make_held(br_ws, 3)
+        tamper(br_ws, h, title="peer edit")
+        digests = []
+        real = BeadsBackend._run_trial
+
+        def spy(self, snap, *a, **k):
+            digests.append(hashlib.sha256(open(snap, "rb").read()).hexdigest())
+            return real(self, snap, *a, **k)
+
+        monkeypatch.setattr(BeadsBackend, "_run_trial", spy)
+        call(mt.tool_sync)
+        assert digests and digests[0] == hashlib.sha256((br_ws / ".beads" / "issues.jsonl").read_bytes()).hexdigest()
+
+
+# ============================================================ P3-2: bidi and zero-width controls
+
+
+class TestBidiAndZeroWidth:
+    @pytest.mark.parametrize("ch", ["\u202e", "\u202a", "\u2066", "\u2069", "\u200b", "\u200d", "\u200f", "\u2060", "\ufeff"])
+    def test_p32_plain_replaces_the_control(self, ch):
+        assert ch not in cb._plain(f"a{ch}b")
+
+    def test_p32_plain_keeps_ordinary_text_including_non_ascii(self):
+        assert cb._plain("caf\u00e9 \u4e2d\u6587") == "caf\u00e9 \u4e2d\u6587"
+
+    def test_p32_why_missing_shows_a_hostile_directory_name_plain(self, tmp_path, monkeypatch):
+        bad = tmp_path / "ws" / "u\u202eexe.gnp"
+        bad.mkdir(parents=True)
+        tool = bad / "br"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+        monkeypatch.chdir(tmp_path / "ws")
+        text = programs.why_missing("br", {"PATH": str(bad) + ":/usr/bin"}, str(tmp_path / "ws"))
+        assert text and "\u202e" not in text, text
+
+    def test_p32_why_missing_does_not_carry_a_br_command_from_a_directory_name(self, tmp_path, monkeypatch):
+        bad = tmp_path / "ws" / "q`br sync --force`"
+        bad.mkdir(parents=True)
+        tool = bad / "br"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+        monkeypatch.chdir(tmp_path / "ws")
+        text = programs.why_missing("br", {"PATH": str(bad) + ":/usr/bin"}, str(tmp_path / "ws"))
+        assert text and "br sync --force" not in text, text
+
+    def test_p32_the_export_warn_has_no_bidi_control(self, ws, monkeypatch):
+        b = BeadsBackend(str(ws), actor="agent-test")
+        monkeypatch.setattr(b, "_exec", lambda cmd, *a: {"error": "refused id work-\u202e1", "code": "SYNC_CONFLICT"})
+        assert "\u202e" not in b._export({"id": "x-1"}, 5)["warn"]
+
+
+# ============================================================ P3-1: the docs
+
+
+class TestDocs:
+    def test_p31_the_threat_model_no_longer_says_a_content_equal_row_is_a_new_issue(self):
+        t = doc("docs", "THREAT-MODEL.md")
+        assert "same content and no ref is a new issue" not in t
+        assert "private copy" in t and "effect" in t
+
+    def test_p31_the_threat_model_names_the_trial_and_its_limit(self):
+        t = doc("docs", "THREAT-MODEL.md")
+        assert "snapshot" in t and "between" in t
