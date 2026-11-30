@@ -54,9 +54,15 @@ def _reservation_snapshot() -> list:
 
 
 def _agent_snapshot() -> list:
+    """Liveness evidence for br: agents of ANY team registered in this workspace.
+
+    Only our own private registry counts. The tracked <ws>/.beads-village/agents.json
+    is never read here (anyone can edit it), and an unreadable registry gives an
+    empty list, never an exception.
+    """
     rows = []
     try:
-        agents = get_registry(_state.WS).get_all_agents()
+        agents = get_registry(_state.WS).agents_for_workspace(_state.WS)
     except Exception:
         agents = []
     for a in agents:
