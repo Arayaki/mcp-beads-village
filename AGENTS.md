@@ -23,6 +23,10 @@ init(role="fe") → claim() → reserve(paths=[...]) → [work] → done(id, msg
 
 > `start_tui` param is deprecated/no-op. Use `village_tui()` to launch dashboard manually.
 
+> **Your agent id is your identity.** It is `BEADS_AGENT`, or `agent-<pid>` when unset. `done` and `update` only work on issues you own (the `br` assignee set by `claim`), and the default id changes on every restart. If you must resume your own claim after a restart, start with the same `BEADS_AGENT`, or use `reclaim()`.
+
+> **Arguments are strict.** Every tool rejects unknown arguments, wrong types and out-of-range values with error code `-32602` (nothing runs). See [Argument rules](#argument-rules).
+
 ---
 
 ## Decision Trees
@@ -32,7 +36,7 @@ init(role="fe") → claim() → reserve(paths=[...]) → [work] → done(id, msg
 Am I starting work?
 ├─ Yes → init() first, ALWAYS
 │   ├─ Leader/coordinator? → init(leader=true)
-│   ├─ Specialty? → init(role="fe/be/mobile/devops/qa")
+│   ├─ Specialty? → init(role="fe")   # or be, mobile, devops, qa
 │   └─ General → init()
 └─ Already init'd → claim() or ls(status="ready")
 ```
@@ -85,34 +89,47 @@ Task done?
 
 ### Lifecycle
 - `init(ws?, team?, role?, leader?, start_tui?)` → `{ok, agent, ws, team, role}` — Start of EVERY session (`start_tui` param is deprecated no-op; use `village_tui()` instead)
+  - `ws` must exist, be a directory, and sit inside the workspace the server started in or a root listed in `BEADS_ALLOWED_WS` (see [Environment variables](#environment-variables)). Anything else is refused
+  - `team`: letters, digits, `.` `_` `-`, starts with a letter or digit, at most 64 characters, no `..`. `role`: same characters, at most 32
+  - All or nothing: if any check or step fails, workspace, team, role and leader stay as they were
+  - `leader=true` is a label you give yourself. It is not checked by anyone and grants no access
 - `claim()` → `{id, t, p, s, score}` or `{ok:0, msg}` — Atomically claim the best-ranked ready task (auto-filters by role, never double-assigns)
 - `reclaim(id?)` → `{claims, reclaimable}` or `{ok, id, from}` — List stale claims; with `id`, take over an abandoned one (owner dead, no live lock)
-- `update(id?, plan?, note?, check?, ac?)` → `{ok, id, ac_left}` — Write the plan before coding, log notes, tick acceptance items
-- `done(id, msg?, force?)` → `{ok, done, hint}` — Complete task, auto-releases files. Refuses while acceptance items are unticked
-- `batch(ops, stop_on_error?, max_chars?)` → `{ok, ran, results}` — Run several tools in one call, e.g. `batch(ops=[{tool:"init"},{tool:"claim"},{tool:"reserve",args:{paths:["src/**"]}}])`
+- `update(id?, plan?, note?, check?, ac?)` → `{ok, id, ac_left}` — Write the plan before coding, log notes, tick acceptance items. Owner only: refused if the issue is assigned to another agent (unassigned issues are open). If the issue changed between the read and the write, you get an error: retry
+- `done(id, msg?, force?)` → `{ok, done, hint}` — Complete task, auto-releases your files. Owner only (unassigned issues are open). Refuses while acceptance items are unticked; `force=true` skips only that check, never the owner check. If the issue changed after it was read, run `show` and call `done` again
+- `batch(ops, queries?, stop_on_error?, max_chars?)` → `{ok, ran, results}` — Run several tools in one call, e.g. `batch(ops=[{tool:"init"},{tool:"claim"},{tool:"reserve",args:{paths:["src/**"]}}])`
+  - 1-20 ops. Not allowed inside a batch: `batch`, `village_tui`, `cleanup`, `doctor`, `reclaim` (each op fails with `tool not allowed in batch`)
+  - At most 10 write ops (any tool that is not read-only, e.g. `add`, `update`, `msg`, `claim`, `reserve`, `done`). More than 10 and the whole batch is refused before any op runs
+  - Ops cannot carry `intent` or `full`
 
 ### Issues
 - `add(title, desc?, typ?, pri?, tags?, parent?, deps?, ac?)` → `{id, t, p, typ, tags}` — Create issue; `ac` = acceptance checklist
-- `assign(id, role, notify?)` → `{ok, id, role}` — Assign to role (leader only)
+- `assign(id, role, notify?)` → `{ok, id, role}` — Add a role label to an issue and notify the team. Leader only by convention (`init(leader=true)`; self-granted, not a security boundary). Returns `error` if `br` fails
 - `ls(status?, limit?, offset?)` → issue list — Filter: open/closed/ready/in_progress/all
 - `show(id)` → full issue object — Get details
 
 ### File Locking
 - `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing. `paths` may be files, dirs, or globs (`src/auth/**`)
+  - Limits: 1-50 paths per call, each at most 1024 characters, at most 8 wildcards per pattern; `ttl` 1-3600 seconds (default 600); at most 100 active locks per agent. Out of range is an error, not a clamp
+  - Paths must stay inside the workspace. A symlink is resolved first, so a link and its target are one lock; a link that leaves the workspace is refused
+  - Locks are advisory, and a lock file cannot last longer than 1 hour whatever it says
+  - A busy lock file gives `lock busy, try again`: retry
   - `mode`: `"exclusive"` (default) or `"shared"` (concurrent access with region hints)
   - `region`: edit scope hint (e.g., `"auth middleware lines 50-120"`)
   - Auto-notifies team on reserve/release/conflict/TTL expiry
-- `release(paths?)` → `{released}` — Unlock (empty=all)
+- `release(paths?)` → `{released}` — Unlock your own locks, exclusive and shared (empty=all of this session's)
 - `reservations()` → active locks list — Shows mode, region, and expiry
 
 ### Messaging
-- `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` → `{ok, id}` — Send message
+- `msg(subj, body?, to?, global?, cc?, thread?, ack_required?, importance?)` → `{ok, id}` — Send message. `to` and `cc` must be valid agent ids, or `to="all"` to broadcast
   - Broadcast: `msg(subj="...", body="...", global=true, to="all")`
   - Direct: `msg(subj="...", to="agent-id", global=true)`
   - Thread: `msg(subj="...", thread="br-42")`
-- `inbox(n?, unread?, global?, thread?)` → message list — Check messages
-- `search_messages(query, status?, limit?)` → search results — FTS5 search across subjects and bodies
-- `ack_message(id)` → `{acked, message_id}` — Acknowledge a message (auto-replies to sender)
+- `inbox(n?, unread?, global?, thread?, all?)` → message list — Check messages. Read and ack state is kept per agent, so a broadcast shows as unread for each agent until that agent reads it. If one mailbox cannot be used safely, the other is still returned plus a `{"f":"!system","s":"warning: ..."}` item
+- `search_messages(query, status?, limit?)` → search results — FTS5 search across subjects and bodies. Returns only messages addressed to you or to `all`, or sent by you; newest first
+- `ack_message(id, global?)` → `{acked, message_id, global}` — Acknowledge a message. Sends a reply to the sender only if the message had `ack_required`
+  - Without `global`: acks in the one mailbox (workspace or team) that has this id for you. If both have it, nothing is acked and you get `{"acked":false,"ambiguous":true,"matches":["local","global"]}`: call again with `global=true` (team) or `global=false` (workspace)
+  - Not acked: `reason` is `not found` or `already acked`
 
 ### Status & Discovery
 - `status(include_agents?, include_bv?)` → workspace overview
@@ -121,8 +138,8 @@ Task done?
 
 ### Maintenance
 - `sync()` → `{ok}` — Sync DB and JSONL (`br sync` flush + import)
-- `cleanup(days?)` → `{deleted}` — Remove old closed issues
-- `doctor()` → health report — Fix database issues
+- `cleanup(days?, issues?)` → `{ok, days, context_pruned, locks_expired, cleaned, hint}` — Prune stored output older than `days` (default 2) and expired file locks. Closed issues are deleted only with `issues=true` (needs `days>=1`; a recoverable soft delete). Does not repair or sync
+- `doctor(verbose?, repair?)` → health report — Check only by default. `repair=true` runs `br doctor --repair` (rebuilds the database from the JSONL file, up to 120 s)
 
 ### Dashboard & Graph (requires bv binary)
 - `village_tui()` — Launch TUI dashboard for human monitoring
@@ -130,25 +147,63 @@ Task done?
 - `bv_plan()` — Parallel execution tracks
 - `bv_priority(limit?)` — Priority recommendations
 - `bv_diff(since?, as_of?)` — Compare issue changes between revisions
+- `bv` is found on `PATH` (absolute entries only) or at `BEADS_BV=/abs/path/to/bv` outside the repo. It is never downloaded, and a `bv` inside the workspace is never run
 
 ### Extra br Tools
 - `search(query, status?, label?, limit?)` — Full-text issue search
 - `stale(days?, status?)` — Find stale issues (default: 30 days)
 - `changelog(since?, since_tag?)` — Generate changelog from closed issues
 - `graph(issue?, all?, compact?)` — Visualize dependency graph
-- `defer(ids, until?)` — Schedule issues for later
+- `defer(ids, until?)` — Schedule issues for later (`ids` is a list of 1-50 issue ids; `until` is a time such as `+1h`, `tomorrow` or `2026-01-15`)
 - `undefer(ids)` — Make deferred issues ready again
 
 ### Context saving
 - Results over 4 KB are stored, not returned: you get `{stored, matches, titles}`. Pass `intent="what you need"` to any tool to pick the best chunks, `full=true` for everything
-- `find(query, ref?, seq?)` — search stored output; `ref`+`seq` fetches one chunk
+- `find(query, ref?, seq?, limit?)` — search stored output; `ref`+`seq` fetches one chunk. Only your own stored output is visible. A reply is capped at about 3.3 KB, so you may get fewer than `limit` hits, with `cut` saying how many were left out
 - `resume()` — ≤2 KB: current task, acceptance left, last note, locks, unread, recent errors. Call after compaction or a restart
 - `batch(ops, queries)` — gather and ask in one call; only matching chunks return
 - `status(include_stats=true)` — bytes raw vs sent per tool
+- Limits: one output is indexed up to 1 MiB (the last chunk reads `[truncated]`; `full=true` still returns everything), 16 MiB in total, 2000 outputs, 7 days. If the store cannot be used safely, a big result comes back as `{warning, bytes, head, hint}` (first 2.4 KB) instead of whole: use `full=true`
+- `intent` and `full` are accepted by every tool except `find` and `resume`, but not inside `batch` ops. `full` must be the JSON boolean `true`, not the string `"true"`
 
 **Tool count**: 34 (bv_* hidden when `bv` is not installed)
 
 **Guides (MCP resources)**: `beads://workflow/overview`, `beads://workflow/task-creation`, `beads://workflow/coordination`
+
+---
+
+## Argument rules
+
+Every call is checked against the tool's schema before it runs. A bad call returns `isError` with `{"error":"invalid arguments: ...","code":-32602}`, never echoes your value, and changes nothing.
+
+| Rule | Detail |
+|------|--------|
+| Unknown arguments | Rejected. A misspelled name is an error, not ignored |
+| Types | Strict. `full="false"` is not a boolean. `tags`, `ac`, `ids`, `paths`, `queries` must be lists, not a bare string. Integers may be sent as `"10"` or `5.0`. `null` means "not given" |
+| Ranges | Out of range is an error, never clamped: `ttl` 1-3600, `pri` 0-4, `ls.limit` 1-1000 (`ls` returns at most 50), `ls.offset` 0-1000000, `days` 0-3650 |
+| Issue ids | Letters, digits, `.` `_` `-`, at most 64, no `..`, no leading `-` (`br-42`, `proj.7`) |
+| Team, agent, role names | Same characters (agent ids also allow `@` and `+`). `all` is not a valid agent id |
+| Text | At most the schema's length; no NUL bytes; titles and search queries must not start with `-` |
+| Lists | `ids` 1-50, `tags` at most 20 (no `,` in a tag), `ac` and `check` at most 50, `paths` 1-50, `batch.ops` 1-20 |
+
+Fix the argument and call again. Nothing was partly applied.
+
+---
+
+## Environment variables
+
+Set by the MCP client in the server's environment. They are read once at start.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `BEADS_AGENT` | `agent-<pid>` | Agent id. Must match the id rules above; an invalid value stops the server at start. Keep it stable to keep ownership across restarts |
+| `BEADS_WS` | current directory | Workspace the server starts in |
+| `BEADS_TEAM` | `default` | Team name. An invalid value falls back to `default` with a warning on stderr |
+| `BEADS_ALLOWED_WS` | none | Extra workspace roots `init(ws=...)` may use, separated by `:` (`;` on Windows) |
+| `BEADS_ALLOW_ANY_WS` | off | `1` lets `init(ws=...)` use any existing directory. Escape hatch for multi-workspace setups |
+| `BEADS_VILLAGE_BASE` | `~/.beads-village` | Where team data lives. Must not be a symlink |
+| `BEADS_BV` | none | Absolute path to a `bv` binary outside the workspace |
+| `BEADS_DIR` | none | `br`'s own variable, passed through. `br` is refused if `.beads/metadata.json` points outside `.beads` |
 
 ---
 
@@ -175,22 +230,29 @@ Leaders create tasks with `tags=["fe"]`. Workers with `role="fe"` call `claim()`
 ### Teams
 Teams group agents working on the same project. Created automatically on first `init(team="name")`.
 
+A team is a separate **namespace** for team mail and the agent registry. It is **not an access boundary**: any agent can call `init(team="other")` and read or write that team's data, and all agents of one OS user share the same files. Do not put secrets in messages or rely on teams to keep agents apart. See [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
+
 **Key rules**:
 - Same team: agents see each other via `status(include_agents=true)`, exchange messages via `msg(global=true)`
-- Different teams: completely isolated
+- Different teams: separate namespaces. They do not see each other's mail or registry unless an agent switches team
 - No team specified: joins `default` (all unassigned agents share this)
 - Switch teams: call `init(team="other")` — scopes all messaging/discovery to new team
 
 **Architecture**:
 ```
-~/.beads-village/
+~/.beads-village/                  # 0700
 ├── <team-name>/
-│   ├── mail/     # Team broadcasts
-│   └── agents/   # Agent registry
-└── default/      # All unassigned agents
+│   ├── mail/              # Team broadcasts (mail.db)
+│   └── agents/
+│       ├── <agent>.json   # Join record
+│       └── registry/      # Liveness, one file per agent
+├── .workspaces/<hash>/    # Per-workspace mail.db (outside the repo)
+└── default/               # All unassigned agents
 ```
 
-**Scoping**: Local (`/workspace/.mail/`) = this workspace only. Team (`~/.beads-village/{team}/mail/`) = all agents in team.
+**Scoping**: Workspace mail (`~/.beads-village/.workspaces/<hash>/mail.db`) = this workspace only. Team mail (`~/.beads-village/{team}/mail/`) = all agents in team. Directories are created 0700 and files 0600; a symlink in place of one of these directories is refused.
+
+Files that come from the repo (`.mail/*.json`, `.reservations/*.json`, `.beads-village/agents.json`) are treated as untrusted. Liveness data read from them is advisory and never decides who owns an issue. Stored tool output (`find`) still lives in `<workspace>/.mail/context.db`.
 
 ---
 
@@ -256,12 +318,16 @@ claim()  # Work on something else
 ## Error Recovery
 
 - `workspace not found` — Check path in init()
-- `br CLI not found` — Install: `cargo install --git https://github.com/Dicklesworthstone/beads_rust`
+- `invalid arguments: ...` (`-32602`) — Fix the named argument; see [Argument rules](#argument-rules)
+- `br CLI not found` — Run `npx beads-village --setup` (pinned, checksum-verified), or install the pinned release: `cargo install --git https://github.com/Dicklesworthstone/beads_rust --rev ad4212f562ca59864946b8620c1361f0933ee4a8 --locked`
+- `issue is claimed by another agent` on `done` or `update` — The issue is assigned to a different agent id. Your id is `BEADS_AGENT`. After a restart the default `agent-<pid>` is new: use the same `BEADS_AGENT`, or `reclaim()`
+- `lock busy, try again` — Another agent holds the lock file for a moment: call again
+- `tool not allowed in batch` — Call `cleanup`, `doctor`, `reclaim` on their own
 - `no ready tasks` — `add()` to create or `ls()` to see all
 - `file reserved by agent-X` — Wait, `msg()` agent, or work elsewhere
 - `timeout` — `sync()` manually, check network
 
-**When things break**: `doctor()` → `sync()` → `cleanup(days=2)` → `inbox(unread=true)`
+**When things break**: `doctor()` (check) → `doctor(repair=true)` only if it reports damage → `sync()` → `cleanup(days=2)` → `inbox(unread=true)`
 
 ---
 
@@ -273,7 +339,7 @@ claim()  # Work on something else
 
 **On completion**: Descriptive `msg` in `done()`. Broadcast important completions with `msg(global=true, to="all")`. Restart session.
 
-**Maintenance**: `cleanup(days=2)` every few days. `doctor()` for health. Keep <200 open issues.
+**Maintenance**: `cleanup(days=2)` every few days (stored output and expired locks; add `issues=true` to also delete old closed issues). `doctor()` for health. Keep <200 open issues.
 
 ---
 
@@ -293,6 +359,10 @@ claim()  # Work on something else
 - `tags` — Role tags on issue (["be","fe"])
 - `global` — From team hub (bool)
 - `imp` — Importance (low/normal/high)
+
+## Security
+
+Beads Village treats tool arguments, messages and files that come from the repo as untrusted. It does not defend against another process running as the same OS user, and teams and `leader` are not access controls. Summary and decisions: [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 
 <!-- context-mode:start -->
 # context-mode — MANDATORY routing rules

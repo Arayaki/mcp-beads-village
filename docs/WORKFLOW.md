@@ -47,7 +47,7 @@ add(title="Setup CI pipeline", tags=["devops"], pri=2)
 
 # 3. Monitor progress
 ls(status="in_progress")
-discover()  # See active agents
+status(include_agents=true)  # See active agents
 ```
 
 ### Worker Agent
@@ -81,6 +81,8 @@ done(id="br-42", msg="Profile page complete")
 ---
 
 ## Workflow Patterns
+
+> Arguments are strict: unknown names, wrong types and out-of-range values are rejected with `-32602` and nothing runs. `done` and `update` work only on issues you own. See [AGENTS.md](../AGENTS.md#argument-rules).
 
 ### Pattern 1: Standard Task Completion
 
@@ -122,7 +124,7 @@ init(team="ecommerce", role="be")
 claim()  # Gets API task
 # [implement API]
 done(id="br-10", msg="Login API ready")
-broadcast(subj="Auth API Ready", body="POST /auth/login returns JWT")
+msg(subj="Auth API Ready", body="POST /auth/login returns JWT", global=true, to="all")
 
 # === FE Agent ===
 init(team="ecommerce", role="fe")
@@ -177,7 +179,6 @@ claim()  # Get different task
 | `bug` | Something broken | "Login fails on Safari" |
 | `feature` | New functionality | "Add OAuth2 support" |
 | `epic` | Large work with sub-tasks | "User authentication system" |
-| `story` | User-facing capability | "As a user, I can reset password" |
 | `chore` | Maintenance | "Update npm dependencies" |
 
 ### Priority Levels
@@ -221,15 +222,15 @@ add(
 
 ### Creating/Joining Teams
 
-Teams group agents working on the same project. Teams are created automatically:
+Teams group agents working on the same project. Teams are created automatically. A team is a separate namespace for team mail and the agent registry, **not an access boundary**: any agent can `init(team="other")` and read that team's data (see [THREAT-MODEL.md](THREAT-MODEL.md)). Team names use letters, digits, `.` `_` `-` (at most 64, no `..`).
 
 ```python
 # Join/create team
 init(team="my-project")
 # {"ok":1, "agent":"agent-001", "team":"my-project", "available_teams":["default","my-project"]}
 
-discover()  # See teammates
-broadcast(subj="Hello", body="I joined!")  # Notify team
+status(include_agents=true)  # See teammates
+msg(subj="Hello", body="I joined!", global=true, to="all")  # Notify team
 ```
 
 ### Multi-Agent Team Example
@@ -255,7 +256,7 @@ init(team="ecommerce", role="mobile") # Agent 3
 # Working in team alpha, need to check team beta
 init(team="beta")
 inbox()      # See beta messages
-discover()   # See beta agents
+status(include_agents=true)  # See beta agents
 
 # Switch back
 init(team="alpha")
@@ -264,20 +265,21 @@ init(team="alpha")
 ### Team Data Storage
 
 ```
-~/.beads-village/
-├── ecommerce/          # Team A
-│   ├── mail/           # Team broadcasts
-│   └── agents/         # Team registry
-├── internal-tools/     # Team B (isolated)
-└── default/            # Unassigned agents
+~/.beads-village/                 # private (0700)
+├── ecommerce/                   # Team A
+│   ├── mail/                    # Team broadcasts
+│   └── agents/registry/         # Team registry, one file per agent
+├── internal-tools/              # Team B (separate namespace)
+├── .workspaces/<hash>/mail.db   # Workspace mail, kept outside the repo
+└── default/                     # Unassigned agents
 ```
 
 ### Scope Comparison
 
 | Scope | Directory | Who Sees |
 |-------|-----------|----------|
-| **Local** | `/workspace/.mail/` | This workspace only |
-| **Team** | `~/.beads-village/{team}/` | All team workspaces |
+| **Local** | `~/.beads-village/.workspaces/<hash>/mail.db` | This workspace only |
+| **Team** | `~/.beads-village/{team}/` | All agents that join the team |
 
 ---
 
@@ -287,25 +289,25 @@ init(team="alpha")
 
 - [ ] Call `init()` first (with `role` or `leader`)
 - [ ] Check `inbox()` for updates
-- [ ] Run `ready()` to see available tasks
+- [ ] Run `ls(status="ready")` to see available tasks
 
 ### During Work
 
 - [ ] Always `reserve()` before editing
 - [ ] Create issues for side-discoveries
-- [ ] Keep reservations short (TTL 600s default)
+- [ ] Keep reservations short (TTL 600s default, 3600s maximum)
 - [ ] Check `reservations()` before editing new files
 
 ### When Completing
 
 - [ ] Use descriptive `msg` in `done()`
-- [ ] `broadcast()` important completions
+- [ ] Broadcast important completions: `msg(subj=..., global=true, to="all")`
 - [ ] Restart session after `done()`
 
 ### Maintenance (Every Few Days)
 
-- [ ] Run `cleanup(days=2)` to remove old issues
-- [ ] Run `doctor()` to fix database issues
+- [ ] Run `cleanup(days=2)` to prune stored output and expired locks (add `issues=true` to also delete old closed issues)
+- [ ] Run `doctor()` to check the database (`repair=true` rebuilds it; run it on its own, not inside `batch`)
 - [ ] Keep <200 open issues for performance
 
 ---
@@ -324,10 +326,17 @@ claim()  # ERROR: workspace not initialized
 # ✅ Fix: reserve() before editing
 ```
 
-### ❌ Using msg() instead of broadcast()
+### ❌ Forgetting `global=true` for team-wide messages
 ```python
-msg(subj="API ready")  # Only local workspace
-# ✅ Fix: broadcast() for team-wide announcements
+msg(subj="API ready")  # Only this workspace
+# ✅ Fix: msg(subj="API ready", global=true, to="all") for team-wide announcements
+```
+
+### ❌ Losing your agent id between sessions
+```python
+# Session 1 (agent-4121): claim() -> br-42
+# Session 2 (agent-5230): done(id="br-42")  # refused: claimed by another agent
+# ✅ Fix: start every session with the same BEADS_AGENT, or reclaim(id="br-42")
 ```
 
 ### ❌ Not releasing files when switching

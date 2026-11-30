@@ -24,21 +24,38 @@ Combines [Beads Rust](https://github.com/Dicklesworthstone/beads_rust) (`br`, is
 npx beads-village --setup
 ```
 
+`npx` runs the newest published release. To run one you have reviewed: `npx beads-village@<version> --setup`.
+
 The setup wizard will:
-1. Install `br` (beads_rust)
+1. Offer to install `br` (beads_rust) at a pinned, checksum-verified version (default: skip)
 2. Configure your IDE (Claude Code or OpenCode)
 3. Install the `beads-village` workflow skill
 4. Initialize your workspace
+5. Offer to install the dashboard dependency (`textual`, default: no)
+
+It asks before each install and before it writes each config file or the skill. `--yes` (or `-y`) answers every question with its "go ahead" choice. Before it changes an existing config it keeps a backup next to it (`<file>.bak-<timestamp>`), and it stops without writing if the file is not valid JSON. The MCP entry it writes is pinned to the package version (`npx -y beads-village@<version>`), so upgrading means running `--setup` again. Without the `claude` CLI, global Claude scope prints the `claude mcp add` command instead of editing `~/.claude/settings.json`.
 
 ### Manual Setup
 
 <details>
 <summary><strong>Install br manually</strong></summary>
 
+Pinned to `br` v0.7.6 (commit `ad4212f`). Download the installer to a private temp dir, check it, then run it. Nothing is piped into a shell:
+
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh" | bash
-# or: cargo install --git https://github.com/Dicklesworthstone/beads_rust.git
+d=$(mktemp -d)
+curl -fsSL -o "$d/install.sh" https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/ad4212f562ca59864946b8620c1361f0933ee4a8/install.sh
+echo "702b654f0740d648c9bbe9ae71f551e206fbdf223e25caa58aee00ec03c1ab9f  $d/install.sh" | sha256sum -c -   # macOS: shasum -a 256 -c -
+bash "$d/install.sh" --version v0.7.6 --no-gum --skip-skills
 ```
+
+Or build the same commit with Rust (https://rustup.rs):
+
+```bash
+cargo install --git https://github.com/Dicklesworthstone/beads_rust.git --rev ad4212f562ca59864946b8620c1361f0933ee4a8 --locked
+```
+
+On Windows use the `cargo` command. To move to a newer `br`, change the version, commit and checksum together (`bin/lib/br-install.js`).
 
 </details>
 
@@ -51,7 +68,7 @@ Project-level (`.mcp.json` in project root):
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["-y", "beads-village"]
+      "args": ["-y", "beads-village@<version>"]
     }
   }
 }
@@ -59,8 +76,10 @@ Project-level (`.mcp.json` in project root):
 
 Or via CLI:
 ```bash
-claude mcp add beads-village -- npx -y beads-village
+claude mcp add beads-village -- npx -y beads-village@<version>
 ```
+
+Replace `<version>` with the release you have reviewed (`npm view beads-village version` shows the newest). An unpinned `npx beads-village` runs whatever is newest on npm at that moment.
 </details>
 
 <details>
@@ -72,7 +91,7 @@ Edit `~/.config/opencode/config.json`:
   "mcp": {
     "beads-village": {
       "type": "local",
-      "command": ["npx", "-y", "beads-village"]
+      "command": ["npx", "-y", "beads-village@<version>"]
     }
   }
 }
@@ -116,6 +135,7 @@ Choose the right documentation for your AI model:
 | **[AGENTS.md](AGENTS.md)** | All models, comprehensive reference with examples | ~16KB |
 | **[docs/SETUP.md](docs/SETUP.md)** | Setup instructions for all IDEs/agents | ~6KB |
 | **[docs/WORKFLOW.md](docs/WORKFLOW.md)** | Workflow patterns and best practices | ~5KB |
+| **[docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)** | What the server defends against, and what it does not | ~4KB |
 
 ### When to Use Which
 
@@ -141,16 +161,18 @@ Choose the right documentation for your AI model:
 
 ## Tools Overview
 
+Tool arguments are strict: unknown arguments, wrong types and out-of-range values are rejected with error `-32602` and nothing runs (see [Argument rules](AGENTS.md#argument-rules)). `done` and `update` work only on issues you own, and your agent id is `BEADS_AGENT` (default `agent-<pid>`, which changes on restart).
+
 | Category | Tools | Description |
 |----------|-------|-------------|
 | **Lifecycle** | `init`, `claim`, `update`, `done`, `reclaim` | Task workflow (atomic claim, plan + acceptance criteria, stale-claim takeover) |
-| **Batch** | `batch` | Run up to 20 tools in one call; with `queries`, only matching chunks come back |
+| **Batch** | `batch` | Run up to 20 tools in one call (at most 10 writes; not `cleanup`, `doctor`, `reclaim`); with `queries`, only matching chunks come back |
 | **Context** | `find`, `resume` | Search output kept out of context; 2 KB "where was I" block after compaction/restart |
 | **Issues** | `add`, `assign`, `ls`, `show` | Task management (`ls` supports `status="ready"`) |
-| **Files** | `reserve`, `release`, `reservations` | Conflict prevention (globs like `src/auth/**`, shared/exclusive locks, region hints) |
-| **Messages** | `msg`, `inbox`, `search_messages`, `ack_message` | SQLite-backed messaging with FTS5 search and ack tracking |
+| **Files** | `reserve`, `release`, `reservations` | Conflict prevention (globs like `src/auth/**`, shared/exclusive locks, region hints). Advisory, max 50 paths per call, `ttl` 1-3600 s |
+| **Messages** | `msg`, `inbox`, `search_messages`, `ack_message` | SQLite-backed messaging with FTS5 search and ack tracking. Read and ack state is per agent |
 | **Status** | `status` | Team visibility (use `include_agents=true` for discovery) |
-| **Maintenance** | `sync`, `cleanup`, `doctor` | Housekeeping |
+| **Maintenance** | `sync`, `cleanup`, `doctor` | Housekeeping. `doctor` only checks; `repair=true` rebuilds the DB. `cleanup` prunes stored output and expired locks; `issues=true` also deletes old closed issues |
 | **Graph Analysis** | `bv_insights`, `bv_plan`, `bv_priority`, `bv_diff` | Requires optional `bv` binary |
 | **Dashboard** | `village_tui` | Launch visual TUI dashboard |
 
@@ -165,7 +187,7 @@ The dashboard works **without `bv`**. Install `bv` only if you need advanced gra
 | Panel | Description |
 |-------|-------------|
 | **Teams** | Click to filter agents by team |
-| **Agents** | Shows online/offline status, current task |
+| **Agents** | Shows online/offline status, current task. Read from the agent registry only; entries from a repo's `agents.json` are shown as offline "(unverified)" |
 | **Tasks Board** | Kanban view (Open/In Progress/Blocked/Closed) |
 | **Task Detail** | Click any task for full details + activity |
 | **File Locks** | Active file reservations with TTL |
@@ -182,6 +204,8 @@ The dashboard works **without `bv`**. Install `bv` only if you need advanced gra
 | Parallel Execution Plan | ❌ | ✅ |
 
 ### Launch Dashboard
+
+The dashboard needs `textual`. Install it with `python3 -m pip install 'textual>=0.40.0,<9'` (or let `npx beads-village --setup` do it). On systems where pip refuses to touch the system Python (PEP 668), use `pipx` or a virtual environment.
 
 ```bash
 # Run dashboard for current directory
@@ -215,6 +239,8 @@ go install github.com/Dicklesworthstone/beads_viewer/cmd/bv@latest
 # Option 2: Download binary from releases
 # https://github.com/Dicklesworthstone/beads_viewer/releases
 ```
+
+Beads Village finds `bv` on `PATH` (absolute entries only) or at `BEADS_BV=/abs/path/to/bv`. It never downloads `bv` and never runs one from inside the workspace.
 
 ### New Tools (when bv available)
 
@@ -272,9 +298,10 @@ status(include_bv=True)
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                     Shared via Git                          │
-│  .beads/        .mail/           .reservations/             │
-│  (tasks)        (messages)       (file locks)               │
+│  In the workspace:   .beads/ (tasks, shared via Git)        │
+│                      .reservations/ (file locks, local)     │
+│  In ~/.beads-village/: mail.db per workspace and per team,  │
+│                      agent registry (private, 0700/0600)    │
 └─────────────────────────────────────────────────────────────┘
         ▲               ▲                  ▲
         │               │                  │
@@ -289,6 +316,8 @@ status(include_bv=True)
           │  br (beads_rust) CLI │
           └──────────────────────┘
 ```
+
+Files that come from a repository (`.mail/*.json`, `.reservations/*.json`, `.beads-village/agents.json`) are untrusted input: they are validated, size-capped and never decide who owns an issue.
 
 ---
 
@@ -315,11 +344,34 @@ status(include_bv=True)
 
 ## Environment Variables
 
+Read once when the server starts.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BEADS_AGENT` | `agent-{pid}` | Agent name |
-| `BEADS_WS` | Current dir | Workspace path |
-| `BEADS_TEAM` | `default` | Team name |
+| `BEADS_AGENT` | `agent-{pid}` | Agent id and the owner name `br` records. Letters, digits, `. _ @ + -`, at most 64, no `..`. An invalid value stops the server at start. Set it to keep ownership of your claims across restarts |
+| `BEADS_WS` | Current dir | Workspace the server starts in |
+| `BEADS_TEAM` | `default` | Team name (a namespace, not an access boundary). An invalid value falls back to `default` with a warning |
+| `BEADS_ALLOWED_WS` | none | Extra roots that `init(ws=...)` may move into, separated by `:` (`;` on Windows). Without it, `init(ws=...)` must stay inside the start workspace |
+| `BEADS_ALLOW_ANY_WS` | off | Set to `1` to let `init(ws=...)` use any existing directory (old behaviour) |
+| `BEADS_VILLAGE_BASE` | `~/.beads-village` | Team data directory. Must not be a symlink |
+| `BEADS_BV` | none | Absolute path of a `bv` binary outside the workspace |
+| `BEADS_DIR` | none | `br`'s own variable, passed through. `br` is refused if `.beads/metadata.json` points outside `.beads` |
+
+## Security
+
+Beads Village runs as one MCP server per agent. All agents of one OS user share the workspace, `~/.beads-village/` and the `br` database. It defends against a confused or prompt-injected agent, hostile files in a cloned repo, and hostile message text. It does **not** defend against another process of the same OS user: locks are advisory, and teams, `leader` and `BEADS_AGENT` are labels, not access controls.
+
+What this means in practice:
+
+- Every tool call is checked against a strict schema. Ids, team and agent names are validated before they become a path, a file name or a `br` argument, and `br` always gets `--` before user values.
+- `init(ws=...)` cannot leave the start workspace unless you allow it (`BEADS_ALLOWED_WS`, `BEADS_ALLOW_ANY_WS=1`).
+- `done` and `update` act only on your own issues (or unassigned ones); take over abandoned work with `reclaim`.
+- Mail databases and the agent registry live in `~/.beads-village/`, not in the repo. File locks (`.reservations/`) and the stored-output index (`.mail/context.db`) stay in the workspace. All of it is private (directories 0700, files 0600), and a symlink in one of these places is refused.
+- Nothing from the repo is executed: no `bv` from the workspace, relative `PATH` entries are ignored when looking for `br`, `bv` and terminals, and the launcher keeps the current directory off Python's import path.
+- Install steps are pinned and verified (see Quick Start). The setup wizard asks before it installs or writes anything.
+- Teams are separate namespaces, not an access boundary. Do not put secrets in messages.
+
+Full model, attackers, decisions and known limits: **[docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)**.
 
 ---
 
@@ -327,15 +379,18 @@ status(include_bv=True)
 
 | Issue | Solution |
 |-------|----------|
-| `br: command not found` | `cargo install --git https://github.com/Dicklesworthstone/beads_rust` |
-| MCP server not starting | Check Node.js 16+ |
+| `br: command not found` | `npx beads-village --setup`, or the pinned install in Manual Setup |
+| MCP server not starting | Check Node.js 16+ and Python 3.10+ on `PATH`. A Python inside the project folder or `node_modules/.bin` is ignored; put Python on `PATH` elsewhere |
+| `invalid arguments` (`-32602`) | A tool argument has an unknown name, wrong type or is out of range. Fix it and call again |
+| `done`/`update` refused: claimed by another agent | Your agent id changed. Set the same `BEADS_AGENT` as the session that claimed it, or call `reclaim()` |
+| `init(ws=...)` refused | The path is outside the start workspace. Add it to `BEADS_ALLOWED_WS` |
 | Tools not appearing | Restart IDE after config |
 
 ```bash
 # Verify installation
 br --version
 node --version
-npx beads-village --help
+npx beads-village@<version> --help
 ```
 
 ---
@@ -354,6 +409,22 @@ npx beads-village --help
 
 <details>
 <summary><strong>Unreleased</strong> - MCP 2026-07-28 & Backend Fixes</summary>
+
+**Security hardening** (see [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)):
+- Strict tool schemas: unknown arguments, wrong types and out-of-range values fail with `-32602`; ids, team, agent and role names are pattern-checked; `intent` and `full` are declared on every tool except `find`/`resume`
+- `br`/`bv` calls go through one argv builder (`--` before user values, `--actor` always the server's agent id)
+- `init(ws=)` stays inside the start workspace or `BEADS_ALLOWED_WS` (`BEADS_ALLOW_ANY_WS=1` restores the old behaviour); `init` changes nothing when it fails
+- `done` and `update` are owner-only and use `--if-unchanged`; `done` releases only your own locks
+- Locks: linear-time glob matching, symlinks resolved, `ttl` 1-3600, max 50 paths per call and 100 locks per agent, forged lock files bounded; one cross-platform lock primitive
+- Messaging: read/ack state per agent, `search_messages` only returns messages you may read, `ack_message(global=)` removes cross-mailbox ambiguity, replies only for `ack_required`; workspace `mail.db` moved to `~/.beads-village/.workspaces/<hash>/`; agent registry moved to `~/.beads-village/<team>/agents/registry/`
+- Dashboard: no markup injection, agents come from the registry only, `br show` gets a validated id
+- `doctor()` is check-only (`repair=true` repairs); `cleanup(days)` prunes stored output and expired locks, closed issues only with `issues=true`; `defer(until=)` works
+- `batch` refuses `cleanup`, `doctor`, `reclaim`, and more than 10 writes
+- JSON-RPC: parse errors answer `-32700`, lines over 8 MiB `-32600`, a crash in a handler `-32603`; the server survives every bad request
+- Stored output: size caps (1 MiB per output, 16 MiB total), only your own output is searchable, the store file is private and schema-checked
+- Install: `br` pinned and checksum-verified, no `curl | bash`; setup asks before installing or writing; configs are backed up and written atomically; written MCP entries pin `beads-village@<version>`; the launcher keeps the current directory off Python's import path; `textual` is bounded to `<9`
+- `bv` is never downloaded and never run from the workspace (`BEADS_BV` or `PATH`)
+- Runtime files (`.beads-village/agents.json`, `.beads/.br_history/`) are no longer tracked
 
 **Protocol:**
 - Dual-era MCP server: supports `2026-07-28` (per-request `_meta`, `server/discover`) and legacy `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05` via `initialize`
