@@ -5,14 +5,30 @@
  * Interactive setup: install br (beads_rust), configure IDE (Claude Code/OpenCode),
  * install workflow skill, and initialize workspace.
  *
- * Usage: npx beads-village --setup
+ * Usage: npx beads-village --setup [--yes]
+ *   --yes   answer every confirmation with its default "go ahead" choice
+ *           (br install: the first verified method; pip: yes). Still never
+ *           overwrites a config file it cannot parse.
+ *
+ * Safety rules (audit D-01, D-03..D-07): nothing is piped to a shell, every
+ * child process gets an argv array, programs are resolved to absolute paths
+ * outside the CWD, installs are pinned, and config files are backed up and
+ * written atomically (see bin/lib/).
  */
 
-const { execSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
 const os = require('os');
+const { findExecutable, findPython, needsShell, runArgv } = require('./lib/exec.js');
+const { ConfigError, mergeJsonFile } = require('./lib/config.js');
+const br = require('./lib/br-install.js');
+
+const PKG_VERSION = require('../package.json').version;
+// Pinned: every written config starts exactly this release, not "latest" (D-05).
+const NPX_PACKAGE = `beads-village@${PKG_VERSION}`;
+// Same range as pyproject.toml (tests/test_sec_l4.py keeps them equal).
+const TEXTUAL_SPEC = 'textual>=0.40.0,<9';
 
 // ── ANSI colors (no deps) ──────────────────────────────────────────────────────
 const C = {
@@ -32,76 +48,57 @@ function err(msg) { log(`${C.red}  ✗${C.reset} ${msg}`); }
 function info(msg){ log(`${C.cyan}  ▸${C.reset} ${msg}`); }
 
 // ── Prompts ────────────────────────────────────────────────────────────────────
-function createRL() {
-  return readline.createInterface({ input: process.stdin, output: process.stdout });
+// Lines are queued, so piped answers are not lost, and a closed stdin answers
+// every later question with "" (the default) instead of hanging.
+function createPrompter(input = process.stdin, output = process.stdout) {
+  const rl = readline.createInterface({ input, output });
+  const queue = [];
+  let waiter = null;
+  let closed = false;
+  rl.on('line', (line) => {
+    if (waiter) { const w = waiter; waiter = null; w(line); } else queue.push(line);
+  });
+  rl.on('close', () => {
+    closed = true;
+    if (waiter) { const w = waiter; waiter = null; w(''); }
+  });
+  return {
+    close: () => rl.close(),
+    line(text) {
+      if (queue.length || closed) {
+        output.write(`${text}\n`);
+        return Promise.resolve(queue.length ? queue.shift() : '');
+      }
+      rl.setPrompt(text);
+      rl.prompt();
+      return new Promise((resolve) => { waiter = resolve; });
+    },
+  };
 }
 
-function ask(rl, question, defaultVal) {
-  const suffix = defaultVal ? ` ${C.dim}[${defaultVal}]${C.reset}` : '';
-  return new Promise(resolve => {
-    rl.question(`  ${question}${suffix}: `, answer => {
-      resolve(answer.trim() || defaultVal || '');
-    });
+async function askChoice(p, question, options, defaultIdx = 0) {
+  log('');
+  log(`  ${C.bold}${question}${C.reset}`);
+  options.forEach((opt, i) => {
+    const marker = i === defaultIdx ? `${C.cyan}→${C.reset}` : ' ';
+    const def = i === defaultIdx ? ` ${C.dim}(default)${C.reset}` : '';
+    log(`  ${marker} ${i + 1}) ${opt.label}${def} ${C.dim}— ${opt.desc}${C.reset}`);
   });
+  const answer = await p.line(`  Choice [${defaultIdx + 1}]: `);
+  const idx = parseInt(answer, 10) - 1;
+  return options[isNaN(idx) || idx < 0 || idx >= options.length ? defaultIdx : idx].value;
 }
 
-function askChoice(rl, question, options, defaultIdx = 0) {
-  return new Promise(resolve => {
-    log('');
-    log(`  ${C.bold}${question}${C.reset}`);
-    options.forEach((opt, i) => {
-      const marker = i === defaultIdx ? `${C.cyan}→${C.reset}` : ' ';
-      const def = i === defaultIdx ? ` ${C.dim}(default)${C.reset}` : '';
-      log(`  ${marker} ${i + 1}) ${opt.label}${def} ${C.dim}— ${opt.desc}${C.reset}`);
-    });
-    rl.question(`  Choice [${defaultIdx + 1}]: `, answer => {
-      const idx = parseInt(answer, 10) - 1;
-      resolve(options[isNaN(idx) || idx < 0 || idx >= options.length ? defaultIdx : idx].value);
-    });
-  });
+/** y/N question. `yes` mode answers true without asking. */
+async function confirm(p, yes, question, defaultYes) {
+  if (yes) return true;
+  const answer = (await p.line(`  ${question} ${C.dim}[${defaultYes ? 'Y/n' : 'y/N'}]${C.reset}: `)).trim().toLowerCase();
+  if (answer === '') return defaultYes;
+  return answer === 'y' || answer === 'yes';
 }
 
 // ── Utilities ──────────────────────────────────────────────────────────────────
 const isWindows = process.platform === 'win32';
-
-function commandExists(cmd) {
-  try {
-    const check = isWindows ? `where ${cmd}` : `which ${cmd}`;
-    execSync(check, { stdio: 'pipe' });
-    return true;
-  } catch { return false; }
-}
-
-function run(cmd, opts = {}) {
-  try {
-    return execSync(cmd, { stdio: 'inherit', ...opts });
-  } catch (e) {
-    return null;
-  }
-}
-
-function mergeJSON(filePath, patch) {
-  let existing = {};
-  if (fs.existsSync(filePath)) {
-    try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch {}
-  }
-  const merged = deepMerge(existing, patch);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(merged, null, 2) + '\n', 'utf8');
-}
-
-function deepMerge(target, source) {
-  const result = { ...target };
-  for (const key of Object.keys(source)) {
-    if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])
-        && target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])) {
-      result[key] = deepMerge(target[key], source[key]);
-    } else {
-      result[key] = source[key];
-    }
-  }
-  return result;
-}
 
 function copyDirSync(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
@@ -110,14 +107,71 @@ function copyDirSync(src, dest) {
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
       copyDirSync(srcPath, destPath);
-    } else {
+    } else if (entry.isFile()) {
       fs.copyFileSync(srcPath, destPath);
     }
   }
 }
 
+function isSymlink(p) {
+  try { return fs.lstatSync(p).isSymbolicLink(); } catch (e) { return false; }
+}
+
+/** Run a located program without a shell. Returns true on exit code 0. */
+function runOk(file, args, opts = {}) {
+  if (needsShell(file)) return false;
+  const r = runArgv(file, args, { stdio: 'pipe', ...opts });
+  return r.status === 0;
+}
+
+function showSnippet(snippet) {
+  log('');
+  log('    Add this by hand:');
+  JSON.stringify(snippet, null, 2).split('\n').forEach((l) => log(`      ${l}`));
+  log('');
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────────
-async function main() {
+async function installBackend(p, yes) {
+  const bash = isWindows ? null : findExecutable('bash');
+  const cargo = findExecutable('cargo');
+  const d = br.describe();
+  const manual = () => {
+    warn(`br not installed. To install ${br.BR_VERSION} yourself:`);
+    if (!isWindows) d.manual.forEach((l) => log(`    ${l}`));
+    log(`    or: ${d.cargo}   (needs Rust: https://rustup.rs)`);
+  };
+
+  const options = [];
+  if (bash) options.push({ label: `Verified installer ${br.BR_VERSION}`, desc: `runs:\n      ${d.script}`, value: 'script' });
+  if (cargo) options.push({ label: `cargo install ${br.BR_VERSION}`, desc: `runs: ${d.cargo}`, value: 'cargo' });
+  if (!options.length) { manual(); return; }
+  options.push({ label: 'Skip', desc: 'print the commands, install br yourself', value: 'skip' });
+
+  info(`br (beads_rust) is not installed. Pinned release: ${br.BR_VERSION} (${br.BR_COMMIT.slice(0, 12)})`);
+  const choice = yes ? options[0].value : await askChoice(p, 'Install br now?', options, options.length - 1);
+  if (choice === 'skip') { manual(); return; }
+
+  let done = false;
+  try {
+    done = choice === 'script'
+      ? await br.installWithScript({ bash })
+      : br.installWithCargo(cargo);
+  } catch (e) {
+    err(`br install stopped: ${e.message}`);
+  }
+  if (findExecutable('br')) {
+    ok('br installed successfully');
+  } else if (done) {
+    warn('br was installed but is not on PATH. The installer default is ~/.local/bin: add it to PATH');
+  } else {
+    manual();
+  }
+}
+
+async function run() {
+  const yes = process.argv.includes('--yes') || process.argv.includes('-y');
+
   log('');
   log(`${C.bold}${C.cyan}  ╔══════════════════════════════════╗${C.reset}`);
   log(`${C.bold}${C.cyan}  ║     Beads Village Setup Wizard   ║${C.reset}`);
@@ -125,48 +179,33 @@ async function main() {
   log('');
 
   // ── Prerequisites ──
-  if (!commandExists('git')) {
+  if (!findExecutable('git')) {
     err('git is not installed. Please install git first.');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
   ok('git found');
 
-  const rl = createRL();
+  const p = createPrompter();
 
   try {
     // ── Backend (br / beads_rust) ──
     const backend = 'br';
-    const cargoCmd = 'cargo install --git https://github.com/Dicklesworthstone/beads_rust.git';
-    const curlCmd = 'curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh" | bash';
-
     log('');
-    if (commandExists(backend)) {
+    if (findExecutable(backend)) {
       ok('br already installed');
     } else {
-      info('Installing br...');
-      const result = !isWindows && run(curlCmd);
-      if (!result && commandExists('cargo')) {
-        if (!isWindows) info('curl install failed, trying cargo...');
-        run(cargoCmd);
-      } else if (!result) {
-        warn('Auto-install failed. Install manually:');
-        if (!isWindows) log(`    ${curlCmd}`);
-        log('    Install Rust from https://rustup.rs then run:');
-        log(`    ${cargoCmd}`);
-      }
-      if (commandExists(backend)) {
-        ok('br installed successfully');
-      }
+      await installBackend(p, yes);
     }
 
     // ── IDE ──
-    const ide = await askChoice(rl, 'Which IDE to configure?', [
+    const ide = await askChoice(p, 'Which IDE to configure?', [
       { label: 'Claude Code', desc: 'Config via .mcp.json or global settings', value: 'claude-code' },
       { label: 'OpenCode',    desc: 'Config via ~/.config/opencode/config.json', value: 'opencode' },
     ], 0);
 
     // ── Scope ──
-    const scope = await askChoice(rl, 'Install scope?', [
+    const scope = await askChoice(p, 'Install scope?', [
       { label: 'Project', desc: `Use current directory: ${process.cwd()}`, value: 'project' },
       { label: 'Global',  desc: 'Available in all projects', value: 'global' },
     ], 0);
@@ -180,7 +219,7 @@ async function main() {
     // ── Write IDE config ──
     const mcpEntry = {
       command: 'npx',
-      args: ['-y', 'beads-village'],
+      args: ['-y', NPX_PACKAGE],
       env: { BEADS_AGENT: defaultAgent },
     };
 
@@ -188,39 +227,48 @@ async function main() {
       mcpEntry.env.BEADS_WS = absWorkspace;
     }
 
+    const writeConfig = async (file, patch) => {
+      if (!(await confirm(p, yes, `Update ${file}? (a backup is kept)`, true))) {
+        warn(`Skipped ${file}`);
+        showSnippet(patch);
+        return;
+      }
+      let r;
+      try {
+        r = mergeJsonFile(file, patch);
+      } catch (e) {
+        if (e instanceof ConfigError) showSnippet(patch);
+        throw e;
+      }
+      if (!r.changed) ok(`${r.path} already up to date`);
+      else ok(`Config → ${r.path}${r.backup ? ` (backup: ${r.backup})` : ''}`);
+    };
+
     if (ide === 'claude-code') {
-      // Prefer `claude mcp add` CLI (registers properly) over writing JSON
       const claudeScope = scope === 'project' ? 'project' : 'user';
-      const envArgs = Object.entries(mcpEntry.env || {})
-        .map(([k, v]) => `-e ${k}=${v}`)
-        .join(' ');
+      const claude = findExecutable('claude');
+      const envArgs = [];
+      for (const [k, v] of Object.entries(mcpEntry.env)) envArgs.push('-e', `${k}=${v}`);
+      let registered = false;
 
-      if (commandExists('claude')) {
+      if (claude && !needsShell(claude)) {
         // Remove existing entry first (ignore errors if not present)
-        run(`claude mcp remove beads-village -s ${claudeScope}`, { stdio: 'pipe' });
-
-        const addCmd = `claude mcp add ${envArgs} -s ${claudeScope} beads-village -- npx -y beads-village`;
-        const addResult = run(addCmd, { stdio: 'pipe' });
-        if (addResult !== null) {
-          ok(`Claude Code MCP registered (scope: ${claudeScope})`);
-        } else {
-          warn('claude mcp add failed — falling back to JSON config');
-          _writeMcpJson();
-        }
-      } else {
-        // claude CLI not on PATH — write JSON directly
-        _writeMcpJson();
+        runOk(claude, ['mcp', 'remove', 'beads-village', '-s', claudeScope], { cwd: absWorkspace });
+        registered = runOk(claude,
+          ['mcp', 'add', ...envArgs, '-s', claudeScope, 'beads-village', '--', 'npx', '-y', NPX_PACKAGE],
+          { cwd: absWorkspace });
+        if (registered) ok(`Claude Code MCP registered (scope: ${claudeScope})`);
+        else warn('claude mcp add failed');
       }
 
-      function _writeMcpJson() {
+      if (!registered) {
         if (scope === 'project') {
-          const mcpPath = path.join(absWorkspace, '.mcp.json');
-          mergeJSON(mcpPath, { mcpServers: { 'beads-village': mcpEntry } });
-          ok(`Claude Code config → ${mcpPath}`);
+          await writeConfig(path.join(absWorkspace, '.mcp.json'), { mcpServers: { 'beads-village': mcpEntry } });
         } else {
-          const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
-          mergeJSON(settingsPath, { mcpServers: { 'beads-village': mcpEntry } });
-          ok(`Claude Code global config → ${settingsPath}`);
+          // ~/.claude/settings.json is not read for MCP servers; ~/.claude.json is owned by Claude Code.
+          warn('Could not register the global server with the claude CLI. Run this yourself:');
+          const quoted = envArgs.map((a) => (a === '-e' ? a : `'${a}'`)).join(' ');
+          log(`    claude mcp add ${quoted} -s user beads-village -- npx -y ${NPX_PACKAGE}`);
         }
       }
     } else {
@@ -228,11 +276,10 @@ async function main() {
       const configPath = path.join(os.homedir(), '.config', 'opencode', 'config.json');
       const ocEntry = {
         type: 'local',
-        command: ['npx', '-y', 'beads-village'],
+        command: ['npx', '-y', NPX_PACKAGE],
         environment: mcpEntry.env || {},
       };
-      mergeJSON(configPath, { mcp: { 'beads-village': ocEntry } });
-      ok(`OpenCode config → ${configPath}`);
+      await writeConfig(configPath, { mcp: { 'beads-village': ocEntry } });
     }
 
     // ── Install skill ──
@@ -247,42 +294,51 @@ async function main() {
 
     if (fs.existsSync(skillSrc)) {
       for (const dest of skillDests) {
-        copyDirSync(skillSrc, dest);
-        ok(`Workflow skill → ${dest}`);
+        if (isSymlink(dest)) {
+          warn(`${dest} is a symlink — not touching it`);
+        } else if (await confirm(p, yes, `Install workflow skill to ${dest}${fs.existsSync(dest) ? ' (overwrites files with the same name)' : ''}?`, true)) {
+          copyDirSync(skillSrc, dest);
+          ok(`Workflow skill → ${dest}`);
+        }
       }
     } else {
       warn('Skill files not found in package — skipping skill install');
     }
 
-    // ── Install Python dependencies ──
+    // ── Optional Python dependency (dashboard only) ──
     log('');
-    info('Installing Python dependencies...');
-    const pythonCmd = isWindows
-      ? (['python', 'python3', 'py'].find(c => commandExists(c)))
-      : (['python3', 'python'].find(c => commandExists(c)));
-
-    if (pythonCmd) {
-      const pipResult = run(`${pythonCmd} -m pip install --quiet textual>=0.40.0`, { stdio: 'pipe' });
-      if (pipResult !== null) {
-        ok('Python dependencies installed (textual)');
-      } else {
-        warn('Could not install Python deps automatically. Run manually if needed:');
-        log(`    ${pythonCmd} -m pip install textual`);
-      }
+    const python = findPython({ cwd: os.tmpdir() });
+    if (!python) {
+      warn(`Python 3.10+ not found — install it, then: python3 -m pip install '${TEXTUAL_SPEC}'`);
     } else {
-      warn('Python not found — install Python 3.10+ and run: pip install textual');
+      const pipArgs = ['-I', '-m', 'pip', 'install', '--quiet', TEXTUAL_SPEC];
+      info(`Optional dashboard dependency (village_tui). Would run: ${python.exe} ${pipArgs.map((a) => (/[<>]/.test(a) ? `'${a}'` : a)).join(' ')}`);
+      if (await confirm(p, yes, 'Install textual with pip now?', yes)) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beads-village-pip-'));
+        try {
+          if (runOk(python.exe, pipArgs, { cwd: dir })) ok('Python dependency installed (textual)');
+          else warn(`Could not install textual. Run manually if needed: python3 -m pip install '${TEXTUAL_SPEC}'`);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
     }
 
     // ── Init workspace (project scope only) ──
     if (scope === 'project') {
       const beadsDir = path.join(absWorkspace, '.beads');
+      const brExe = findExecutable(backend);
       if (!fs.existsSync(beadsDir)) {
-        info(`Initializing workspace with ${backend}...`);
-        run(`${backend} init`, { cwd: absWorkspace });
-        if (fs.existsSync(beadsDir)) {
-          ok('Workspace initialized');
+        if (!brExe) {
+          warn(`${backend} is not installed — run "${backend} init" in your project once it is`);
         } else {
-          warn(`${backend} init did not create .beads/ — run "${backend} init" manually in your project`);
+          info(`Initializing workspace with ${backend}...`);
+          runArgv(brExe, ['init'], { cwd: absWorkspace, stdio: 'inherit' });
+          if (fs.existsSync(beadsDir)) {
+            ok('Workspace initialized');
+          } else {
+            warn(`${backend} init did not create .beads/ — run "${backend} init" manually in your project`);
+          }
         }
       } else {
         ok('.beads/ already exists — skipping init');
@@ -300,17 +356,28 @@ async function main() {
     log(`  ${C.bold}Backend:${C.reset}   ${backend}`);
     log(`  ${C.bold}IDE:${C.reset}       ${ide}`);
     log(`  ${C.bold}Scope:${C.reset}     ${scope}${scope === 'project' ? ` (${absWorkspace})` : ''}`);
+    log(`  ${C.bold}Server:${C.reset}    ${NPX_PACKAGE} (pinned; re-run --setup to upgrade)`);
     log(`  ${C.bold}Skill:${C.reset}     ${skillDests[0]}`);
     log('');
     log(`  ${C.dim}Next: Restart your IDE to activate beads-village MCP server.${C.reset}`);
     log('');
-
   } finally {
-    rl.close();
+    p.close();
   }
 }
 
-main().catch(e => {
-  err(e.message);
-  process.exit(1);
-});
+function main() {
+  return run().catch((e) => {
+    if (e instanceof ConfigError) {
+      err(`${e.message}`);
+      log('  The config file was not changed. Fix it (or move it away) and run setup again.');
+    } else {
+      err(e.message);
+    }
+    process.exit(1);
+  });
+}
+
+module.exports = { main, NPX_PACKAGE, TEXTUAL_SPEC };
+
+if (require.main === module) main();
