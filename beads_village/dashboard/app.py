@@ -5,7 +5,10 @@ Flow: Teams -> Agents -> Tasks -> Task Detail
 """
 import asyncio
 import json
+import math
+import re
 import subprocess
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import Header, Footer, Static, Label, Rule, Button
@@ -16,7 +19,92 @@ from textual.reactive import reactive
 from pathlib import Path
 import os
 
+from .. import safety
 from .watcher import DashboardWatcher
+
+
+# ============================================================================
+# Agent-controlled text
+# ============================================================================
+# Roles, ids, titles, subjects, senders and descriptions come from agents and
+# from files in the repo. They are shown as LITERAL text: never parsed as
+# Textual markup (a stray "[/x]" raises MarkupError and kills the app, and
+# "[@click=...]" makes a link) and never with terminal control codes. Build
+# every widget text that contains such a value with show(...)/lit(...), which
+# produce a rich Text, not a markup string.
+
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_WS = re.compile(r"[\t\n]+")
+
+
+def clean(value, max_len: int = 200, multiline: bool = False) -> str:
+    """Any value -> safe display text. Scalars only (a list or dict shows as empty),
+    control characters removed, one line unless `multiline`, cut to `max_len`."""
+    if value is None or not isinstance(value, (str, int, float, bool)):
+        return ""
+    text = _CONTROL.sub("", str(value))
+    if not multiline:
+        text = _WS.sub(" ", text)
+    return text[:max_len]
+
+
+def lit(value, style: str = "", max_len: int = 200, multiline: bool = False):
+    """A (text, style) part for show(): `value` is shown literally."""
+    return (clean(value, max_len, multiline), style)
+
+
+def show(*parts) -> Text:
+    """Text from literal strings and lit(...) parts. Never parses markup."""
+    return Text.assemble(*parts)
+
+
+def as_int(value, default: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return int(value)
+
+
+def as_priority(value) -> int:
+    p = as_int(value, 2)
+    return p if 0 <= p <= 4 else 2
+
+
+def issue_id_or_none(value):
+    """A valid br issue id, or None. The only way text from a message may reach `br`."""
+    try:
+        return safety.validate_issue_id(value)
+    except safety.SafetyError:
+        return None
+
+
+def task_id_from_subject(subject):
+    """`done:<id>` -> a validated id; anything else (or a bad id) -> None."""
+    if isinstance(subject, str) and subject.startswith("done:"):
+        return issue_id_or_none(subject[5:].strip())
+    return None
+
+_IMPORTANCE = ("low", "normal", "high")
+_IMPORTANCE_STYLE = {"low": "dim", "normal": "", "high": "bold red"}
+_STATUS_STYLE = {"open": "green", "in_progress": "yellow", "blocked": "red", "closed": "bright_black"}
+_MAX_LEGACY_FILES = 200
+_MAX_LEGACY_BYTES = 64 * 1024
+
+
+def normalize_message(msg) -> dict:
+    """A legacy .mail/*.json dict -> display fields, all strings, importance from a fixed set.
+    The sender here is a claim in a repo file: it is shown, never used to build identity."""
+    if not isinstance(msg, dict):
+        msg = {}
+    imp = msg.get("importance", msg.get("imp"))
+    return {
+        "s": clean(msg.get("s", msg.get("subject")), 500),
+        "b": clean(msg.get("b", msg.get("body")), 2000, multiline=True),
+        "f": clean(msg.get("f", msg.get("from")), 100),
+        "ts": clean(msg.get("ts"), 40),
+        "thread": clean(msg.get("thread"), 128),
+        "ws": clean(msg.get("ws"), 1024),
+        "imp": imp if imp in _IMPORTANCE else "normal",
+    }
 
 
 # ============================================================================
@@ -37,9 +125,9 @@ class TeamCard(Static):
     def __init__(self, team_name: str, team_data: dict, **kwargs) -> None:
         self.team_name = team_name
         self.team_data = team_data
-        active = team_data.get('active', 0)
-        total = team_data.get('total', 0)
-        super().__init__(f"📋 [b]{team_name}[/b]\n   {active}/{total} online", **kwargs)
+        active = as_int(team_data.get('active', 0))
+        total = as_int(team_data.get('total', 0))
+        super().__init__(show("📋 ", lit(team_name, "bold"), f"\n   {active}/{total} online"), **kwargs)
     
     def on_click(self) -> None:
         self.post_message(self.Selected(self.team_name, self.team_data))
@@ -64,14 +152,18 @@ class AgentCard(Static):
         self.agent_data = agent_data
         
         status = agent_data.get('status', 'offline')
-        status_icon = {'online': '🟢', 'working': '🟡', 'offline': '⚫'}.get(status, '⚫')
-        role = agent_data.get('role', '')
-        role_str = f" [{role}]" if role else ""
-        leader = " ⭐" if agent_data.get('is_leader') else ""
-        current = agent_data.get('current_task', '')
-        task_str = f"\n   → {current}" if current else ""
+        status_icon = {'online': '🟢', 'working': '🟡', 'offline': '⚫'}.get(status, '⚫') if isinstance(status, str) else '⚫'
+        role = clean(agent_data.get('role'), 32)
+        leader = " ⭐" if agent_data.get('is_leader') is True else ""
+        current = clean(agent_data.get('current_task'), 64)
         
-        super().__init__(f"{status_icon} [b]{agent_id}[/b]{role_str}{leader}{task_str}", **kwargs)
+        parts = [f"{status_icon} ", lit(agent_id, "bold")]
+        if role:
+            parts += [" [", lit(role, max_len=32), "]"]
+        parts.append(leader)
+        if current:
+            parts += ["\n   → ", lit(current, max_len=64)]
+        super().__init__(show(*parts), **kwargs)
     
     def on_click(self) -> None:
         self.post_message(self.Selected(self.agent_id, self.agent_data))
@@ -95,11 +187,10 @@ class TaskCard(Static):
         self.task_id = task_id
         self.task_data = task_data
         # Display content
-        title = task_data.get('title', 'No title')[:35]
-        priority = task_data.get('priority', 2)
+        title = clean(task_data.get('title', 'No title'), 35)
         priority_icons = {0: '🔴', 1: '🟠', 2: '🟡', 3: '🟢', 4: '⚪'}
-        p_icon = priority_icons.get(priority, '⚪')
-        super().__init__(f"{p_icon} [b]{task_id}[/b]\n{title}", **kwargs)
+        p_icon = priority_icons.get(as_priority(task_data.get('priority', 2)), '⚪')
+        super().__init__(show(f"{p_icon} ", lit(task_id, "bold", 64), "\n", title), **kwargs)
     
     def on_click(self) -> None:
         """Handle click event"""
@@ -162,68 +253,68 @@ class TaskDetailWidget(Vertical):
     def compose(self) -> ComposeResult:
         task = self.task_data
         
-        # Status colors
-        status_colors = {
-            'open': '$success',
-            'in_progress': '$warning', 
-            'blocked': '$error',
-            'closed': '$text-muted'
-        }
         status = task.get('status', 'open')
-        status_color = status_colors.get(status, '$text')
+        status_style = _STATUS_STYLE.get(status, "") if isinstance(status, str) else ""
         
         priority_names = {0: 'Critical', 1: 'High', 2: 'Normal', 3: 'Low', 4: 'Backlog'}
-        priority = priority_names.get(task.get('priority', 2), 'Unknown')
+        priority = priority_names.get(as_priority(task.get('priority', 2)), 'Unknown')
         
         yield Button("← Back to Board", id="back-to-board", variant="default")
         
         with ScrollableContainer(id="task-detail-scroll"):
-            yield Label(f"📋 Task: {self.task_id}", id="inline-task-header")
+            yield Label(show("📋 Task: ", lit(self.task_id, max_len=64)), id="inline-task-header")
             yield Rule()
             
             # Title
-            yield Static(f"[b]Title:[/b] {task.get('title', 'N/A')}", classes="detail-section")
+            yield Static(show(("Title:", "bold"), " ", lit(task.get('title', 'N/A'), max_len=500)), classes="detail-section")
             
             # Status & Priority
-            yield Static(f"[b]Status:[/b] [{status_color}]{status}[/] | [b]Priority:[/b] {priority}", classes="detail-section")
+            yield Static(
+                show(("Status:", "bold"), " ", lit(status, status_style, 40), " | ", ("Priority:", "bold"), f" {priority}"),
+                classes="detail-section",
+            )
             
             # Assignee - get from task data or from activity (who done it)
             assignee = task.get('assignee', task.get('assigned_to', None))
             if not assignee and self.activity:
                 # Find who completed THIS specific task from done messages
                 for act in self.activity:
+                    if not isinstance(act, dict):
+                        continue
                     subj = act.get('s', act.get('subject', ''))
                     if subj == f'done:{self.task_id}':
                         assignee = act.get('f', act.get('from', None))
                         break
-            assignee_display = assignee if assignee else '[dim]Unassigned[/]'
+            assignee_part = lit(assignee, max_len=100) if clean(assignee) else ("Unassigned", "dim")
             # Use appropriate label based on status
             label = "Completed by" if status == 'closed' else "Assignee"
-            yield Static(f"[b]{label}:[/b] {assignee_display}", classes="detail-section")
+            yield Static(show((f"{label}:", "bold"), " ", assignee_part), classes="detail-section")
             
             # Type
             issue_type = task.get('issue_type', task.get('type', 'task'))
-            yield Static(f"[b]Type:[/b] {issue_type}", classes="detail-section")
+            yield Static(show(("Type:", "bold"), " ", lit(issue_type, max_len=40)), classes="detail-section")
             
             # Dates
-            created = task.get('created_at', 'N/A')[:19] if task.get('created_at') else 'N/A'
-            updated = task.get('updated_at', 'N/A')[:19] if task.get('updated_at') else 'N/A'
-            yield Static(f"[b]Created:[/b] {created}\n[b]Updated:[/b] {updated}", classes="detail-section")
+            created = clean(task.get('created_at'), 19) or 'N/A'
+            updated = clean(task.get('updated_at'), 19) or 'N/A'
+            yield Static(show(("Created:", "bold"), f" {created}\n", ("Updated:", "bold"), f" {updated}"), classes="detail-section")
             
             # Description
-            desc = task.get('description', 'No description')
-            yield Static(f"[b]Description:[/b]\n{desc}", classes="detail-section")
+            desc = clean(task.get('description') or 'No description', 5000, multiline=True)
+            yield Static(show(("Description:", "bold"), "\n", desc), classes="detail-section")
             
             yield Rule()
             yield Label("🔔 Agent Activity", id="activity-section-header")
             
-            if self.activity:
-                for act in self.activity[:10]:
-                    agent = act.get('f', 'unknown')
-                    body = act.get('b', act.get('body', 'No message'))
-                    ts = act.get('ts', '')[:19] if act.get('ts') else ''
+            shown = [a for a in (self.activity or []) if isinstance(a, dict)]
+            if shown:
+                for act in shown[:10]:
                     yield Static(
-                        f"[dim]{ts}[/]\n[b]{agent}:[/b] {body}",
+                        show(
+                            (clean(act.get('ts'), 19), "dim"), "\n",
+                            lit(act.get('f', 'unknown'), "bold", 100), ": ",
+                            lit(act.get('b', act.get('body', 'No message')), max_len=2000, multiline=True),
+                        ),
                         classes="activity-item"
                     )
             else:
@@ -284,7 +375,7 @@ class TasksBoardWidget(Static):
         
         # Update title
         title = self.query_one("#board-title", Label)
-        title.update(f"📋 Task: {task_id}")
+        title.update(show("📋 Task: ", lit(task_id, max_len=64)))
     
     def show_board(self) -> None:
         """Switch back to board view"""
@@ -669,31 +760,47 @@ class BeadsVillageDashboard(App):
         await self.load_recipes("default")
     
     def _load_all_messages(self) -> list:
-        """Load all .mail messages once (for caching)"""
+        """Legacy .mail/*.json messages, for display only (cached for all loaders).
+
+        The files are repo files: read with a size cap and never through a
+        symlink, and every field is normalized to a display string. Nothing
+        here proves who sent a message, so nothing derived from it (agents,
+        leaders, teams) is trusted; those come from the registry."""
         messages = []
         mail_dir = Path(self.workspace) / '.mail'
-        if not mail_dir.exists():
+        try:
+            with os.scandir(mail_dir) as it:
+                names = sorted(
+                    (e.name for e in it
+                     if e.name.endswith('.json') and not e.name.startswith('.')
+                     and e.is_file(follow_symlinks=False)),
+                    reverse=True,
+                )[:_MAX_LEGACY_FILES]
+        except OSError:
             return messages
-        
-        for msg_file in sorted(mail_dir.glob('*.json'), reverse=True)[:200]:
-            try:
-                with open(msg_file, 'r') as f:
-                    msg = json.load(f)
-                    messages.append(msg)
-            except Exception:
-                pass
+
+        for name in names:
+            data = safety.load_json_dict(str(mail_dir / name), _MAX_LEGACY_BYTES)
+            if data is not None:
+                messages.append(normalize_message(data))
         return messages
     
     async def load_teams(self) -> None:
-        """Load teams from agent registry AND .mail messages (stateless)"""
+        """Load teams and agents from the agent registry.
+
+        Only the registry decides who an agent is, whether it is online and
+        whether it leads. Entries of the old tracked <ws>/.beads-village/agents.json
+        are added for display when the registry has no entry for that agent;
+        they are always shown offline."""
         try:
             teams = {}
             
-            # Method 1: Try agent registry first
             try:
                 from beads_village.agent_registry import get_registry
                 registry = get_registry(self.workspace)
-                all_agents = registry.get_all_agents()
+                all_agents = registry.all_agents()
+                known = {(a.team, a.agent_id) for a in all_agents}
+                all_agents += [a for a in registry.legacy_agents() if (a.team, a.agent_id) not in known]
                 self.all_agents = all_agents
                 
                 for agent in all_agents:
@@ -706,67 +813,6 @@ class BeadsVillageDashboard(App):
                         teams[team]['active'] += 1
             except Exception:
                 self.all_agents = []
-            
-            # Method 2: Also scan cached .mail for join messages (stateless fallback)
-            import re
-            agents_from_mail = {}  # agent_id -> {team, role, is_leader, last_seen}
-            
-            for msg in getattr(self, '_cached_messages', []):
-                subj = msg.get('s', msg.get('subject', ''))
-                if subj == 'join':
-                    body = msg.get('b', msg.get('body', ''))
-                    sender = msg.get('f', msg.get('from', ''))
-                    ts = msg.get('ts', '')
-                    
-                    # Parse: "Agent xxx (role=be) [LEADER] joined workspace yyy"
-                    if sender and sender not in agents_from_mail:
-                        is_leader = '[LEADER]' in body
-                        role = None
-                        team = 'default'
-                        
-                        # Extract role using regex
-                        role_match = re.search(r'\(role=(\w+)\)', body)
-                        if role_match:
-                            role = role_match.group(1)
-                        
-                        # Extract team from thread
-                        thread = msg.get('thread', '')
-                        if thread:
-                            team = thread.split('-')[0] if '-' in thread else thread
-                        
-                        agents_from_mail[sender] = {
-                            'agent_id': sender,
-                            'team': team,
-                            'role': role,
-                            'is_leader': is_leader,
-                            'last_seen': ts,
-                            'current_task': msg.get('issue', None),
-                            'status': 'offline'
-                        }
-                
-            # Merge mail-based agents into teams
-            for agent_id, agent_data in agents_from_mail.items():
-                team = agent_data['team']
-                if team not in teams:
-                    teams[team] = {'active': 0, 'total': 0, 'agents': []}
-                
-                # Check if already in teams from registry
-                existing_ids = [a.agent_id if hasattr(a, 'agent_id') else a.get('agent_id') 
-                               for a in teams[team].get('agents', [])]
-                if agent_id not in existing_ids:
-                    # Create a simple object-like dict
-                    from types import SimpleNamespace
-                    agent_obj = SimpleNamespace(
-                        agent_id=agent_id,
-                        team=team,
-                        role=agent_data.get('role'),
-                        is_leader=agent_data.get('is_leader', False),
-                        current_task=agent_data.get('current_task'),
-                        status='offline',
-                        is_online=False
-                    )
-                    teams[team]['total'] += 1
-                    teams[team]['agents'].append(agent_obj)
             
             self.all_teams = teams
             
@@ -786,7 +832,7 @@ class BeadsVillageDashboard(App):
         except Exception as e:
             container = self.query_one("#teams-list", ScrollableContainer)
             container.remove_children()
-            container.mount(Static(f"Error: {e}"))
+            container.mount(Static(show("Error: ", lit(e))))
     
     async def load_agents(self) -> None:
         """Load agents filtered by selected team"""
@@ -799,7 +845,7 @@ class BeadsVillageDashboard(App):
                 header.update("[dim]← Select a team first[/]")
                 return
             
-            header.update(f"[b]Team: {self.selected_team}[/]")
+            header.update(show(("Team: ", "bold"), lit(self.selected_team, "bold", 64)))
             
             # Get agents for selected team
             team_data = self.all_teams.get(self.selected_team, {})
@@ -825,7 +871,7 @@ class BeadsVillageDashboard(App):
         except Exception as e:
             container = self.query_one("#agents-list", ScrollableContainer)
             container.remove_children()
-            container.mount(Static(f"Error: {e}"))
+            container.mount(Static(show("Error: ", lit(e))))
     
     async def load_agent_tasks(self) -> None:
         """Load tasks completed by selected agent"""
@@ -838,7 +884,7 @@ class BeadsVillageDashboard(App):
                 header.update("[dim]← Select an agent to see their tasks[/]")
                 return
             
-            header.update(f"[b]Tasks by: {self.selected_agent}[/]")
+            header.update(show(("Tasks by: ", "bold"), lit(self.selected_agent, "bold", 64)))
             
             task_ids = set()
             
@@ -851,29 +897,17 @@ class BeadsVillageDashboard(App):
             activity = self.get_agent_activity(self.selected_agent)
             
             for msg in activity:
-                subj = msg.get('s', msg.get('subject', ''))
-                if subj.startswith('done:'):
-                    task_id = subj.replace('done:', '').strip()
+                task_id = task_id_from_subject(msg.get('s'))
+                if task_id:
                     task_ids.add(task_id)
-            
-            # 3. Also check all done messages to find any referencing this agent
-            all_done_tasks = self.get_all_done_tasks()
             
             if not task_ids:
                 container.mount(Static("[dim]No tasks found for this agent[/]"))
                 return
             
             # Get task details for each task ID
-            for task_id in list(task_ids)[:10]:  # Limit to 10
-                # Try to get workspace from done message for this task
-                task_workspace = None
-                for msg in activity:
-                    subj = msg.get('s', msg.get('subject', ''))
-                    if subj == f'done:{task_id}':
-                        task_workspace = msg.get('ws', None)
-                        break
-                
-                task_data = self.get_task_by_id(task_id, workspace=task_workspace)
+            for task_id in sorted(task_ids)[:10]:  # Limit to 10
+                task_data = self.get_task_by_id(task_id)
                 if task_data:
                     card = TaskCard(task_id, task_data, classes="task-card")
                     container.mount(card)
@@ -886,46 +920,53 @@ class BeadsVillageDashboard(App):
         except Exception as e:
             container = self.query_one("#agent-tasks-list", ScrollableContainer)
             container.remove_children()
-            container.mount(Static(f"Error: {e}"))
+            container.mount(Static(show("Error: ", lit(e))))
     
     def get_all_done_tasks(self) -> set:
-        """Get all task IDs from done messages (uses cached messages)"""
+        """Valid task ids named by `done:<id>` messages (uses cached messages)"""
         task_ids = set()
         
         for msg in getattr(self, '_cached_messages', []):
-            subj = msg.get('s', msg.get('subject', ''))
-            if subj.startswith('done:'):
-                task_id = subj.replace('done:', '').strip()
+            task_id = task_id_from_subject(msg.get('s'))
+            if task_id:
                 task_ids.add(task_id)
         
         return task_ids
     
     def get_agent_activity(self, agent_id: str) -> list:
-        """Get all messages from a specific agent (uses cached messages)"""
+        """Messages whose sender field is exactly `agent_id` (uses cached messages).
+        The sender is a claim in a repo file, so this is display, not proof."""
         activity = []
         
         for msg in getattr(self, '_cached_messages', []):
-            sender = msg.get('f', msg.get('from', ''))
-            if agent_id in sender:
+            if msg.get('f') == agent_id:
                 activity.append(msg)
         
         return activity[:50]  # Return last 50 activities
     
-    def get_task_by_id(self, task_id: str, workspace: str = None) -> dict:
-        """Get task details by ID using br show"""
+    def get_task_by_id(self, task_id, workspace: str = None) -> dict:
+        """Get task details by ID using br show.
+
+        `task_id` may come from message text, so it must be a valid issue id
+        (else br is not run) and goes after `--`, so it can never be a flag.
+        The working directory is always the workspace this dashboard was
+        started with; `workspace` is accepted for old callers and ignored,
+        because a message must not choose where `br` runs."""
+        tid = issue_id_or_none(task_id)
+        if tid is None:
+            return None
         try:
-            cwd = workspace or self.workspace
             result = subprocess.run(
-                ['br', 'show', task_id, '--json'],
+                ['br', 'show', '--json', '--', tid],
                 capture_output=True,
                 text=True,
-                cwd=cwd,
+                cwd=self.workspace,
                 timeout=5
             )
             if result.returncode == 0:
                 data = json.loads(result.stdout)
                 # br show returns a list, get first item
-                if isinstance(data, list) and len(data) > 0:
+                if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
                     return data[0]
                 elif isinstance(data, dict):
                     return data
@@ -982,7 +1023,11 @@ class BeadsVillageDashboard(App):
             }
             
             for task in tasks:
+                if not isinstance(task, dict):
+                    continue
                 status = task.get('status', 'open')
+                if not isinstance(status, str):
+                    status = 'open'
                 # Normalize status variations
                 if status in ('in-progress', 'in_progress', 'inprogress'):
                     status = 'in_progress'
@@ -998,6 +1043,8 @@ class BeadsVillageDashboard(App):
                     container.remove_children()
                     
                     for task in tasks_list[:10]:  # Limit to 10 per column
+                        if not isinstance(task, dict):
+                            continue
                         task_id = task.get('id', '?')
                         card = TaskCard(task_id, task, classes="task-card")
                         container.mount(card)
@@ -1014,12 +1061,13 @@ class BeadsVillageDashboard(App):
         """Get activity/done messages related to a task (uses cached messages)"""
         activity = []
         
+        task_id = clean(task_id, 64)
         for msg in getattr(self, '_cached_messages', []):
-            subject = msg.get('s', msg.get('subject', ''))
-            body = msg.get('b', msg.get('body', ''))
+            subject = msg.get('s', '')
+            body = msg.get('b', '')
             
             # Match "done:task-id" pattern or task_id in body
-            if f'done:{task_id}' in subject or task_id in body or task_id in subject:
+            if task_id and (f'done:{task_id}' in subject or task_id in body or task_id in subject):
                 activity.append(msg)
         
         return activity[:20]  # Return last 20 activities
@@ -1054,32 +1102,30 @@ class BeadsVillageDashboard(App):
             content = []
             now = datetime.now().timestamp()
             
-            for lock_file in locks_dir.glob('*.json'):
-                try:
-                    with open(lock_file, 'r') as f:
-                        lock = json.load(f)
-                    
-                    path = lock.get('path', lock_file.stem)
-                    agent = lock.get('agent', 'unknown')
-                    expires = lock.get('expires', 0)
-                    
-                    ttl = int(expires - now)
-                    if ttl < 0:
-                        continue  # Expired
-                    
-                    ttl_class = 'lock-warning' if ttl < 60 else 'lock-ok'
-                    content.append(f"[{ttl_class}]• {Path(path).name}[/]\n  └─ {agent} ({ttl}s)")
-                except Exception:
-                    pass
+            for lock_file in sorted(locks_dir.glob('*.json'))[:200]:
+                lock = safety.load_json_dict(str(lock_file), _MAX_LEGACY_BYTES)
+                if lock is None:
+                    continue
+                expires = lock.get('expires', 0)
+                if isinstance(expires, bool) or not isinstance(expires, (int, float)) or not math.isfinite(expires):
+                    continue
+                ttl = int(max(min(expires - now, 10**9), -1))
+                if ttl < 0:
+                    continue  # Expired
+                
+                path = clean(lock.get('path', lock_file.stem), 300)
+                agent = lock.get('agent', 'unknown')
+                style = 'red' if ttl < 60 else 'green'
+                content.append(show((f"• {clean(Path(path).name, 100)}", style), "\n  └─ ", lit(agent, max_len=100), f" ({ttl}s)"))
             
             if not content:
-                content = ["No active locks"]
+                content = [show("No active locks")]
             
             widget = self.query_one("#locks-content", Static)
-            widget.update("\n".join(content))
+            widget.update(Text("\n").join(content))
         except Exception as e:
             widget = self.query_one("#locks-content", Static)
-            widget.update(f"Error: {e}")
+            widget.update(show("Error: ", lit(e)))
     
     async def load_messages(self) -> None:
         """Load recent messages (uses cached messages)"""
@@ -1089,18 +1135,16 @@ class BeadsVillageDashboard(App):
             # Update messages list (now a Static inside MessagesWidget)
             content_lines = []
             for msg in messages:
-                importance = msg.get('importance', msg.get('imp', 'normal'))
-                importance_class = f"message-{importance}"
-                # Handle both old format (subject) and new format (s)
-                subj = msg.get('subject', msg.get('s', 'No subject'))[:40]
-                sender = msg.get('from', msg.get('f', 'unknown'))
-                content_lines.append(f"[{importance_class}][b]{subj}[/b][/]\nFrom: {sender}\n")
+                style = _IMPORTANCE_STYLE.get(msg.get('imp'), "")
+                subj = clean(msg.get('s'), 40) or 'No subject'
+                sender = clean(msg.get('f'), 100) or 'unknown'
+                content_lines.append(show((subj, f"bold {style}".strip()), "\nFrom: ", lit(sender, max_len=100), "\n"))
             
             if not content_lines:
-                content_lines = ["No messages"]
+                content_lines = [show("No messages")]
             
             widget = self.query_one("#messages-list", Static)
-            widget.update("\n".join(content_lines))
+            widget.update(Text("\n").join(content_lines))
                 
         except Exception as e:
             pass
@@ -1122,52 +1166,59 @@ class BeadsVillageDashboard(App):
                 insights = bv.get_insights()
                 
                 if insights.get("error"):
-                    widget.update(f"[error]Error: {insights['error']}[/]")
+                    widget.update(show(("Error: ", "red"), lit(insights["error"], "red", 300)))
                     return
+                
+                def rows(*keys):
+                    for k in keys:
+                        v = insights.get(k)
+                        if isinstance(v, list):
+                            return [x for x in v if isinstance(x, dict)]
+                    return []
                 
                 content = []
                 
                 # Bottlenecks - bv returns "Bottlenecks" with capital B
-                bottlenecks = insights.get("Bottlenecks", insights.get("bottlenecks", []))
+                bottlenecks = rows("Bottlenecks", "bottlenecks")
                 if bottlenecks:
-                    content.append("[b]🚧 Bottlenecks[/]")
+                    content.append(show(("🚧 Bottlenecks", "bold")))
                     for b in bottlenecks[:3]:
-                        bid = b.get('ID', b.get('id', ''))[:15]
-                        content.append(f"  • {bid}")
+                        content.append(show("  • ", lit(b.get('ID', b.get('id', '')), max_len=64)[0][:15]))
                 
                 # Keystones - bv returns "Keystones" with capital K
-                keystones = insights.get("Keystones", insights.get("keystones", []))
+                keystones = rows("Keystones", "keystones")
                 if keystones:
-                    content.append("[b]🔑 Keystones[/]")
+                    content.append(show(("🔑 Keystones", "bold")))
                     for k in keystones[:3]:
-                        kid = k.get('ID', k.get('id', ''))[-8:]  # Show last 8 chars (unique part)
-                        content.append(f"  • ...{kid}")
+                        kid = clean(k.get('ID', k.get('id', '')), 64)[-8:]  # Show last 8 chars (unique part)
+                        content.append(show("  • ...", kid))
                 
                 # Influencers (PageRank) - bv returns "Influencers"
-                influencers = insights.get("Influencers", insights.get("pagerank", []))
+                influencers = rows("Influencers", "pagerank")
                 if influencers:
-                    content.append("[b]📈 Top Influencers[/]")
+                    content.append(show(("📈 Top Influencers", "bold")))
                     for p in influencers[:3]:
-                        pid = p.get('ID', p.get('id', ''))[-8:]  # Show last 8 chars
+                        pid = clean(p.get('ID', p.get('id', '')), 64)[-8:]  # Show last 8 chars
                         val = p.get('Value', p.get('score', 0))
-                        content.append(f"  • ...{pid} ({val:.3f})")
+                        val = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0.0
+                        content.append(show("  • ...", pid, f" ({val:.3f})"))
                 
                 # Cycles - bv returns "Cycles"
                 cycles = insights.get("Cycles", insights.get("cycles", []))
-                if cycles:
-                    content.append(f"[b]🔄 Cycles: {len(cycles)}[/]")
+                if cycles and isinstance(cycles, list):
+                    content.append(show((f"🔄 Cycles: {len(cycles)}", "bold")))
                 
                 # Stats - node count
                 stats = insights.get("Stats", {})
-                if stats:
-                    node_count = stats.get("NodeCount", 0)
-                    edge_count = stats.get("EdgeCount", 0)
-                    content.append(f"[dim]Nodes: {node_count} | Edges: {edge_count}[/]")
+                if stats and isinstance(stats, dict):
+                    node_count = as_int(stats.get("NodeCount", 0))
+                    edge_count = as_int(stats.get("EdgeCount", 0))
+                    content.append(show((f"Nodes: {node_count} | Edges: {edge_count}", "dim")))
                 
                 if not content:
-                    content = ["[dim]No insights (graph empty)[/]"]
+                    content = [show(("No insights (graph empty)", "dim"))]
                 
-                widget.update("\n".join(content))
+                widget.update(Text("\n").join(content))
                 
             except ImportError:
                 widget.update("[dim]bv_manager not available[/]")
@@ -1195,11 +1246,12 @@ class BeadsVillageDashboard(App):
                 filtered = [i for i in issues if i.get("status") == "blocked" or self._has_blockers(i)]
             elif recipe == "high-impact":
                 # High priority (0 or 1), not closed
-                filtered = [i for i in issues if i.get("priority", 2) <= 1 and i.get("status") != "closed"]
+                filtered = [i for i in issues if as_priority(i.get("priority", 2)) <= 1 and i.get("status") != "closed"]
             elif recipe == "stale":
                 # Not updated in 7+ days, not closed
                 week_ago = (datetime.now() - timedelta(days=7)).isoformat()
-                filtered = [i for i in issues if i.get("updated_at", "") < week_ago and i.get("status") != "closed"]
+                filtered = [i for i in issues if isinstance(i.get("updated_at", ""), str)
+                            and i.get("updated_at", "") < week_ago and i.get("status") != "closed"]
             else:  # default - show ALL issues including closed (to show something)
                 filtered = issues
             
@@ -1208,13 +1260,12 @@ class BeadsVillageDashboard(App):
                 return
             
             for issue in filtered[:15]:  # Show more items with scroll
-                pri = issue.get("priority", 2)
-                pri_icon = ["🔥", "⚡", "📌", "📋", "📝"][min(pri, 4)]
+                pri_icon = ["🔥", "⚡", "📌", "📋", "📝"][as_priority(issue.get("priority", 2))]
                 status = issue.get("status", "open")
-                status_icon = {"open": "○", "in_progress": "◐", "blocked": "✕", "closed": "✓"}.get(status, "○")
-                title = issue.get("title", "No title")[:35]
-                issue_id = issue.get("id", "")[-6:]  # Show last 6 chars
-                container.mount(Static(f"{pri_icon} {status_icon} ...{issue_id} {title}", classes="recipe-item"))
+                status_icon = {"open": "○", "in_progress": "◐", "blocked": "✕", "closed": "✓"}.get(status, "○") if isinstance(status, str) else "○"
+                title = clean(issue.get("title", "No title"), 35)
+                issue_id = clean(issue.get("id", ""), 64)[-6:]  # Show last 6 chars
+                container.mount(Static(show(f"{pri_icon} {status_icon} ...", issue_id, " ", title), classes="recipe-item"))
                 
         except Exception as e:
             pass
@@ -1231,9 +1282,11 @@ class BeadsVillageDashboard(App):
                         line = line.strip()
                         if line:
                             try:
-                                issues.append(json.loads(line))
-                            except json.JSONDecodeError:
-                                pass
+                                item = json.loads(line)
+                            except (json.JSONDecodeError, RecursionError):
+                                continue
+                            if isinstance(item, dict):
+                                issues.append(item)
             except Exception:
                 pass
         
@@ -1241,8 +1294,9 @@ class BeadsVillageDashboard(App):
     
     def _has_blockers(self, issue: dict) -> bool:
         """Check if issue has blockers"""
-        for dep in issue.get("dependencies", []):
-            if dep.get("type") == "blocked_by":
+        deps = issue.get("dependencies", [])
+        for dep in deps if isinstance(deps, list) else []:
+            if isinstance(dep, dict) and dep.get("type") == "blocked_by":
                 return True
         return False
     

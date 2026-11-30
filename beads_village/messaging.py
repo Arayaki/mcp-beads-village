@@ -269,6 +269,14 @@ def _recipients(to: str, cc: Optional[List[str]]) -> List[str]:
     return out
 
 
+def _me(agent) -> str:
+    """The caller's own agent id. 'all' is the broadcast address, so nobody can BE it
+    (it would read, ack and send as the whole team)."""
+    if not isinstance(agent, str) or not agent or agent == "all" or len(agent) > 256:
+        raise safety.ArgError("invalid agent id")
+    return agent
+
+
 def _insert_message(
     conn: sqlite3.Connection,
     sender: str,
@@ -317,6 +325,7 @@ def send_message(
 
     `to` and every `cc` must be an agent id or 'all' (ArgError otherwise)."""
     recipients = _recipients(to, cc)
+    _me(sender)
     conn = get_db(db_path)
     try:
         msg_id = _insert_message(conn, sender, subject, body, recipients, thread_id,
@@ -336,6 +345,7 @@ _ADDRESSED = """EXISTS (SELECT 1 FROM message_recipients mr
 
 def addressed_to(db_path: str, message_id: int, agent: str) -> bool:
     """True when message `message_id` exists in this DB and is addressed to `agent`."""
+    _me(agent)
     row = get_db(db_path).execute(
         f"SELECT 1 FROM messages m WHERE m.id = :id AND {_ADDRESSED}",
         {"id": message_id, "agent": agent},
@@ -351,6 +361,7 @@ def recv_messages(
     thread: str = "",
 ) -> List[dict]:
     """Fetch messages visible to *agent*. Marks them as read (for this agent only)."""
+    _me(agent)
     conn = get_db(db_path)
 
     clauses = [_ADDRESSED]
@@ -438,6 +449,7 @@ def ack_message(db_path: str, message_id: int, agent: str) -> dict:
     an ack (ack_required) its sender gets one reply, written in the same
     transaction as the ack, so a failure leaves neither.
     """
+    _me(agent)
     conn = get_db(db_path)
     now = time.time()
     if conn.in_transaction:
@@ -504,6 +516,7 @@ def search_messages(
     """
     if not isinstance(agent, str) or not agent:
         return []
+    _me(agent)
     conn = get_db(db_path)
     params: dict = {"agent": agent, "lim": max(1, min(int(limit), 1000)), "q": str(query)[:500]}
 

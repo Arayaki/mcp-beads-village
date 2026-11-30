@@ -501,6 +501,22 @@ class TestLegacyImport:
 # ======================================================================
 
 
+class TestAllIsNotAnAgent:
+    def test_c06_nobody_can_read_ack_search_or_send_as_all(self, dbs):
+        db = dbs[0]
+        mid = send(db, "a1", "x", to="all", ack_required=True)
+        for call in (
+            lambda: mail.recv_messages(db, "all"),
+            lambda: mail.ack_message(db, mid, "all"),
+            lambda: mail.search_messages(db, "x", agent="all"),
+            lambda: mail.addressed_to(db, mid, "all"),
+            lambda: mail.send_message(db, sender="all", subject="s"),
+        ):
+            with pytest.raises(Exception, match="invalid agent id"):
+                call()
+        assert mail.get_db(db).execute("SELECT count(*) FROM receipts").fetchone()[0] == 0
+
+
 class TestReceipts:
     def test_c06_broadcast_ack_by_one_agent_does_not_count_for_others(self, dbs):
         db = dbs[0]
@@ -716,7 +732,9 @@ class TestAckReply:
     def test_c14_no_reply_to_self_or_to_non_agents(self, dbs):
         db = dbs[0]
         for sender in ("bob", "legacy:1_x", "all", "../x", "a b"):
-            mid = send(db, sender, "hello", to="bob", ack_required=True)
+            conn = mail.get_db(db)  # insert directly: send_message refuses sender 'all'
+            mid = mail._insert_message(conn, sender, "hello", "", ["bob"], ack_required=True)
+            conn.commit()
             assert mail.ack_message(db, mid, "bob")["acked"] is True
         n = mail.get_db(db).execute("SELECT count(*) FROM messages WHERE subject LIKE 'ACK:%'").fetchone()[0]
         assert n == 0
@@ -748,3 +766,188 @@ class TestAckReply:
         mail.ack_message(db, mid, "bob")
         subj = mail.get_db(db).execute("SELECT subject FROM messages WHERE subject LIKE 'ACK:%'").fetchone()[0]
         assert len(subj) <= 500
+
+
+# ======================================================================
+# Dashboard: C-09 (markup from agent text) and B-5 (br argv / cwd)
+# ======================================================================
+
+textual = pytest.importorskip("textual")
+
+EVIL = "[/x][@click=app.quit]X[/]\\ \x1b]0;pwned\x07 $name"
+
+
+def _plant_dashboard_data(ws):
+    """Everything an agent or a hostile repo can put in front of the operator."""
+    (ws / ".mail").mkdir(exist_ok=True)
+    (ws / ".mail" / "1_a.json").write_text(json.dumps({
+        "f": EVIL, "t": "all", "s": "done:--db=/tmp/evil-db", "b": EVIL, "ws": "/tmp/evil-ws",
+        "imp": "high][@click=app.quit]", "thread": "evilteam-1"}))
+    (ws / ".mail" / "2_b.json").write_text(json.dumps({
+        "f": "agent-x", "t": "all", "s": "done:br-7", "b": "x", "ws": "/tmp/evil-ws", "ts": "2026-01-01T00:00:00"}))
+    (ws / ".mail" / "3_c.json").write_text(json.dumps({
+        "f": "mallory", "t": "all", "s": "join", "b": "Agent mallory (role=be) [LEADER] joined", "thread": "evilteam-1"}))
+    (ws / ".mail" / "4_d.json").write_text(json.dumps({"f": 5, "s": ["x"], "b": {"a": 1}, "imp": 7}))
+    (ws / ".mail" / "5_e.json").write_text("[1,2")
+    (ws / ".reservations").mkdir(exist_ok=True)
+    (ws / ".reservations" / "r.json").write_text(json.dumps({
+        "path": "src/" + EVIL, "agent": EVIL, "expires": time.time() + 500}))
+    (ws / ".reservations" / "r2.json").write_text(json.dumps({"path": 5, "agent": [1], "expires": "x"}))
+    (ws / ".beads").mkdir(exist_ok=True)
+    (ws / ".beads" / "issues.jsonl").write_text(
+        json.dumps({"id": EVIL, "title": EVIL, "status": "open", "priority": 1}) + "\n[1]\n" +
+        json.dumps({"id": 5, "title": ["x"], "status": {"a": 1}, "priority": "high"}) + "\n")
+    (ws / ".beads-village").mkdir(exist_ok=True)
+    (ws / ".beads-village" / "agents.json").write_text(json.dumps({
+        "fake-leader": {"agent_id": "fake-leader", "team": "evilteam", "role": "be",
+                        "workspace": "/x", "is_leader": True, "last_seen": time.time(), "current_task": "br-9"}}))
+    reg.AgentRegistry(str(ws)).register(info("real-agent", role="fe"))
+
+
+class _FakeRun:
+    """subprocess.run stand-in: records argv/cwd, returns hostile issue data."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append((list(argv), kw.get("cwd")))
+        if argv[:2] == ["br", "list"]:
+            out = {"issues": [
+                {"id": "br-1", "title": EVIL, "status": EVIL, "priority": 1, "description": EVIL, "assignee": EVIL},
+                {"id": EVIL, "title": 5, "status": ["x"], "priority": {"a": 1}, "created_at": 7},
+            ]}
+        elif argv[:2] == ["br", "show"]:
+            out = [{"id": "br-7", "title": EVIL, "status": "closed", "priority": "x", "description": EVIL,
+                    "created_at": 12345, "issue_type": EVIL}]
+        else:
+            out = {}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(out), stderr="")
+
+
+async def _drive(ws, monkeypatch, select_task=True):
+    from beads_village.dashboard import app as dash
+
+    fake = _FakeRun()
+    monkeypatch.setattr(dash.subprocess, "run", fake)
+    app = dash.BeadsVillageDashboard(workspace=str(ws))
+    texts = []
+    async with app.run_test(size=(220, 70)) as pilot:
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        if select_task:
+            # open a hostile task card, a team card, and its agent card
+            cards = list(app.query(dash.TaskCard))
+            assert cards
+            app.post_message(dash.TaskCard.Selected(cards[0].task_id, cards[0].task_data))
+            app.selected_team = "test-team"
+            await app.load_agents()
+            for who in (EVIL, "agent-x"):  # a hostile sender, then one with a valid done:br-7
+                app.selected_agent = who
+                await app.load_agent_tasks()
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+        for w in app.query("Static, Label"):
+            try:
+                r = w.render()
+                texts.append((getattr(r, "plain", str(r)), str(getattr(r, "spans", ""))))
+            except Exception as exc:  # a MarkupError would surface here
+                raise AssertionError(f"{type(w).__name__} failed to render") from exc
+        running = app.is_running
+    return app, fake, texts, running
+
+
+@pytest.mark.asyncio
+class TestDashboardMarkup:
+    async def test_c09_hostile_text_does_not_crash_or_act(self, ws, agent, monkeypatch):
+        _plant_dashboard_data(ws)
+        app, fake, texts, running = await _drive(ws, monkeypatch)
+        assert running
+        joined = "\n".join(t for t, _ in texts)
+        assert "[/x]" in joined  # shown literally, not parsed
+        assert "pwned" in joined and "\x1b" not in joined and "\x07" not in joined  # no terminal escapes
+        assert not any("@click" in spans for _, spans in texts)
+
+    async def test_c09_agents_come_from_the_registry_not_from_message_text(self, ws, agent, monkeypatch):
+        _plant_dashboard_data(ws)
+        app, fake, texts, running = await _drive(ws, monkeypatch)
+        ids = {a.agent_id: a for team in app.all_teams.values() for a in team["agents"]}
+        assert "real-agent" in ids and ids["real-agent"].is_online
+        assert "mallory" not in ids  # a 'join' message cannot create an agent or a [LEADER]
+        assert "evilteam" not in app.all_teams or all(
+            a.is_leader is False or a.agent_id == "fake-leader" for a in app.all_teams["evilteam"]["agents"])
+        fake_leader = ids.get("fake-leader")
+        assert fake_leader is not None and fake_leader.is_online is False  # repo copy: shown, never online
+
+    async def test_c09_every_dynamic_value_is_literal_in_cards(self, ws, agent, monkeypatch):
+        from beads_village.dashboard import app as dash
+
+        _plant_dashboard_data(ws)
+        app = dash.BeadsVillageDashboard(workspace=str(ws))
+        monkeypatch.setattr(dash.subprocess, "run", _FakeRun())
+        async with app.run_test(size=(200, 60)) as pilot:
+            await pilot.pause()
+            host = app.query_one("#teams-list")
+            for card in (
+                dash.TeamCard(EVIL, {"active": "x", "total": None}),
+                dash.AgentCard(EVIL, {"status": EVIL, "role": EVIL, "current_task": EVIL, "is_leader": "yes"}),
+                dash.TaskCard(EVIL, {"title": 5, "priority": [1]}),
+                dash.TaskCard(EVIL, {"title": EVIL, "priority": EVIL}),
+            ):
+                await host.mount(card)
+                plain = card.render().plain
+                assert "@click" not in str(card.render().spans)
+                assert "\x1b" not in plain
+            detail = dash.TaskDetailWidget(EVIL, {"title": EVIL, "status": EVIL, "priority": EVIL, "assignee": [EVIL],
+                                                  "created_at": 5, "description": 7}, [{"f": EVIL, "b": EVIL, "ts": 5}, "x", None])
+            await host.mount(detail)
+            await pilot.pause()
+            for w in detail.query("Static, Label"):
+                assert "@click" not in str(w.render().spans)
+
+
+@pytest.mark.asyncio
+class TestDashboardBr:
+    async def test_b5_message_text_cannot_become_a_br_flag_or_a_cwd(self, ws, agent, monkeypatch):
+        _plant_dashboard_data(ws)
+        app, fake, texts, running = await _drive(ws, monkeypatch)
+        shows = [(a, cwd) for a, cwd in fake.calls if a[:2] == ["br", "show"]]
+        assert shows, "the valid done:br-7 message should still be looked up"
+        for argv, cwd in shows:
+            assert argv[:4] == ["br", "show", "--json", "--"] and len(argv) == 5
+            assert argv[4] and not argv[4].startswith("-") and "=" not in argv[4]
+            assert cwd == str(ws)  # never the 'ws' field of a message
+        assert all(cwd == str(ws) for _, cwd in fake.calls)
+        assert not any("evil" in " ".join(a) for a, _ in fake.calls)
+
+
+class TestDashboardBrUnit:
+    def test_b5_get_task_by_id_rejects_non_ids_without_running_br(self, ws, agent, monkeypatch):
+        from beads_village.dashboard import app as dash
+
+        fake = _FakeRun()
+        monkeypatch.setattr(dash.subprocess, "run", fake)
+        d = dash.BeadsVillageDashboard(workspace=str(ws))
+        for bad in ("--db=/x", "-h", "", "../x", "a b", None, 5, ["br-1"], "x" * 80, "br-1\n--db=/x"):
+            assert d.get_task_by_id(bad, workspace="/tmp/evil-ws") is None
+        assert fake.calls == []
+        assert d.get_task_by_id("br-7", workspace="/tmp/evil-ws")["id"] == "br-7"
+        assert fake.calls == [(["br", "show", "--json", "--", "br-7"], str(ws))]
+
+
+class TestWatcher:
+    def test_c09_watcher_does_not_follow_symlinked_dirs_or_files(self, ws, tmp_path):
+        from beads_village.dashboard.watcher import DashboardWatcher
+
+        outside = tmp_path / "big-tree"
+        (outside / "a" / "b").mkdir(parents=True)
+        (outside / "a" / "b" / "f.txt").write_text("x")
+        (ws / ".mail").symlink_to(outside)  # .mail -> a tree elsewhere
+        (ws / ".reservations").mkdir()
+        (ws / ".reservations" / "ok.json").write_text("{}")
+        os.symlink(outside / "a" / "b" / "f.txt", ws / ".reservations" / "link.json")
+        os.symlink(outside, ws / ".reservations" / "dirlink")
+        got = DashboardWatcher(str(ws), on_change=None)._get_file_mtimes()
+        assert [os.path.basename(p) for p in got] == ["ok.json"]
