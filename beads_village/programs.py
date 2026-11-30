@@ -185,8 +185,8 @@ def find_all(name: str, environ=None, workspace: Optional[str] = None, dirs: Opt
     return found
 
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")  # control, line separator, bidi, zero-width
-_LOOKS_LIKE_BR = re.compile(r"`\s*br\s|--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]")  # control, line separator, bidi, zero-width
+_LOOKS_LIKE_BR = re.compile(r"`\s*br\s|(?:^|\s)--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)(?=$|[\s=])")
 
 
 def _plain(text: str) -> str:
@@ -197,7 +197,7 @@ def _plain(text: str) -> str:
     if _LOOKS_LIKE_BR.search(text):
         return f"<a name of {len(text)} characters that reads like a br command>"
     text = text.replace("`", "'")
-    return text if len(text) <= 200 else text[:200] + "..."
+    return text if len(text) <= 200 else "..." + text[-197:]  # the tail tells directories apart
 
 
 def why_missing(name: str, environ=None, workspace: Optional[str] = None) -> str:

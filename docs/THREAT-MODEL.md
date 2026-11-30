@@ -232,19 +232,26 @@ Known limits:
   database and from the copy, straight from the `issues` table (read-only; templates and tombstones included,
   which no br command shows). A change to the assignee, the status or the template flag of a held issue, or a
   held row that is gone, is a change to review: the import is refused with the ids, and `sync(accept=[ids])`
-  imports exactly those, as before. Only then does the real import run. The copy is removed whatever happens.
-  How br arrives at the effect (which key it matched a row by) is not modelled any more, so a new br rule cannot
-  open a hole in it. What stays as guards: a line that is not a JSON object with an `id` refuses the import
-  (br would refuse it too; a line the village could not read was once skipped while br read it, R17 P1-1); the
-  file is read again after the trial and the import is refused if it changed; a database whose `issues` table
-  lacks `id`, `assignee`, `status` or `is_template` (a br other than the 0.7.6 this was written against) fails
-  closed; and the claimed issues are read again after the real import, with an unapproved change put back.
-  Limits: the check is still not atomic with br's own read of the file (a `git pull` between the last hash check
-  and br's open is caught only by the post-import undo, and a tombstone or template made that way cannot be
-  put back); a mass rename imports, and br then refuses the export over rows the database lacks (named with
-  `ids` and a hint, below); the cost is a copy of the database and a second import per `sync()`
-  (measured in `R18-rework.md`). br previews at most 50 ids of a plan and the check does not depend on it:
-  `br sync --reconcile --dry-run` is used only to learn which file br will read.
+  imports exactly those, as before. Only then does the real import run, and it reads the SAME bytes: the snapshot is
+  written to a private file and named to br with `BEADS_JSONL` and `--allow-external-jsonl` (br otherwise reads
+  `<the --db directory>/issues.jsonl` whatever `BEADS_DIR` says, so a `git pull` that lands between the check and
+  br's open can no longer change what is imported; a break review found that window, R18 break P1-1). The copy
+  and the snapshot are removed whatever happens. How br arrives at the effect (which key it matched a row by) is
+  not modelled any more, so a new br rule cannot open a hole in it. What stays as guards: a line that is not a
+  JSON object with an `id` refuses the import (br would refuse it too; a line the village could not read was once
+  skipped while br read it, R17 P1-1); the trial must read the snapshot it was given (br's own plan names the file,
+  and it is compared); a database whose `issues` table lacks `id`, `assignee`, `status` or `is_template` (a br
+  other than the 0.7.6 this was written against) fails closed; and the claimed issues are read again after the
+  real import, with an unapproved change put back. A refusal shows br's error code and the JSONL line number, not
+  br's text, which quotes what a peer wrote (an id or a title).
+  Limits: a JSONL that changes between the snapshot and the end of `sync()` is not imported blindly: the import
+  took the snapshot, and the next `sync()` judges the new file; a `br` run by hand can still write; a mass
+  rename imports, and br then refuses the export over rows the database lacks (named with `ids` and a hint,
+  below); the cost is a copy of the database and a second import per `sync()` under the owner lock (about twice
+  the time; with 20000 issues the trial can pass the 30 s timeout and `sync()` then refuses, as the real import
+  already did at about twice that size); a `bv-trial-*` directory a crash left is removed by the next trial, except
+  one the user cannot delete (it stays, harmless). br previews at most 50 ids of a plan and the check does not depend
+  on it: `br sync --reconcile --dry-run` is used only to learn which file br will read.
   The village never
   passes `--force`. A pull that carries a newer edit of an issue that was closed (or changed) only locally
   reopens it on the next `sync()`: br's import takes the newer row, as it did before R14. `done` therefore
@@ -257,10 +264,8 @@ Known limits:
   healthy database it keeps owners). The guard does not judge timestamps, and it compares only assignee,
   status and the template flag: the title,
   description and notes of a claimed issue are not compared, so a JSONL change
-  can rewrite what an agent reads in its own claim. **The check is not atomic
-  with the import**: the guard reads the JSONL, then br reads it again, and a
-  writer that is not a village agent (a `git pull`) can change the file in
-  between. So after the import the claimed issues are read again; any whose
+  can rewrite what an agent reads in its own claim. **The post-import check** (a last guard,
+  since br now reads the snapshot): after the import the claimed issues are read again; any whose
   assignee or status changed is put back (`br update --assignee --status
   --no-auto-flush`, so the JSONL is left for a person to read) and the call
   reports each id with what it found (`ok:0`, "put back"). An accepted id is

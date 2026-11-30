@@ -167,10 +167,10 @@ function whyMissing(names, env = process.env, platform = process.platform, opts 
   // a directory name shown in a message: no control, bidi or zero-width character, no backtick, bounded, no br command
   // (R17 P3-2; the same rule as `_plain` in beads_village/programs.py)
   const plain = (t) => {
-    const s = String(t).replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '?');
-    if (/`\s*br\s|--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)/.test(s)) return `<a name of ${s.length} characters that reads like a br command>`;
+    const s = String(t).replace(/[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu, '?');
+    if (/`\s*br\s|(?:^|\s)--(?:force|merge|import-only|flush-only|allow-stale|no-auto-import)(?=$|[\s=])/.test(s)) return `<a name of ${s.length} characters that reads like a br command>`;
     const q = s.replace(/`/g, "'");
-    return q.length <= 200 ? q : q.slice(0, 200) + '...';
+    return q.length <= 200 ? q : '...' + q.slice(-197);
   };
   const where = [['the current directory', cwd], ...(opts.roots || []).map((r) => ['the workspace', r])];
   for (const raw of pathValue(env, platform).split(platform === 'win32' ? ';' : ':')) {

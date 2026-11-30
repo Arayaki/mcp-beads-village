@@ -6,6 +6,7 @@ Each test names its finding. Tests that need `br` or `git` skip without them.
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 
 import pytest
@@ -555,22 +556,23 @@ class TestBreakDocs:
 
 
 def after_guard(monkeypatch, attack):
-    """Run `attack()` once the guard has finished with the JSONL: right after its last read of the file (R18: the
-    guard reads it, tries the import on a copy, then reads it again to see it did not change). What is left is the
-    window between that read and br's own read in the real import, which only the post-import check covers."""
+    """Make the REAL import read other bytes than the ones the guard judged: just before br starts, run `attack()` (an
+    edit of the repo's JSONL) and put the repo's file in place of the snapshot br was given. Since R18 the real import
+    reads a private snapshot, so a `git pull` cannot do this; the hook stands for the case the trial and the real
+    import disagree (the guard failed), which only the post-import check covers."""
     from beads_village import cli_backend as cb
 
-    real = cb._read_snapshot
-    calls = []
+    real_run = cb.subprocess.run
 
-    def read_then_attack(path):
-        data = real(path)
-        calls.append(1)
-        if len(calls) % 2 == 0:
+    def run(cmd, *a, **k):
+        env = k.get("env") or {}
+        if "--import-only" in cmd and any(x == "--db=" + os.path.join(os.environ["BEADS_DIR"], "beads.db") for x in cmd):
             attack()
-        return data
+            if env.get("BEADS_JSONL"):  # the snapshot br was told to read
+                shutil.copyfile(os.path.join(os.environ["BEADS_DIR"], "issues.jsonl"), env["BEADS_JSONL"])
+        return real_run(cmd, *a, **k)
 
-    monkeypatch.setattr(cb, "_read_snapshot", read_then_attack)
+    monkeypatch.setattr(cb.subprocess, "run", run)
 
 
 def attack_after_guard(monkeypatch, ws, mine, **fields):

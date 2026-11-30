@@ -83,3 +83,15 @@ test('whyMissing shows bidi and zero-width characters in a directory name as ? a
   const why = whyMissing(['br'], { PATH: path.join(cwd, 'q`br sync --force`') }, 'linux', { cwd, home: '/nope' });
   assert.ok(why && !why.includes('sync --force'), JSON.stringify(why));
 });
+
+test('whyMissing does not take a legitimate directory for a br command and keeps the tail of a long one (R18 break P3-4)', { skip: process.platform === 'win32' }, () => {
+  const cwd = tmp();
+  const hooks = path.join(cwd, 'git--force-hooks');
+  exe(hooks, 'br');
+  const why = whyMissing(['br'], { PATH: hooks }, 'linux', { cwd, home: '/nope' });
+  assert.ok(why.includes('git--force-hooks'), why);
+  const odd = path.join(cwd, 'a\u061cb\u{e0041}c');
+  exe(odd, 'br');
+  const why2 = whyMissing(['br'], { PATH: odd }, 'linux', { cwd, home: '/nope' });
+  assert.ok(why2 && !/[\u061c\u{e0041}]/u.test(why2), why2);
+});

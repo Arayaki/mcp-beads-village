@@ -307,8 +307,8 @@ def br_version_warning(workspace: Optional[str] = None) -> str:
 
 
 # control characters, line separators, and the bidi / zero-width characters that reorder or hide text (R17 P3-2)
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
-_CONTROL_KEEP_LINES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")  # newline and tab stay: `\nHint:` is cut on them
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]")
+_CONTROL_KEEP_LINES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]")  # newline and tab stay: `\nHint:` is cut on them
 
 
 class _Warned(list):
@@ -341,6 +341,20 @@ def _plain(message: Any, limit: int = 300) -> str:
     Never empty: a message that was all advice would read as no error at all (R15 P3-1)."""
     text = _CONTROL.sub(" ", _without_br_advice(str(message))).strip() or _NO_TEXT
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+_READ_THE_DIFF = "A person reads `git diff .beads/issues.jsonl`, then fixes or reverts it. The database and the owners are as they were."
+
+
+def _br_reason(out: Any, rc: Optional[int] = None) -> str:
+    """Why br refused, with none of the text a peer controls: br's validation errors quote the id or the title of a row.
+    The code, and the JSONL line when br names one (R18 break P3-2)."""
+    code = out.get("code") if isinstance(out, dict) else None
+    text = str(out.get("error", "")) if isinstance(out, dict) else ""
+    line = re.search(r"\bline (\d{1,9})\b", text)
+    parts = [c for c in (str(code)[:40] if code and re.fullmatch(r"[A-Z_]{2,40}", str(code)) else None,
+                         f"line {line.group(1)}" if line else None, f"exit code {rc}" if rc is not None else None) if c]
+    return ", ".join(parts) or "no reason given"
 
 
 def _json_error(stdout: str) -> Optional[dict]:
@@ -469,10 +483,6 @@ def _lines_readable(data: bytes) -> bool:
     return True
 
 
-def _digest(data: Optional[bytes]) -> str:
-    return hashlib.sha256(data).hexdigest() if data is not None else ""
-
-
 class _Review(NamedTuple):
     """What ONE `_import_refusal` found, for the check after that same import. It is returned, never stored on the
     backend: a review kept between calls was reused by a later `sync(accept=)` whose own review had found nothing,
@@ -480,6 +490,7 @@ class _Review(NamedTuple):
 
     approved: Dict[str, Tuple[str, str]]  # id -> (assignee, status) the trial ended with, for every changed held row
     hidden_ok: FrozenSet[str]  # ids the import turns into a template or a tombstone, or removes (meant to leave `br list`)
+    data: Optional[bytes] = None  # the JSONL bytes that were judged: the real import reads THESE (None: there was no file)
 
 
 _NO_REVIEW = _Review({}, frozenset())
@@ -928,7 +939,6 @@ class BeadsBackend:
         """The one guarded import of JSONL into the database: `br sync --import-only` behind
         `import_guard`. Returns `(refusal, None)` or `(None, CompletedProcess)`. May raise like `subprocess.run`."""
         t = t if t is not None else self.timeout
-        cmd = self.build_cmd("sync", "--import-only")
         with self.import_guard(t, accept) as (refused, review):
             if refused:
                 return refused, None
@@ -940,15 +950,14 @@ class BeadsBackend:
                 return {"error": "cannot check the import: the claimed issues could not be read. Nothing was imported.",
                         "code": "SYNC_CHECK_FAILED"}, None
             try:
-                proc = subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=trusted_env(self.actor, self.working_dir))
+                proc = self._import_from_snapshot(review, t)
             except subprocess.TimeoutExpired:
                 # br may have committed before it was killed: what it did is checked all the same (R14 break P3-1).
                 broken = self._undo_unapproved(before, set(accept or ()), review, t)
                 return broken or {"error": "the import timed out; what it wrote was checked, no claimed issue changed. Call sync() again.",
                                   "code": "SYNC_CHECK_FAILED"}, None
-            # The guard read the JSONL, then br read it again: a writer that is not a village agent (a
-            # `git pull`) can change the file in between. So what br did is checked against what was held
-            # before, and an unapproved change is put back (R10 break P1-1).
+            # br read the snapshot that was judged, so this should find nothing. It stays as the last guard: what br did is
+            # checked against what was held before, and an unapproved change is put back (R10 break P1-1).
             broken = self._undo_unapproved(before, set(accept or ()), review, t)
             if broken:
                 return broken, proc
@@ -1033,7 +1042,7 @@ class BeadsBackend:
         if isinstance(plan, dict) and "error" in plan:
             if "JSONL file not found" in str(plan["error"]):
                 return None, _NO_REVIEW  # nothing to import
-            return {"error": f"cannot check the import: {_plain(plan['error'])}", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
+            return {"error": f"cannot check the import: {_br_reason(plan)}", "code": "SYNC_CHECK_FAILED", "hint": _READ_THE_DIFF}, _NO_REVIEW
         try:
             path = os.path.realpath(plan["jsonl_path"])
         except (KeyError, TypeError, ValueError):
@@ -1047,13 +1056,9 @@ class BeadsBackend:
                     "with an id, a symlink, or too large). Nothing was imported.", "code": "SYNC_CHECK_FAILED",
                     "hint": "A person reads `git diff .beads/issues.jsonl` and fixes or reverts it. The database and the owners are as they were."}, _NO_REVIEW
         try:
-            before, after = self._trial_import(plan["jsonl_path"], data, t)
+            before, after = self._trial_import(data, t)
         except _TrialError as e:
-            return {"error": f"cannot check the import: {_plain(e)} Nothing was imported.", "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
-        digest = _digest(data)
-        if _digest(_read_snapshot(path)) != digest:
-            return {"error": "the JSONL changed while the import was being checked (a pull?). Nothing was imported. Call sync() again.",
-                    "code": "SYNC_CHECK_FAILED"}, _NO_REVIEW
+            return {"error": f"cannot check the import: {_plain(e)} Nothing was imported.", "code": "SYNC_CHECK_FAILED", "hint": _READ_THE_DIFF}, _NO_REVIEW
         changed: List[str] = []
         approved: Dict[str, Tuple[str, str]] = {}
         hidden_ok = set()
@@ -1069,7 +1074,7 @@ class BeadsBackend:
                 approved[iid] = (end[0], end[1])
                 if end[2] or end[1] == "tombstone":
                     hidden_ok.add(iid)  # meant to leave `br list`: the post-import check must not read that as a loss
-        review = _Review(approved, frozenset(hidden_ok))  # what an `accept` vouches for, per id: `run_import` checks the result against it
+        review = _Review(approved, frozenset(hidden_ok), data)  # what an `accept` vouches for, per id: `run_import` checks the result against it
         if not changed:
             return None, review
         accepted = set(accept or ())
@@ -1091,39 +1096,72 @@ class BeadsBackend:
             return None, review
         return self._refusal(changed, ""), review
 
-    def _trial_import(self, jsonl_name: str, data: bytes, t: float) -> Tuple[Dict[str, Tuple[str, str, int]], Dict[str, Tuple[str, str, int]]]:
-        """Run the import on a private copy of the database, reading `data` (the snapshot of the JSONL), and return
-        the held rows before (the real database) and after (the copy). The copy lives in a 0700 directory of the
-        village's own data (outside the repo) and is removed whatever happens. Raises _TrialError."""
+    def _private_dir(self) -> str:
+        """A new 0700 directory in the village's own data (outside the repo); trial dirs a crash left are removed first
+        (this agent holds the owner lock, so none is in use). `rmtree` does not follow a link."""
         from . import state
 
         try:
             base = state.ws_data_dir(os.path.dirname(self.beads_dir()))
-            for old in os.listdir(base):  # left by a crash; this agent holds the owner lock, so none is in use
+            for old in os.listdir(base):
                 if old.startswith("bv-trial-"):
                     shutil.rmtree(os.path.join(base, old), ignore_errors=True)
-            tdir = tempfile.mkdtemp(prefix="bv-trial-", dir=base)
+            return tempfile.mkdtemp(prefix="bv-trial-", dir=base)
         except (OSError, safety.SafetyError) as e:
             raise _TrialError(f"no private directory for the trial import ({type(e).__name__}).") from None
+
+    @staticmethod
+    def _snapshot_cmd(cmd: List[str]) -> List[str]:
+        """`cmd` (a `sync` argv) told to read the JSONL named by BEADS_JSONL, which br takes from outside `.beads` only with
+        this flag. Without it br reads `<the --db directory>/issues.jsonl` whatever BEADS_DIR says (probed): the repo's file."""
+        cmd = list(cmd)
+        cmd.insert(1 + (cmd.index("sync") if "sync" in cmd else 0), "--allow-external-jsonl")
+        return cmd
+
+    def _trial_import(self, data: bytes, t: float) -> Tuple[Dict[str, Tuple[str, str, int]], Dict[str, Tuple[str, str, int]]]:
+        """Run the import on a private copy of the database, reading `data` (the snapshot of the JSONL), and return
+        the held rows before and after, both read from the copy. The copy is removed whatever happens. Raises _TrialError."""
+        tdir = self._private_dir()
         try:
+            snap = os.path.join(tdir, "snapshot.jsonl")
+            with open(snap, "wb") as f:
+                f.write(data)
             beads = os.path.join(tdir, ".beads")
             os.mkdir(beads, 0o700)
-            real = self.beads_dir()
+            for fname in (br_settings.PROJECT_CONFIG, "metadata.json"):  # small files `workspace_error` has judged; br reads them on import
+                src = _read_small_file(os.path.join(self.beads_dir(), fname))
+                if src is not None:
+                    with open(os.path.join(beads, fname), "wb") as f:
+                        f.write(src)
             copy = os.path.join(beads, "beads.db")
             _copy_db(self.db_path(), copy)
             before = _held_rows(copy, True)  # read from the copy, so before and after are one database, not two reads of a live one
-            for name in (br_settings.PROJECT_CONFIG, "metadata.json"):  # small files `workspace_error` has judged: br reads them on import
-                src = _read_small_file(os.path.join(real, name))
-                if src is not None:
-                    with open(os.path.join(beads, name), "wb") as f:
-                        f.write(src)
-            snap = os.path.join(beads, os.path.basename(jsonl_name))
-            with open(snap, "wb") as f:
-                f.write(data)
             self._run_trial(snap, copy, t)
             return before, _held_rows(copy, False)
         except OSError as e:
             raise _TrialError(f"the trial import could not be set up ({type(e).__name__}).") from None
+        finally:
+            shutil.rmtree(tdir, ignore_errors=True)
+
+    def _import_from_snapshot(self, review: _Review, t: float):
+        """The real `br sync --import-only`, reading the bytes that were judged and not the repo's file (a writer that is
+        not a village agent can swap that between the check and br's open: R18 break P1-1). The snapshot is a file in a
+        private directory, named to br by BEADS_JSONL (`_snapshot_cmd`). Without a review (no JSONL file) it is the
+        plain command, which says so. May raise like `subprocess.run`."""
+        cmd = self.build_cmd("sync", "--import-only")
+        env = trusted_env(self.actor, self.working_dir)
+        if review.data is None:
+            return subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=env)
+        try:
+            tdir = self._private_dir()
+        except _TrialError as e:
+            raise OSError(str(e)) from None
+        try:
+            snap = os.path.join(tdir, "snapshot.jsonl")
+            with open(snap, "wb") as f:
+                f.write(review.data)
+            env["BEADS_JSONL"] = snap
+            return subprocess.run(self._snapshot_cmd(cmd), executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=self.working_dir, env=env)
         finally:
             shutil.rmtree(tdir, ignore_errors=True)
 
@@ -1133,9 +1171,10 @@ class BeadsBackend:
         tdir = os.path.dirname(os.path.dirname(copy))
         env = trusted_env(self.actor, self.working_dir)
         env["BEADS_DIR"] = os.path.dirname(copy)
+        env["BEADS_JSONL"] = snap
 
         def br(*args: str):
-            cmd = [("--db=" + copy) if a.startswith("--db=") else a for a in self.build_cmd(*args)]
+            cmd = self._snapshot_cmd([("--db=" + copy) if a.startswith("--db=") else a for a in self.build_cmd(*args)])
             try:
                 return subprocess.run(cmd, executable=require_br(self.working_dir), capture_output=True, timeout=t, cwd=tdir, env=env)
             except subprocess.TimeoutExpired:
@@ -1155,8 +1194,7 @@ class BeadsBackend:
         proc = br("sync", "--import-only")
         if proc.returncode != 0:
             out = proc.stdout.decode("utf-8", "replace").strip() if proc.stdout else ""
-            msg = _json_error_message(out) or (proc.stderr.decode("utf-8", "replace")[:200] if proc.stderr else "") or f"br exited with code {proc.returncode}"
-            raise _TrialError(f"br refuses this JSONL: {_plain(msg, 200)}")
+            raise _TrialError(f"br refuses this JSONL ({_br_reason({'error': _json_error_message(out), 'code': (_json_error(out) or {}).get('code')}, proc.returncode)}).")
 
     @staticmethod
     def _refusal(changed: List[str], note: str) -> dict:
