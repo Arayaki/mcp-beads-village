@@ -118,6 +118,12 @@ class TestExportReadsTheKeyNotTheText:
         out = self.written(ws, monkeypatch, {"code": "IO_ERROR"})
         assert "not yet in .beads/issues.jsonl" in out["warn"], out
 
+    def test_p31_a_failed_write_is_not_exported_even_when_its_text_is_empty(self, ws, monkeypatch):
+        b = BeadsBackend(str(ws), actor="agent-test")
+        monkeypatch.setattr(b, "_exec", lambda *a: pytest.fail("a failed write must not be exported"))
+        failed = {"error": "", "code": "SYNC_CONFLICT"}
+        assert b._export(failed, 5) is failed
+
     def test_p31_a_clean_flush_has_no_warn(self, ws, monkeypatch):
         assert "warn" not in self.written(ws, monkeypatch, {"exported_issues": 1})
         assert "warn" not in self.written(ws, monkeypatch, {"ok": 1})

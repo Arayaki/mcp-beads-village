@@ -781,7 +781,7 @@ class BeadsBackend:
         except safety.LockTimeout:
             return {"error": "lock busy, try again", "code": "LOCK_BUSY"}
         except ArgError as e:
-            return {"error": str(e), "code": "INVALID_ARGUMENT"}
+            return {"error": str(e) or "invalid argument", "code": "INVALID_ARGUMENT"}
         except subprocess.TimeoutExpired:
             return {"error": "timeout"}
         except FileNotFoundError:
