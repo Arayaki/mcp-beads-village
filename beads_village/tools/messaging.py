@@ -3,11 +3,13 @@
 import os
 from typing import List, Optional
 
+from .. import safety
 from .. import state as _state
 from ..state import AGENT, S, mail_dir, global_mail_dir, mail_db_path, global_mail_db_path
 from ..helpers import j
 from ..messaging import (
     MessageEnvelope,
+    addressed_to,
     cleanup_messages,
     create_envelope,
     envelope_to_dict,
@@ -20,18 +22,21 @@ from ..messaging import (
 
 
 def _ensure_migrated(db_path: str, json_dir: str):
-    """Run one-time migration if JSON files exist and db is fresh."""
+    """Run one-time import of legacy .mail/*.json files (as unverified messages)."""
     migrated_marker = os.path.join(json_dir, ".migrated")
-    if os.path.exists(migrated_marker):
+    if os.path.lexists(migrated_marker):
         return
     json_files = [f for f in os.listdir(json_dir)
                   if f.endswith(".json") and not f.startswith(".")] if os.path.isdir(json_dir) else []
     if json_files:
         result = migrate_json_to_sqlite(json_dir, db_path)
-        # Write marker so we don't re-scan
+        # Write marker so we don't re-scan. write_atomic replaces a symlink
+        # instead of following it, so a hostile `.migrated` link in the repo
+        # cannot make us overwrite another file.
         try:
-            with open(migrated_marker, "w") as f:
-                f.write(f"migrated={result['migrated']} skipped={result['skipped']}\n")
+            safety.write_atomic(
+                migrated_marker, f"migrated={result['migrated']} skipped={result['skipped']}\n"
+            )
         except OSError:
             pass
 
@@ -176,7 +181,13 @@ async def tool_search_messages(args: dict) -> str:
 
 
 async def tool_ack_message(args: dict) -> str:
-    """Acknowledge a message by ID."""
+    """Acknowledge a message by ID.
+
+    Ids are per database, so the same id can exist in the workspace mailbox
+    and in the team mailbox. With `global` omitted: if only one of them holds
+    a message with that id addressed to this agent, that one is acked; if both
+    do, nothing is acked and the result says so (retry with global=true/false).
+    """
     msg_id = args.get("id")
     if msg_id is None:
         return j({"error": "id required"})
@@ -186,14 +197,30 @@ async def tool_ack_message(args: dict) -> str:
     except (ValueError, TypeError):
         return j({"error": "id must be integer"})
 
-    # Try local db first, then global
-    db = mail_db_path()
-    _ensure_migrated(db, mail_dir())
-    result = _ack_message(db, msg_id, AGENT)
+    local_db = mail_db_path()
+    _ensure_migrated(local_db, mail_dir())
+    global_db = global_mail_db_path()
+    _ensure_migrated(global_db, global_mail_dir())
+    dbs = {"local": local_db, "global": global_db}
 
-    if not result["acked"]:
-        global_db = global_mail_db_path()
-        _ensure_migrated(global_db, global_mail_dir())
-        result = _ack_message(global_db, msg_id, AGENT)
+    which = args.get("global")
+    if which is None:
+        matches = [name for name, db in dbs.items() if addressed_to(db, msg_id, AGENT)]
+        if len(matches) == 2:
+            return j(
+                {
+                    "acked": False,
+                    "ambiguous": True,
+                    "message_id": msg_id,
+                    "matches": matches,
+                    "hint": "Both mailboxes have a message with this id for you. "
+                    "Retry with global=true (team) or global=false (workspace).",
+                }
+            )
+        which_name = matches[0] if matches else "local"
+    else:
+        which_name = "global" if which else "local"
 
+    result = _ack_message(dbs[which_name], msg_id, AGENT)
+    result["global"] = which_name == "global"
     return j(result)

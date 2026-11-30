@@ -568,7 +568,11 @@ TOOLS = {
                     "minimum": 1,
                     "maximum": 9007199254740991,
                     "description": "Message ID to acknowledge",
-                }
+                },
+                "global": {
+                    "type": "boolean",
+                    "description": "true = team mailbox, false = workspace mailbox. Omit unless the id exists in both",
+                },
             },
             "required": ["id"],
             "additionalProperties": False,

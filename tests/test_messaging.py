@@ -256,7 +256,7 @@ class TestSearchMessages:
         send_message(db, sender="a1", subject="deploy failed", body="production error", to="all")
         send_message(db, sender="a1", subject="meeting notes", body="weekly sync", to="all")
 
-        results = search_messages(db, "deploy")
+        results = search_messages(db, "deploy", agent="agent-test")
         assert len(results) >= 1
         assert results[0]["s"] == "deploy failed"
 
@@ -266,7 +266,7 @@ class TestSearchMessages:
         db = mail_env["local_db"]
         send_message(db, sender="a1", subject="update", body="fixed authentication bug", to="all")
 
-        results = search_messages(db, "authentication")
+        results = search_messages(db, "authentication", agent="agent-test")
         assert len(results) >= 1
 
 
