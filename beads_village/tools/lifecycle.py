@@ -4,13 +4,14 @@ import re
 from datetime import datetime
 from typing import Optional, List
 
+from .. import safety
 from .. import state as _state
 from ..cli_backend import INSTALL_HINT
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
-from ..helpers import j, path_hash
+from ..helpers import j
 from ..agent_registry import get_registry, AgentInfo
 from .messaging import send_msg
-from .reservations import cleanup_expired_reservations
+from .reservations import cleanup_expired_reservations, release_own
 
 
 _backend = None
@@ -44,6 +45,9 @@ def register_agent(capabilities: List[str] = None) -> dict:
     """Register this agent in the team registry.
 
     Other agents in the same team can discover us and see what workspace we're in.
+    This is the ONLY writer of `<team>/agents/<AGENT>.json` in this module (one function,
+    atomic and private: 0600, a symlink is replaced, never followed). AGENT is validated
+    at startup, so it is a safe file name.
     """
     from ..state import agent_registry_dir
 
@@ -58,10 +62,19 @@ def register_agent(capabilities: List[str] = None) -> dict:
         "last_seen": datetime.now().isoformat(),
     }
 
-    with open(reg_file, "w", encoding="utf-8") as f:
-        json.dump(registration, f)
+    safety.write_atomic(reg_file, json.dumps(registration))
 
     return registration
+
+
+def _init_error(message: str, hint: str = "") -> str:
+    return j(
+        {
+            "error": message,
+            "hint": hint or "Provide a valid directory path with ws parameter, or ensure current directory exists.",
+            "available_teams": get_available_teams(),
+        }
+    )
 
 
 async def tool_init(args: dict) -> str:
@@ -73,34 +86,51 @@ async def tool_init(args: dict) -> str:
     - .reservations/ (file locks)
 
     Args:
-        ws: Workspace directory to join. Each workspace is independent.
-        team: Team/project name to join. Can switch teams at runtime.
+        ws: Workspace directory to join. Must exist and be inside the startup workspace or
+            a root in BEADS_ALLOWED_WS (BEADS_ALLOW_ANY_WS=1 lifts that).
+        team: Team/project name to join ([A-Za-z0-9._-], at most 64). Can switch teams at runtime.
         role: Agent role (fe/be/mobile/devops/qa/etc). Used for task filtering.
-        leader: If True, this agent can assign tasks to others.
+        leader: Informational flag shown to teammates. It is self-granted, so no check may rely on it.
         start_tui: Deprecated/no-op. Kept for backward compatibility; use village_tui() manually.
+
+    All-or-nothing: WS, TEAM, role and leader change only when every check and every
+    step succeeded. Any failure puts them back as they were.
     """
-    if args.get("ws"):
-        _state.WS = os.path.abspath(args["ws"])
+    # 1. Validate everything first. Nothing has changed yet.
+    new_ws = _state.WS
+    new_team = _state.TEAM
+    try:
+        if args.get("ws"):
+            roots, allow_any = _state.allowed_ws_roots()
+            new_ws = safety.resolve_ws(args["ws"], roots, allow_any)
+        if args.get("team"):
+            new_team = safety.validate_team(args["team"])
+    except safety.ArgError as e:
+        return _init_error(str(e))
+    if not os.path.isdir(new_ws):
+        return _init_error(f"workspace not found: {new_ws}")
 
-    if args.get("team"):
-        _state.TEAM = args["team"]
-
-    if args.get("role"):
+    # 2. Commit, run the rest, and roll back on any failure.
+    before = (_state.WS, _state.TEAM, S.role, S.is_leader, S.team)
+    _state.WS, _state.TEAM = new_ws, new_team
+    if isinstance(args.get("role"), str) and args["role"]:
         S.role = args["role"].lower().strip()
-
     if args.get("leader"):
         S.is_leader = bool(args["leader"])
+    try:
+        result = await _join_workspace()
+    except safety.SafetyError as e:
+        result = {"error": str(e), "hint": "A directory under the workspace or ~/.beads-village is not safe to use."}
+    except BaseException:
+        _state.WS, _state.TEAM, S.role, S.is_leader, S.team = before
+        raise
+    if "error" in result:
+        _state.WS, _state.TEAM, S.role, S.is_leader, S.team = before
+    return j(result)
 
-    if not os.path.isdir(_state.WS):
-        available_teams = get_available_teams()
-        return j(
-            {
-                "error": f"workspace not found: {_state.WS}",
-                "hint": "Provide a valid directory path with ws parameter, or ensure current directory exists.",
-                "available_teams": available_teams,
-            }
-        )
 
+async def _join_workspace() -> dict:
+    """The part of init that touches disk and br. Returns the reply, or {"error", "hint"}."""
     init_args = ["init"]
     local_beads = os.path.join(_state.WS, ".beads")
     if not os.path.isdir(local_beads):
@@ -112,12 +142,7 @@ async def tool_init(args: dict) -> str:
     if result.get("error"):
         err_msg = str(result.get("error", ""))
         if not _ALREADY_INIT_RE.search(err_msg):
-            return j(
-                {
-                    "error": err_msg,
-                    "hint": INSTALL_HINT,
-                }
-            )
+            return {"error": err_msg, "hint": INSTALL_HINT}
 
     mail_dir()
     reservation_dir()
@@ -155,25 +180,19 @@ async def tool_init(args: dict) -> str:
         global_broadcast=True,
     )
 
-    available_teams = get_available_teams()
-
     # Backward-compatible no-op: keep accepting start_tui without auto-launching.
     # Dashboard launch is now manual-only via village_tui().
-    tui_started = False
-
-    return j(
-        {
-            "ok": 1,
-            "agent": AGENT,
-            "ws": _state.WS,
-            "team": _state.TEAM,
-            "role": S.role,
-            "is_leader": S.is_leader,
-            "tui_started": tui_started,
-            "available_teams": available_teams,
-            "hint": "Workspace ready. Use 'claim' to get a task, or 'ready' to see available tasks.",
-        }
-    )
+    return {
+        "ok": 1,
+        "agent": AGENT,
+        "ws": _state.WS,
+        "team": _state.TEAM,
+        "role": S.role,
+        "is_leader": S.is_leader,
+        "tui_started": False,
+        "available_teams": get_available_teams(),
+        "hint": "Workspace ready. Use 'claim' to get a task, or 'ready' to see available tasks.",
+    }
 
 
 # How many ranked candidates claim() tries before giving up on races.
@@ -300,7 +319,13 @@ async def tool_claim(_args: dict) -> str:
 
 
 async def tool_done(args: dict) -> str:
-    """Close task and sync with actionable errors."""
+    """Close task and sync with actionable errors.
+
+    Only the owner closes: the issue is read fresh, `safety.assert_owner` runs on it
+    (unassigned issues are open to anyone), and the close carries `--if-unchanged
+    <updated_at>` so the issue cannot change between the check and the write.
+    `force` skips the acceptance check only, never the ownership check.
+    """
     issue_id = args.get("id", S.issue)
     if not issue_id:
         return j(
@@ -309,16 +334,41 @@ async def tool_done(args: dict) -> str:
                 "hint": "Provide an issue ID, or use 'claim' first to set current task.",
             }
         )
+    try:
+        issue_id = safety.validate_issue_id(issue_id)
+        msg = safety.opt_str(args, "msg", "completed", 50_000)
+    except safety.ArgError as e:
+        return j({"error": str(e)})
 
-    msg = args.get("msg", "completed")
+    shown = await br("show", issue_id)
+    issue = shown[0] if isinstance(shown, list) and shown else shown
+    if isinstance(issue, dict) and issue.get("error"):
+        return j(
+            {
+                "error": issue["error"],
+                "hint": f"Failed to read issue '{issue_id}'. Use 'show' to verify issue exists.",
+            }
+        )
+    try:
+        safety.assert_owner(issue, AGENT)
+    except safety.NotOwner as e:
+        return j(
+            {
+                "ok": 0,
+                "error": str(e),
+                "hint": "Your id is BEADS_AGENT. If this is your own claim from an earlier session, "
+                "start with the same BEADS_AGENT (the default agent-<pid> changes on restart) or use reclaim().",
+            }
+        )
+    token = issue.get("updated_at")
+    if not isinstance(token, str) or not token:
+        return j({"ok": 0, "error": "cannot verify the issue state (no updated_at)"})
 
     # Definition of done: refuse while acceptance items are unticked.
     if not args.get("force"):
         from .issues import unchecked_acceptance
 
-        shown = await br("show", issue_id)
-        issue = shown[0] if isinstance(shown, list) and shown else shown
-        left = unchecked_acceptance(issue) if isinstance(issue, dict) else []
+        left = unchecked_acceptance(issue)
         if left:
             return j(
                 {
@@ -329,24 +379,25 @@ async def tool_done(args: dict) -> str:
                 }
             )
 
-    r = await br("close", issue_id, "--reason", msg)
+    r = await br("close", issue_id, "--reason", msg, "--if-unchanged", token)
     if isinstance(r, dict) and r.get("error"):
+        changed = r.get("code") == "UPDATE_PRECONDITION_FAILED"
         return j(
             {
                 "error": r["error"],
-                "hint": f"Failed to close issue '{issue_id}'. Use 'show' to verify issue exists.",
+                "hint": "The issue changed after it was read. Run 'show', then call done() again."
+                if changed
+                else f"Failed to close issue '{issue_id}'. Use 'show' to verify issue exists.",
             }
         )
 
+    locks_left = False
     if S.reserved_files:
-        for path in list(S.reserved_files):
-            res_file = os.path.join(reservation_dir(), f"{path_hash(path)}.json")
-            if os.path.exists(res_file):
-                try:
-                    os.remove(res_file)
-                except Exception:
-                    pass
-        S.reserved_files.clear()
+        try:
+            release_own(list(S.reserved_files))  # our own locks only, exclusive and shared
+            S.reserved_files.clear()
+        except safety.LockTimeout:
+            locks_left = True  # the issue is closed; the locks expire or release() frees them
 
     await send_msg(f"done:{issue_id}", msg, importance="high")
 
@@ -361,7 +412,8 @@ async def tool_done(args: dict) -> str:
         {
             "ok": 1,
             "done": S.done,
-            "hint": "Task completed. Restart session for best performance (1 task = 1 session pattern).",
+            "hint": "Task closed, but the lock directory was busy: call release() to free your files."
+            if locks_left
+            else "Task completed. Restart session for best performance (1 task = 1 session pattern).",
         }
     )
-

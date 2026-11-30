@@ -85,7 +85,7 @@ async def test_done_refuses_with_unchecked_ac_unless_forced():
     async def fake(*a, **k):
         calls.append(a[0])
         if a[0] == "show":
-            return [{"acceptance_criteria": "- [ ] tests pass"}]
+            return [{"id": "x-1", "updated_at": "2026-01-01T00:00:00Z", "acceptance_criteria": "- [ ] tests pass"}]
         return [{"id": "x-1"}]
 
     with patch.object(lc, "br", side_effect=fake), \
