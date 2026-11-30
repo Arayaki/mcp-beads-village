@@ -24,7 +24,7 @@ Combines [Beads Rust](https://github.com/Dicklesworthstone/beads_rust) (`br`, is
 npx beads-village --setup
 ```
 
-`npx` runs the newest published release. To run one you have reviewed: `npx beads-village@<version> --setup`.
+`npx` runs the newest published release (this file describes 2.0.0; see [CHANGELOG.md](CHANGELOG.md)). To run one you have reviewed: `npx beads-village@<version> --setup`, for example `npx beads-village@2.0.0 --setup`.
 
 The setup wizard will:
 1. Offer to install `br` (beads_rust) at a pinned, checksum-verified version (default: skip)
@@ -408,7 +408,7 @@ npx beads-village@<version> --help
 ## Changelog
 
 <details>
-<summary><strong>Unreleased</strong> - MCP 2026-07-28 & Backend Fixes</summary>
+<summary><strong>v2.0.0</strong> - br only, strict arguments, security hardening, MCP 2026-07-28 (full notes: <a href="CHANGELOG.md">CHANGELOG.md</a>)</summary>
 
 **Security hardening** (see [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)):
 - Strict tool schemas: unknown arguments, wrong types and out-of-range values fail with `-32602`; ids, team, agent and role names are pattern-checked; `intent` and `full` are declared on every tool except `find`/`resume`
