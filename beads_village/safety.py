@@ -72,6 +72,7 @@ TEAM_PATTERN = _NO_DOTDOT + r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 AGENT_PATTERN = _NO_DOTDOT + r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}"
 # br ids: prefix-hash, optional ".N" children (br-42.1, mcp-beads-village-x1y).
 ID_PATTERN = _NO_DOTDOT + r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+ROLE_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}"  # init/assign `role`, registry entries
 
 _TEAM_RE = re.compile(TEAM_PATTERN)
 _AGENT_RE = re.compile(AGENT_PATTERN)

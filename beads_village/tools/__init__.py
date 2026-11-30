@@ -1,4 +1,4 @@
-from ..safety import AGENT_PATTERN, ID_PATTERN, TEAM_PATTERN
+from ..safety import AGENT_PATTERN, ID_PATTERN, ROLE_PATTERN, TEAM_PATTERN
 from .lifecycle import tool_init, tool_claim, tool_done
 from .issues import tool_add, tool_assign, tool_ls, tool_show, tool_update
 from .batch import tool_batch
@@ -32,7 +32,6 @@ from .br_tools import (
 # numeric strings ("10") for clients that send numbers as text; strings may
 # not contain NUL. Bounds are sanity limits: a tool may clamp further.
 MAX_TEXT = 50_000  # long free text: desc, plan, note, body
-ROLE_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}"
 LABEL_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}"
 DEP_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
 STATUS_PATTERN = r"[a-z_]{1,32}"

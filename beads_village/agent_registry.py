@@ -45,7 +45,7 @@ LOCK_TIMEOUT = 0.5  # seconds; a busy lock skips the update instead of stalling 
 HEARTBEAT_MIN_INTERVAL = 5.0  # seconds between heartbeat writes per process; online window is 300 s
 ONLINE_WINDOW = 300
 
-_ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")  # same shape as tools ROLE_PATTERN
+_ROLE_RE = re.compile(safety.ROLE_PATTERN)  # the one definition, shared with the tool schemas
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
