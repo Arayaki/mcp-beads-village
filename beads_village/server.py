@@ -21,7 +21,8 @@ from typing import Any, Dict, Optional
 
 from . import __version__
 from .helpers import j
-from .tools import TOOLS
+from .dispatch import call_tool
+from .tools import TOOLS, UNGATED
 from .resources import list_resources, read_resource
 
 SERVER_NAME = "beads-village"
@@ -119,7 +120,7 @@ def _tool_defs() -> list:
 
 
 # Tools that already budget their own output.
-_UNGATED = {"find", "resume"}
+_UNGATED = UNGATED
 
 
 def _gate(name: str, text: str, intent: str, full: bool) -> str:
@@ -181,46 +182,25 @@ def _tool_result(text: str) -> dict:
 
 async def _call_tool(req_id: Any, params: dict) -> dict:
     name = params.get("name", "")
-    args = params.get("arguments") or {}
+    args = params.get("arguments")
 
-    if name not in TOOLS:
+    # `name` comes from the wire: an unhashable value must not reach `in TOOLS`.
+    if not isinstance(name, str) or name not in TOOLS:
         # Spec: unknown tool is an Invalid params protocol error.
         return _error(
             req_id,
             ERR_INVALID_PARAMS,
-            f"Unknown tool: {name}. Available tools: {', '.join(TOOLS.keys())}",
+            f"Unknown tool: {name if isinstance(name, str) else '?'}. Available tools: {', '.join(TOOLS.keys())}",
         )
 
-    try:
-        # Output gate controls, read by the server, not by the tool.
-        args = dict(args)
-        intent = str(args.pop("intent", "") or "")
-        full = bool(args.pop("full", False))
-        if name == "batch" and not intent and args.get("queries"):
-            intent = " ".join(map(str, args["queries"]))
-
-        result = await TOOLS[name]["fn"](args)
+    # Validation, intent/full handling and error scrubbing live in dispatch.
+    out = await call_tool(name, args)
+    if out.ok:
         _heartbeat()
-        return {"jsonrpc": "2.0", "id": req_id, "result": _tool_result(_gate(name, result, intent, full))}
-    except Exception as e:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": j(
-                            {
-                                "error": str(e),
-                                "hint": f"Tool '{name}' failed. Try 'doctor' to check workspace health.",
-                            }
-                        ),
-                    }
-                ],
-                "isError": True,
-            },
-        }
+        text = _gate(name, out.text, out.intent, out.full)
+    else:
+        text = out.text
+    return {"jsonrpc": "2.0", "id": req_id, "result": _tool_result(text)}
 
 
 async def _dispatch(method: str, params: dict, req_id: Any, modern: bool) -> dict:
