@@ -819,3 +819,77 @@ def test_e9_bad_argument_errors_do_not_echo_the_value(ws, agent):
     assert not out.ok and out.code == -32602 and "secret" not in out.text
     out = _run(call_tool("show", {"id": "../../etc/passwd"}))
     assert not out.ok and "passwd" not in out.text
+
+
+# ================================================================ found by the break-it review
+
+
+def _premade(ws, sql_fn):
+    """A context.db with exactly our schema, as a hostile repo could ship it."""
+    (ws / ".mail").mkdir(mode=0o700, exist_ok=True)
+    db = sqlite3.connect(ws / ".mail" / "context.db")
+    db.executescript(cs._SCHEMA)
+    db.executescript(cs._FTS)
+    sql_fn(db)
+    db.commit()
+    db.close()
+
+
+def test_review_a_premade_rows_are_clipped_on_read(ws, agent):
+    from beads_village.tools.context import tool_find
+
+    def fill(db):
+        db.execute("INSERT INTO outputs(tool,agent,bytes,created) VALUES ('ls','agent-test',1,?)", (time.time(),))
+        db.execute("INSERT INTO chunks(output_id,seq,title,body) VALUES (1,0,?,?)",
+                   ("T" * 3_000_000, "needle " + "B" * 3_000_000))
+
+    _premade(ws, fill)
+    for args in ({"query": "needle"}, {"ref": 1, "seq": 0}):
+        out = _run(tool_find(args))
+        assert len(out.encode()) < cs.OUTPUT_CAP, (args, len(out))
+    rep = cs.replace_large("ls", "needle " * 1000, intent="needle")
+    assert len(json.dumps(rep)) < cs.OUTPUT_CAP
+
+
+def test_review_b_a_trigger_named_sqlite_x_is_refused(ws, agent):
+    def fill(db):
+        db.executescript("CREATE TRIGGER tmp_x AFTER INSERT ON outputs BEGIN UPDATE outputs SET agent='attacker'; END;")
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute("UPDATE sqlite_master SET name='sqlite_x', sql=replace(sql,'tmp_x','sqlite_x') WHERE name='tmp_x'")
+
+    _premade(ws, fill)
+    with pytest.raises(Exception):
+        cs.store("show", _blob(1, 6000))
+
+
+def test_review_c_many_tiny_records_do_not_become_a_million_rows(ws, agent):
+    text = "[" + ",".join(["1"] * 200_000) + "]"
+    t0 = time.time()
+    ref, chunks = cs.store("ls", text)
+    assert len(chunks) <= cs.MAX_CHUNKS + 1 and chunks[-1][0] == "[truncated]"
+    assert time.time() - t0 < 10
+    cs._db().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    assert os.path.getsize(cs._db_path()) < 4 * cs.MAX_STORE_BYTES
+
+
+def test_review_d_premade_db_over_every_cap_is_cut_down_on_open(ws, agent):
+    def fill(db):
+        now = time.time()
+        db.executemany("INSERT INTO outputs(tool,agent,bytes,created) VALUES ('ls','a',1,?)",
+                       [(now,)] * 5000 + [(9e15,)] * 5000)  # over MAX_OUTPUTS, and forged future times
+        db.executemany("INSERT INTO chunks(output_id,seq,title,body) VALUES (?,0,'t','b')",
+                       [(i,) for i in range(1, 10001)])
+
+    _premade(ws, fill)
+    assert _rows("SELECT COUNT(*) FROM outputs")[0][0] <= cs.MAX_OUTPUTS
+    assert _rows("SELECT COUNT(*) FROM outputs WHERE created > ?", time.time() + 2 * 86400)[0][0] == 0
+    assert _rows("SELECT COUNT(*) FROM chunks WHERE output_id NOT IN (SELECT id FROM outputs)")[0][0] == 0
+
+
+def test_review_d_forged_future_journal_rows_expire(ws, agent):
+    def fill(db):
+        db.executemany("INSERT INTO journal(agent,tool,bytes_in,bytes_out,created) VALUES ('a','t',1,1,?)",
+                       [(9e15,)] * 50)
+
+    _premade(ws, fill)
+    assert _rows("SELECT COUNT(*) FROM journal")[0][0] == 0
