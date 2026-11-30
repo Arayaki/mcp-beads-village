@@ -36,7 +36,10 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    it reads the issues fresh, calls `safety.assert_owner` on each, and refuses
    the whole call with code `NOT_OWNER` if one is another agent's. For `update`
    and `close` it also adds `--if-unchanged <updated_at>` from that read, so the
-   check and the write cannot race. Tools do not check by hand, so a new tool
+   check and the write cannot race. Because br has no such flag for `defer`,
+   `undefer`, `delete` and `dep add`, the sink holds one cross-process lock per
+   workspace (`owner.lock` in `~/.beads-village/.workspaces/<hash>/`) across the
+   read and the write of every guarded command. Tools do not check by hand, so a new tool
    cannot skip it. Unassigned issues stay open to everyone. `delete` skips an
    already closed issue (cleanup of old closed issues is maintenance).
    Taking over another agent's claim goes through `reclaim` only
@@ -92,27 +95,33 @@ The Windows branch of `file_lock` is untested.
 
 Known limits:
 
-- **Owner check window.** `update` and `close` are tied to the checked issue by
-  `--if-unchanged`. `defer`, `undefer`, `delete` and `dep add` have no such
-  flag in br 0.7.6, so another process can change the claim between the sink's
-  read and the write (a few milliseconds). `create --deps blocks:<id>` adds a
-  dependency to an issue another agent owns and is not guarded.
+- **Owner check covers village agents only.** The read-check-write runs under one
+  lock, so two Beads Village servers cannot interleave (a write that waits on br's
+  own DB lock for seconds is still ordered). A process that runs `br` directly, or
+  `br sync --import-only` after a `git pull` of a hostile `issues.jsonl` (it can
+  rewrite an assignee; `sync` does not go through the sink), is not covered.
+  `create --deps blocks:<id>` adds a dependency to an issue another agent owns and
+  is not guarded.
 - **A closed issue can be deleted by anyone** through `cleanup(issues=true)`
   (it has no claim left). `assign` now needs the issue to be unassigned or yours.
 - **Whole-workspace locks.** `.`, `**`, `**/*`, `*/**` (no literal character and
-  a `**`) are refused. Wide locks like `**/*.py` or `[!x]**`, or many directory
-  locks, are still granted: at most 100 per agent, ttl 1 hour, advisory.
+  a `**`) are refused. The check is syntactic: `**|`, `[!x]**`, `**/[!x]`,
+  `*/*/*/*`, `**/*.py` and many directory locks are still granted although they
+  block most paths. Bounded by 100 per agent, ttl 1 hour, advisory.
 - **More than 1000 live lock files** (about 11 agent ids at the quota of 100, or a
   hostile repo) close `reserve` until files expire (at most 1 hour). Expired files
-  are removed first and the error names the agent ids holding the most. Reads work.
+  (and unusable ones older than an hour by mtime, past or future) are removed
+  first and the error names the agent ids holding the most. Reads work. A rejected
+  `reserve` reads the directory once (20 000 files: about 0.8 s under the lock).
 - **Lock scan cost.** A lock whose literal prefix matches the requested path (or
   that starts with a wildcard) is matched by a small automaton, with a lazy
   transition cache per pattern. Worst case measured: 980 locks of 1000
   characters, 8 wildcards each, against a 1000 character path: about 0.3 s under the
   flock (it was about 1.2 s). The event loop is blocked meanwhile.
 - **Store size.** `context.db` is capped at 40 MiB of pages plus a 4 MiB WAL (the
-  16 MiB text cap alone allowed about 46 MB plus a 49 MB WAL). The oldest outputs go
-  first. A same-user process can still fill the disk another way.
+  16 MiB text cap alone allowed about 46 MB plus a 49 MB WAL). The FTS index is
+  merged first when the file looks full (evicted rows linger in it), then the
+  oldest outputs go. A same-user process can still fill the disk another way.
 - **Stored output and mail are per agent id, and the id is self-chosen.** The
   context store and the mail databases live in `~/.beads-village/` (outside the
   repo), so a repo cannot ship one. Another same-user process can still write rows
