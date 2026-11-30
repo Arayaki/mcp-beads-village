@@ -257,7 +257,7 @@ async def tool_sync(args: dict) -> str:
                 results.append({"ok": True, **_compact_sync(cmd, out)})
             else:
                 msg = _json_error_message(out) or err[:200] or f"br exited with code {r.returncode}"  # never blank: a step that failed says so
-                step = {"ok": False, "cmd": " ".join(cmd[1:3]), "err": msg}
+                step = {"ok": False, "cmd": " ".join(cmd[1:3]), "err": _plain(msg, 400)}
                 if "--flush-only" in cmd and _flush_refused(msg):
                     # br's own advice is `--force` or an unguarded import: say what a person does instead (R12 P3-2, P3-5).
                     step["err"], step["hint"] = _plain(msg.split("\nHint:")[0], 400), FLUSH_HINT
@@ -265,7 +265,7 @@ async def tool_sync(args: dict) -> str:
                         step["ids"] = _rows_only_in_the_jsonl(msg)
                 results.append(step)
         except Exception as e:
-            results.append({"ok": False, "cmd": " ".join(cmd[1:3]), "err": str(e)[:100]})
+            results.append({"ok": False, "cmd": " ".join(cmd[1:3]), "err": str(e)[:100] or type(e).__name__})
     return j({"ok": 1 if all(x["ok"] for x in results) else 0, "results": results})
 
 

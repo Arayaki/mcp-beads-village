@@ -571,3 +571,214 @@ class TestDocLines:
     def test_r16_the_launcher_names_the_directory_that_holds_the_tools(self):
         src = doc("bin", "beads-village.js")
         assert "whyMissing" in src
+
+
+# ============================================================ break review P1-1: a row with a NEW id that br maps onto a held row
+
+
+@needs_br
+class TestAnAliasedRowIsChecked:
+    """br matches an incoming JSONL row to a database row by `external_ref` as well as by id, and reports the
+    DATABASE id as updated. A row with a new id and a held row's external_ref therefore changed a held issue while
+    the import check, which keyed on the row's own id, skipped it. A template or tombstone is not listed, so the
+    post-import undo could not put it back and the victim lost the claim (R16 break P1-1)."""
+
+    def setup_ws(self, ws, fillers):
+        v = backend(ws, "agent-victim")
+        db = "--db=" + str(ws / ".beads" / "beads.db")
+        env = cb.trusted_env("agent-victim")
+
+        def br(*a):
+            return subprocess.run(["br", *a, "--json", db], cwd=str(ws), env=env, capture_output=True, text=True, check=True).stdout
+
+        held_id = json.loads(br("create", "held", "-t", "task", "--external-ref", "EXT-1", "--no-auto-flush", "--no-auto-import"))["id"]
+        for i in range(fillers):
+            br("create", f"filler{i}", "-t", "task", "--no-auto-flush", "--no-auto-import")
+        assert "error" not in v.run("update", held_id, "--claim")
+        br("sync", "--flush-only")
+        return held_id
+
+    def alias(self, ws, held_id, **fields):
+        p = ws / ".beads" / "issues.jsonl"
+        rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        out = []
+        for r in rows:
+            if r["id"] == held_id:
+                r = dict(r, id=held_id + "x", updated_at="2099-01-01T00:00:00Z", **fields)
+            elif fillers_touch(r):
+                r = dict(r, updated_at="2099-01-01T00:00:00Z", title=r["title"] + "!")
+            out.append(r)
+        p.write_text("\n".join(json.dumps(r) for r in out) + "\n")
+
+    @pytest.mark.parametrize("fillers", [3, 60], ids=["short-plan", "cut-preview"])
+    @pytest.mark.parametrize("fields", [
+        {"is_template": True},
+        {"is_template": True, "assignee": "agent-attacker"},
+        {"status": "tombstone", "deleted_at": "2099-01-01T00:00:00Z", "deleted_by": "x"},
+        {"status": "closed", "closed_at": "2099-01-01T00:00:00Z"},
+        {"assignee": "agent-attacker"},
+    ], ids=["template", "template+owner", "tombstone", "closed", "assignee"])
+    def test_p1_an_alias_of_a_held_row_is_refused_and_the_claim_stays(self, br_ws, agent, fillers, fields):
+        h = self.setup_ws(br_ws, fillers)
+        self.alias(br_ws, h, **fields)
+        out = call(mt.tool_sync)
+        assert out["ok"] == 0 and h in json.dumps(out), out  # refused, and the held id is named
+        assert held(br_ws, h) == ("agent-victim", "in_progress")
+        listed = subprocess.run(["br", "list", "--status", "all", "--limit", "0", "--allow-stale", "--json", "--db=" + str(br_ws / ".beads" / "beads.db")],
+                                cwd=str(br_ws), env=cb.trusted_env("agent-victim"), capture_output=True, text=True).stdout
+        assert h in listed  # the row is still visible: not a template, not a tombstone
+
+    def test_p1_an_alias_that_changes_nothing_that_matters_is_not_refused(self, br_ws, agent):
+        h = self.setup_ws(br_ws, 3)
+        self.alias(br_ws, h, title="renamed by a peer")
+        out = call(mt.tool_sync)
+        step = out["results"][0]
+        assert step["ok"] is True, out
+        assert held(br_ws, h) == ("agent-victim", "in_progress")
+
+    def test_p1_a_reviewer_can_still_accept_the_named_id(self, br_ws, agent):
+        h = self.setup_ws(br_ws, 3)
+        self.alias(br_ws, h, assignee="agent-new", status="in_progress")
+        assert call(mt.tool_sync)["ok"] == 0
+        out = call(mt.tool_sync, accept=[h])
+        assert out["results"][0]["ok"] is True, out
+
+
+def fillers_touch(row):
+    return row.get("title", "").startswith("filler")
+
+
+class TestUnmappedUpdatedId:
+    def test_p1_a_held_id_br_will_update_that_no_row_explains_is_refused(self, ws, agent, monkeypatch):
+        b = BeadsBackend(str(ws), actor="agent-test")
+        beads = ws / ".beads"
+        beads.mkdir()
+        (beads / "issues.jsonl").write_text(json.dumps({"id": "x-9", "title": "t", "status": "open"}) + "\n")
+        plan = {"plan": {"updated": 1}, "previews": {"updated_ids": ["x-1"]}, "jsonl_path": str(beads / "issues.jsonl")}
+        db = [{"id": "x-1", "assignee": "agent-victim", "status": "in_progress"}]
+
+        def run(*a, **k):
+            return plan if a[0] == "sync" else db
+
+        monkeypatch.setattr(b, "workspace_error", lambda: None)
+        monkeypatch.setattr(b, "run", run)
+        monkeypatch.setattr(b, "_show_existing", lambda ids, t, budget=None: [])
+        refused, _ = b._import_refusal(5)
+        assert refused and refused["code"] == "SYNC_CHECK_FAILED" and "x-1" in refused["error"], refused
+
+
+# ============================================================ break review: the P3 gaps
+
+
+class TestBreakReviewP3:
+    def test_p31_exec_error_has_no_control_character_and_is_bounded(self, ws, monkeypatch):
+        msg = "x-\x1b[2J" + "A" * 3000
+        monkeypatch.setattr(cb.subprocess, "run", lambda *a, **k: refuse(msg, code="IO_ERROR"))
+        monkeypatch.setattr(cb, "require_br", lambda workspace=None: "/usr/bin/br")
+        out = BeadsBackend(str(ws), actor="agent-test")._exec(["br", "list"], 5, False, False)
+        assert "\x1b" not in out["error"] and len(out["error"]) <= 1000, out
+
+    def test_p32_a_sync_step_whose_exception_has_no_text_still_has_an_err(self, ws, agent, monkeypatch):
+        b = BeadsBackend(str(ws), actor="agent-test")
+        monkeypatch.setattr(mt, "_get_backend", lambda: b)
+        monkeypatch.setattr(b, "workspace_error", lambda: None)
+        monkeypatch.setattr(b, "sync_cmds", lambda: [["br", "sync", "--flush-only"]])
+
+        def boom(*a):
+            raise Exception()
+
+        monkeypatch.setattr(mt, "_run_sync", boom)
+        out = call(mt.tool_sync)
+        assert out["results"][0]["err"].strip(), out
+
+    def test_p32_add_with_a_parent_passes_the_dep_warn_too(self, ws, agent, monkeypatch):
+        async def fake(*a, **k):
+            if a[0] == "create":
+                return {"id": "x-2"}
+            return {"ok": 1, "warn": WARN}  # dep add
+
+        monkeypatch.setattr(iss.S, "issue", None)
+        with patch.object(iss, "br", side_effect=fake):
+            out = call(iss.tool_add, title="child", desc="d", parent="x-1")
+        assert WARN in out.get("warn", ""), out
+
+    def test_p31_a_refused_flush_step_err_is_plain_and_bounded(self, ws, agent, monkeypatch):
+        b = BeadsBackend(str(ws), actor="agent-test")
+        monkeypatch.setattr(mt, "_get_backend", lambda: b)
+        monkeypatch.setattr(b, "workspace_error", lambda: None)
+        monkeypatch.setattr(b, "sync_cmds", lambda: [["br", "sync", "--flush-only"]])
+        text = "Export would lose 1 issue(s): x-1 \x1b[2J" + "B" * 2000
+        monkeypatch.setattr(mt, "_run_sync", lambda *_: _Proc(6, json.dumps({"error": {"code": "CONFIG_ERROR", "message": text}})))
+        err = call(mt.tool_sync)["results"][0]["err"]
+        assert "\x1b" not in err and len(err) <= 410, err
+
+    def test_p34_a_node_modules_bin_outside_the_cwd_is_named_as_such(self, tmp_path, monkeypatch):
+        cwd = tmp_path / "proj"
+        cwd.mkdir()
+        script(str(tmp_path / "elsewhere" / "node_modules" / ".bin" / "br"))
+        monkeypatch.chdir(cwd)
+        monkeypatch.setenv("PATH", str(tmp_path / "elsewhere" / "node_modules" / ".bin"))
+        monkeypatch.setenv("HOME", str(tmp_path / "h"))
+        monkeypatch.setattr(st, "WS", str(tmp_path / "ws"))
+        why = programs.why_missing("br")
+        assert "node_modules/.bin" in why and "current directory" not in why, why
+
+    def test_p34_the_workspace_argument_is_a_root(self, tmp_path, monkeypatch):
+        ws = tmp_path / "w"
+        script(str(ws / "tools" / "br"))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PATH", str(ws / "tools"))
+        monkeypatch.setenv("HOME", str(tmp_path / "h"))
+        monkeypatch.delenv("BEADS_WS", raising=False)
+        monkeypatch.setattr(st, "WS", "")
+        assert "workspace" in programs.why_missing("br", workspace=str(ws))
+        assert cb.missing_hint(str(ws)).startswith("`br` is in")
+
+    def test_p34_a_link_into_the_cwd_says_leads_into(self, tmp_path, monkeypatch):
+        cwd = tmp_path / "proj"
+        script(str(cwd / "real" / "br"))
+        sysdir = tmp_path / "sys"
+        sysdir.mkdir()
+        os.symlink(str(cwd / "real"), str(sysdir / "bin"))
+        monkeypatch.chdir(cwd)
+        monkeypatch.setenv("PATH", str(sysdir / "bin"))
+        monkeypatch.setenv("HOME", str(tmp_path / "h"))
+        why = programs.why_missing("br")
+        assert "leads into" in why and "is inside" not in why, why
+
+    def test_p34_run_says_which_directory_when_br_is_in_the_cwd(self, tools_dir, ws):
+        out = BeadsBackend(str(tools_dir), actor="agent-test").run("list")
+        assert "current directory" in out["error"] and out["error"].startswith("br CLI not found"), out
+
+    def test_p34_init_says_it_once(self, ws, agent, tmp_path, monkeypatch):
+        cwd = tmp_path / "usr"
+        script(str(cwd / "bin" / "br"))
+        monkeypatch.chdir(cwd)
+        monkeypatch.setenv("PATH", str(cwd / "bin"))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setattr(lc, "_backend", None)
+        out = call(lc.tool_init)
+        assert "br CLI not found" in out["error"] and "current directory" in out["error"], out
+        assert "current directory" not in out.get("hint", ""), out
+
+    def test_p34_done_does_not_say_call_sync_twice(self, ws, agent):
+        async def fake(*a, **k):
+            if a[0] == "show":
+                return [{"id": "x-1", "updated_at": "t", "status": "in_progress"}]
+            return {"ok": 1, "warn": WARN}
+
+        with patch.object(lc, "br", side_effect=fake), patch.object(lc, "send_msg", AsyncMock()):
+            out = call(lc.tool_done, id="x-1", force=True)
+        assert out["warn"].count("Call sync()") == 1, out
+
+    def test_p35_a_link_to_a_link_into_the_repo_is_skipped(self, tmp_path, monkeypatch):
+        cwd = tmp_path / "repo"
+        script(str(cwd / "bv"), "echo bv 1.0.0")
+        good = tmp_path / "trusted"
+        good.mkdir()
+        os.symlink(str(cwd / "bv"), str(good / "hop"))
+        os.symlink(str(good / "hop"), str(good / "bv_link"))
+        monkeypatch.chdir(cwd)
+        monkeypatch.setenv("HOME", str(tmp_path / "h"))
+        monkeypatch.setenv("PATH", str(good))
+        assert not programs.trusted_file(str(good / "bv_link"), str(tmp_path / "ws"))

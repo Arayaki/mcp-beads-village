@@ -306,6 +306,7 @@ def br_version_warning(workspace: Optional[str] = None) -> str:
 
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_CONTROL_KEEP_LINES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")  # newline and tab stay: `\nHint:` is cut on them
 
 
 class _Warned(list):
@@ -1021,6 +1022,11 @@ class BeadsBackend:
         # check. Rows br will write (or, with a cut preview, any row of the file) that `list` did not show
         # are read with `show`, which does (R10 break 2 P1-1).
         missing = [r["id"] for r in rows if r["id"] not in have and (wanted is None or r["id"] in wanted)]
+        # br matches an incoming row to a database row by `external_ref` as well as by id, and names the DATABASE id
+        # as updated (R16 break P1-1): a row with a new id can change a held row. So the rows br will update are read
+        # too, whatever the JSONL calls them.
+        jsonl_ids = {r["id"] for r in rows}
+        missing += [i for i in sorted(wanted or ()) if i not in have and i not in jsonl_ids and i not in missing]
         if missing:
             # about two `show` calls per row br has never heard of (it fails the whole call for one), so the budget grows
             # with the rows and stops at 300 calls (R14 break P2-3)
@@ -1036,24 +1042,45 @@ class BeadsBackend:
                     "`br sync --import-only` (or `br sync --merge`) by hand. The database and the owners are as they were.",
                 }, _NO_REVIEW
             have.update({r["id"]: r for r in found if isinstance(r, dict) and isinstance(r.get("id"), str)})
+        by_ref: Dict[str, List[str]] = {}
+        for i, r in have.items():
+            if isinstance(i, str) and isinstance(r.get("external_ref"), str) and r["external_ref"]:
+                by_ref.setdefault(r["external_ref"], []).append(i)
         changed = []
         approved, hidden_ok = {}, set()
+        mapped = set()  # database ids some JSONL row explains
         for row in rows:
-            cur = have.get(row.get("id"))
-            if cur is None or (wanted is not None and row["id"] not in wanted):
-                continue
-            if not cur.get("assignee") or cur.get("status") in ("closed", "tombstone"):
-                continue  # nobody holds it
-            # br's own plan (`wanted`) says which rows it will write. "Newer than the database row" is not
-            # re-derived here: br and Python read timestamps differently (nanoseconds, >64 characters, `UTC`,
-            # `:60`). Only when the preview was cut (wanted is None) is every row compared, whatever its age.
-            # A held issue turned into a template drops out of `br list` and out of every later check.
-            if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status") or row.get("is_template"):
-                if row["id"] not in changed:
-                    changed.append(row["id"])
-                approved[row["id"]] = (row.get("assignee") or "", row.get("status") or "")
-                if row.get("is_template"):
-                    hidden_ok.add(row["id"])
+            targets = [row["id"]] if row["id"] in have else []
+            ref = row.get("external_ref")
+            if isinstance(ref, str) and ref:
+                targets += [i for i in by_ref.get(ref, []) if i not in targets]
+            for tid in targets:
+                cur = have[tid]
+                if wanted is not None and tid not in wanted:
+                    continue
+                mapped.add(tid)
+                if not cur.get("assignee") or cur.get("status") in ("closed", "tombstone"):
+                    continue  # nobody holds it
+                # br's own plan (`wanted`) says which rows it will write. "Newer than the database row" is not
+                # re-derived here: br and Python read timestamps differently (nanoseconds, >64 characters, `UTC`,
+                # `:60`). Only when the preview was cut (wanted is None) is every row compared, whatever its age.
+                # A held issue turned into a template drops out of `br list` and out of every later check.
+                if (row.get("assignee") or "") != cur["assignee"] or row.get("status") != cur.get("status") or row.get("is_template"):
+                    if tid not in changed:
+                        changed.append(tid)
+                    approved[tid] = (row.get("assignee") or "", row.get("status") or "")
+                    if row.get("is_template"):
+                        hidden_ok.add(tid)
+        unexplained = [i for i in sorted(wanted or ()) if i not in mapped and isinstance(have.get(i), dict)
+                       and have[i].get("assignee") and have[i].get("status") not in ("closed", "tombstone")]
+        if unexplained:
+            # br will update a held issue and no row of the JSONL can be matched to it (id or external_ref): what it
+            # will write is unknown, so nothing is imported
+            shown = [i for i in unexplained if _valid_id(i)][:20]
+            return {"error": f"cannot check the import: br would update claimed issues that no JSONL row explains ({', '.join(shown)}). "
+                    "Nothing was imported.", "code": "SYNC_CHECK_FAILED", "ids": shown,
+                    "hint": "A person reads `git diff .beads/issues.jsonl` (an `external_ref` shared by two rows?), then reverts it. "
+                    "The database and the owners are as they were."}, _NO_REVIEW
         review = _Review(approved, frozenset(hidden_ok))  # what an `accept` vouches for, per id: `run_import` checks the result against it
         if not changed:
             return None, review
@@ -1154,6 +1181,7 @@ class BeadsBackend:
             if out.get("code") == "SYNC_CONFLICT":
                 # One place for every tool: br's advice is the unguarded import, ours is SYNC_HINT (R12 P3-1).
                 out["error"], out["hint"] = _without_br_advice(out["error"]), SYNC_HINT
+            out["error"] = _CONTROL_KEEP_LINES.sub(" ", out["error"])[:1000]  # a JSONL id can be in br's text: no control character, bounded
             if not out["error"].strip():
                 # the one place an error is made: never empty, so no caller can read it as "no error" (R15 P3-1)
                 out["error"] = f"br refused the command ({out.get('code') or 'no code'})"

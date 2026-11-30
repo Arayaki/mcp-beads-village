@@ -6,7 +6,7 @@ from typing import Optional, List
 
 from .. import safety
 from .. import state as _state
-from ..cli_backend import UNSAFE_HINT, attach_warn, br_version_warning, error_hint, missing_hint
+from ..cli_backend import INSTALL_HINT, UNSAFE_HINT, attach_warn, br_version_warning, error_hint
 from ..state import AGENT, S, get_available_teams, mail_dir, reservation_dir
 from ..helpers import j
 from ..agent_registry import get_registry, AgentInfo
@@ -147,8 +147,8 @@ async def _join_workspace() -> dict:
         if result.get("error"):
             err_msg = str(result.get("error", ""))
             if not _ALREADY_INIT_RE.search(err_msg):
-                # The install line only helps when br is missing; a refused workspace has its own fix.
-                fallback = missing_hint(backend.working_dir) if "br CLI not found" in err_msg else "Run 'doctor' to check the workspace."
+                # The install line only helps when br is missing (the error text already says which directory and why); a refused workspace has its own fix.
+                fallback = INSTALL_HINT if "br CLI not found" in err_msg else "Run 'doctor' to check the workspace."
                 return {"error": err_msg, "hint": error_hint(result, fallback)}
 
     pending = _import_pending(backend)
@@ -441,6 +441,6 @@ async def tool_done(args: dict) -> str:
                 else "Task completed. Restart session for best performance (1 task = 1 session pattern).",
             },
             r,
-            note="Call sync() before you end the session: nobody else will export this close.",
+            note="Do that before you end the session: nobody else will export this close.",
         )
     )

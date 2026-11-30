@@ -210,8 +210,10 @@ def why_missing(name: str, environ=None, workspace: Optional[str] = None) -> str
             continue
         spelled = (_norm(d, windows), _real(d, windows))
         for label, root in where:
-            if root and any(_inside(x, r, windows) for r in _repo_roots([root], _home(), windows) for x in spelled):
-                return (f"`{name}` is in `{_plain(d)}` on PATH, which is inside {label} `{_plain(root)}`, and a program inside the "
+            repo = _repo_roots([root], _home(), windows) if root else []
+            if any(_inside(x, r, windows) for r in repo for x in spelled):
+                verb = "is inside" if any(_inside(spelled[0], r, windows) for r in repo) else "leads into"  # a link: only its target is inside
+                return (f"`{name}` is in `{_plain(d)}` on PATH, which {verb} {label} `{_plain(root)}`, and a program inside the "
                         "directory being served is never run. Start the client from the project folder, not from a directory that holds your tools.")
         if any(_NODE_BIN.search(x) for x in spelled):
             return f"`{name}` is in `{_plain(d)}` on PATH, a node_modules/.bin directory, and the programs a repo ships are never run."
