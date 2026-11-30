@@ -1,3 +1,4 @@
+from ..safety import AGENT_PATTERN, ID_PATTERN, TEAM_PATTERN
 from .lifecycle import tool_init, tool_claim, tool_done
 from .issues import tool_add, tool_assign, tool_ls, tool_show, tool_update
 from .batch import tool_batch
@@ -22,6 +23,28 @@ from .br_tools import (
     tool_undefer,
 )
 
+# ---- input schema conventions (see docs/THREAT-MODEL.md, "Tool arguments") ----
+# dispatch.call_tool validates every call against these schemas before a tool
+# runs. Subset supported: type, properties, required, additionalProperties
+# (unknown arguments are rejected), items, anyOf, enum, minimum/maximum,
+# minLength/maxLength, pattern (implicitly anchored), minItems/maxItems.
+# Rules: null means "omitted"; booleans are strict; integers also accept
+# numeric strings ("10") for clients that send numbers as text; strings may
+# not contain NUL. Bounds are sanity limits: a tool may clamp further.
+MAX_TEXT = 50_000  # long free text: desc, plan, note, body
+ROLE_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}"
+LABEL_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}"
+DEP_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+STATUS_PATTERN = r"[a-z_]{1,32}"
+TOOL_NAME_PATTERN = r"[a-z_]{1,32}"
+# Values that become one argv token for br/bv: must not start with "-".
+NO_LEADING_DASH = r"[^-\s\x00-\x1f][^\x00-\x1f]*"
+
+
+def _ID(description: str) -> dict:
+    return {"type": "string", "pattern": ID_PATTERN, "description": description}
+
+
 TOOLS = {
     "init": {
         "fn": tool_init,
@@ -31,22 +54,30 @@ TOOLS = {
             "properties": {
                 "ws": {
                     "type": "string",
-                    "description": "Workspace path (default: cwd)",
+                    "maxLength": 4096,
+                    "description": "Workspace path (default: cwd). Must be inside the startup workspace or BEADS_ALLOWED_WS.",
                 },
                 "team": {
                     "type": "string",
-                    "description": "Team name to join (default: 'default')",
+                    "pattern": TEAM_PATTERN,
+                    "description": "Team name to join (default: 'default'). Letters, digits, . _ -",
                 },
                 "role": {
                     "type": "string",
+                    "pattern": ROLE_PATTERN,
                     "description": "Agent role (fe/be/mobile/devops/qa). Used for task filtering.",
                 },
                 "leader": {
                     "type": "boolean",
                     "description": "If true, agent can assign tasks to others.",
                 },
+                "start_tui": {
+                    "type": "boolean",
+                    "description": "Deprecated, ignored. Use village_tui().",
+                },
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -58,7 +89,7 @@ TOOLS = {
     "claim": {
         "fn": tool_claim,
         "desc": "Atomically claim the best ready task (ranked by br scheduler). Filters by role if set. Never double-assigns.",
-        "input": {"type": "object", "properties": {}, "required": []},
+        "input": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
@@ -72,11 +103,12 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "Issue ID to close"},
-                "msg": {"type": "string", "description": "What was done"},
+                "id": _ID("Issue ID to close"),
+                "msg": {"type": "string", "maxLength": MAX_TEXT, "description": "What was done"},
                 "force": {"type": "boolean", "description": "Close even with unticked acceptance items"},
             },
             "required": ["id"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -91,31 +123,41 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Actionable title"},
-                "desc": {"type": "string", "description": "Why/what/how context"},
-                "typ": {"type": "string", "description": "task|bug|feature|epic|chore"},
+                "title": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Actionable title"},
+                "desc": {"type": "string", "maxLength": MAX_TEXT, "description": "Why/what/how context"},
+                "typ": {
+                    "type": "string",
+                    "enum": ["task", "bug", "feature", "epic", "chore"],
+                    "description": "task|bug|feature|epic|chore",
+                },
                 "pri": {
                     "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4,
                     "description": "0=critical,1=high,2=normal,3=low,4=backlog",
                 },
                 "tags": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 20,
+                    "items": {"type": "string", "pattern": LABEL_PATTERN},
                     "description": "Role tags: fe,be,mobile,devops,qa",
                 },
                 "deps": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 50,
+                    "items": {"type": "string", "pattern": DEP_PATTERN},
                     "description": "type:id format",
                 },
-                "parent": {"type": "string", "description": "Parent issue ID"},
+                "parent": _ID("Parent issue ID"),
                 "ac": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1000},
                     "description": "Acceptance criteria (checklist)",
                 },
             },
             "required": ["title"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -130,9 +172,10 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "Issue ID to assign"},
+                "id": _ID("Issue ID to assign"),
                 "role": {
                     "type": "string",
+                    "pattern": ROLE_PATTERN,
                     "description": "Role to assign: fe,be,mobile,devops,qa",
                 },
                 "notify": {
@@ -141,6 +184,7 @@ TOOLS = {
                 },
             },
             "required": ["id", "role"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -157,12 +201,14 @@ TOOLS = {
             "properties": {
                 "status": {
                     "type": "string",
+                    "enum": ["open", "closed", "in_progress", "ready", "all"],
                     "description": "open|closed|in_progress|ready|all",
                 },
-                "limit": {"type": "integer", "description": "Max results (default:10)"},
-                "offset": {"type": "integer", "description": "Skip N issues"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Max results (default:10, server caps at 50)"},
+                "offset": {"type": "integer", "minimum": 0, "maximum": 1000000, "description": "Skip N issues"},
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -176,8 +222,9 @@ TOOLS = {
         "desc": "Get full issue details.",
         "input": {
             "type": "object",
-            "properties": {"id": {"type": "string", "description": "Issue ID"}},
+            "properties": {"id": _ID("Issue ID")},
             "required": ["id"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -194,10 +241,13 @@ TOOLS = {
             "properties": {
                 "days": {
                     "type": "integer",
+                    "minimum": 0,
+                    "maximum": 3650,
                     "description": "Delete closed >N days (default:2)",
                 }
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -213,6 +263,7 @@ TOOLS = {
             "type": "object",
             "properties": {"verbose": {"type": "boolean", "description": "Full br report"}},
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -224,7 +275,7 @@ TOOLS = {
     "sync": {
         "fn": tool_sync,
         "desc": "Flush DB to JSONL and import JSONL (br sync). Rarely needed: br auto-flushes.",
-        "input": {"type": "object", "properties": {}, "required": []},
+        "input": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
@@ -238,21 +289,24 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "Issue ID (default: claimed task)"},
-                "plan": {"type": "string", "description": "Implementation plan"},
-                "note": {"type": "string", "description": "Progress note (appended)"},
+                "id": _ID("Issue ID (default: claimed task)"),
+                "plan": {"type": "string", "maxLength": MAX_TEXT, "description": "Implementation plan"},
+                "note": {"type": "string", "maxLength": MAX_TEXT, "description": "Progress note (appended)"},
                 "check": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1000},
                     "description": "Tick acceptance items by number or unique text",
                 },
                 "ac": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1000},
                     "description": "Add acceptance items",
                 },
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {"idempotentHint": False, "destructiveHint": False, "openWorldHint": False},
     },
@@ -264,25 +318,35 @@ TOOLS = {
             "properties": {
                 "ops": {
                     "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
                     "items": {
-                        "type": "object",
-                        "properties": {
-                            "tool": {"type": "string"},
-                            "args": {"type": "object"},
-                        },
-                        "required": ["tool"],
+                        "anyOf": [
+                            {"type": "string", "pattern": TOOL_NAME_PATTERN},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "tool": {"type": "string", "pattern": TOOL_NAME_PATTERN},
+                                    "args": {"type": "object"},
+                                },
+                                "required": ["tool"],
+                                "additionalProperties": False,
+                            },
+                        ]
                     },
-                    "description": "Tool calls to run in order",
+                    "description": "Tool calls to run in order: {tool, args} or just a tool name",
                 },
                 "queries": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 20,
+                    "items": {"type": "string", "maxLength": 500},
                     "description": "Questions to answer from the results; returns only matching chunks",
                 },
                 "stop_on_error": {"type": "boolean", "description": "Stop at first error (default: true)"},
-                "max_chars": {"type": "integer", "description": "Clip each result (default: 2000, 0=off)"},
+                "max_chars": {"type": "integer", "minimum": 0, "maximum": 100000, "description": "Clip each result (default: 2000, 0=off)"},
             },
             "required": ["ops"],
+            "additionalProperties": False,
         },
         "annotations": {"destructiveHint": False, "openWorldHint": True},
     },
@@ -292,18 +356,20 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "What you need"},
-                "ref": {"type": "integer", "description": "Stored output id (from 'stored')"},
-                "seq": {"type": "integer", "description": "Chunk number, with ref"},
-                "limit": {"type": "integer", "description": "Max hits (default 5)"},
+                "query": {"type": "string", "maxLength": 500, "description": "What you need"},
+                "ref": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Stored output id (from 'stored')"},
+                "seq": {"type": "integer", "minimum": 0, "maximum": 1000000, "description": "Chunk number, with ref"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max hits (default 5, capped at 10)"},
             },
+            "required": [],
+            "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     "resume": {
         "fn": tool_resume,
         "desc": "Where was I? <=2 KB: current task, acceptance left, plan, my locks, unread, last errors. Use after compaction or restart.",
-        "input": {"type": "object", "properties": {}},
+        "input": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     "reclaim": {
@@ -312,12 +378,10 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Issue to take over. Omit to just list claims.",
-                }
+                "id": _ID("Issue to take over. Omit to just list claims."),
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -334,24 +398,31 @@ TOOLS = {
             "properties": {
                 "paths": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1024},
                     "description": "Files, directories, or globs (*, **, ?) to lock",
                 },
                 "ttl": {
                     "type": "integer",
-                    "description": "Seconds until expiry (default:600)",
+                    "minimum": 1,
+                    "maximum": 3600,
+                    "description": "Seconds until expiry (default:600, max 3600)",
                 },
-                "reason": {"type": "string", "description": "Why reserving"},
+                "reason": {"type": "string", "maxLength": 500, "description": "Why reserving"},
                 "mode": {
                     "type": "string",
+                    "enum": ["exclusive", "shared"],
                     "description": "exclusive (default) or shared",
                 },
                 "region": {
                     "type": "string",
+                    "maxLength": 500,
                     "description": "Edit scope hint (e.g., 'auth middleware lines 50-120')",
                 },
             },
             "required": ["paths"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -368,11 +439,13 @@ TOOLS = {
             "properties": {
                 "paths": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 50,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1024},
                     "description": "Files to unlock (empty=all)",
                 }
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -384,7 +457,7 @@ TOOLS = {
     "reservations": {
         "fn": tool_reservations,
         "desc": "List active file locks. Check before editing.",
-        "input": {"type": "object", "properties": {}, "required": []},
+        "input": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -398,18 +471,24 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "subj": {"type": "string", "description": "Subject"},
-                "body": {"type": "string", "description": "Message body"},
-                "to": {"type": "string", "description": "Recipient or 'all'"},
+                "subj": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Subject"},
+                "body": {"type": "string", "maxLength": MAX_TEXT, "description": "Message body"},
+                "to": {"type": "string", "pattern": AGENT_PATTERN, "description": "Recipient agent id or 'all'"},
                 "thread": {
                     "type": "string",
+                    "maxLength": 128,
                     "description": "Thread ID (defaults to current issue)",
                 },
-                "importance": {"type": "string", "description": "low|normal|high"},
+                "importance": {
+                    "type": "string",
+                    "enum": ["low", "normal", "high"],
+                    "description": "low|normal|high",
+                },
                 "global": {"type": "boolean", "description": "Send to all workspaces"},
                 "cc": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "maxItems": 20,
+                    "items": {"type": "string", "pattern": AGENT_PATTERN},
                     "description": "CC list of agent IDs",
                 },
                 "ack_required": {
@@ -418,6 +497,7 @@ TOOLS = {
                 },
             },
             "required": ["subj"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -432,13 +512,14 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "n": {"type": "integer", "description": "Max messages (default:5)"},
+                "n": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Max messages (default:5)"},
                 "unread": {"type": "boolean", "description": "Unread only"},
                 "global": {"type": "boolean", "description": "Include cross-workspace"},
-                "thread": {"type": "string", "description": "Filter by thread ID"},
+                "thread": {"type": "string", "maxLength": 128, "description": "Filter by thread ID"},
                 "all": {"type": "boolean", "description": "Include own/duplicate/low messages"},
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -453,17 +534,21 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search query text"},
+                "query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Search query text"},
                 "status": {
                     "type": "string",
+                    "enum": ["all", "unread", "acked"],
                     "description": "all (default), unread, acked",
                 },
                 "limit": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
                     "description": "Max results (default: 10)",
                 },
             },
             "required": ["query"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -480,10 +565,13 @@ TOOLS = {
             "properties": {
                 "id": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991,
                     "description": "Message ID to acknowledge",
                 }
             },
             "required": ["id"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -512,6 +600,7 @@ TOOLS = {
                 },
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -523,7 +612,7 @@ TOOLS = {
     "bv_insights": {
         "fn": tool_bv_insights,
         "desc": "Graph analysis: bottlenecks, keystones, cycles, PageRank, Betweenness.",
-        "input": {"type": "object", "properties": {}, "required": []},
+        "input": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -534,7 +623,7 @@ TOOLS = {
     "bv_plan": {
         "fn": tool_bv_plan,
         "desc": "Parallel execution plan with tracks.",
-        "input": {"type": "object", "properties": {}, "required": []},
+        "input": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -550,10 +639,13 @@ TOOLS = {
             "properties": {
                 "limit": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
                     "description": "Max issues to return (default 5)",
                 }
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -570,14 +662,19 @@ TOOLS = {
             "properties": {
                 "since": {
                     "type": "string",
+                    "pattern": NO_LEADING_DASH,
+                    "maxLength": 200,
                     "description": "Start revision (commit SHA, tag, branch, or date)",
                 },
                 "as_of": {
                     "type": "string",
+                    "pattern": NO_LEADING_DASH,
+                    "maxLength": 200,
                     "description": "End revision (default: current state)",
                 },
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -589,7 +686,18 @@ TOOLS = {
     "village_tui": {
         "fn": tool_village_tui,
         "desc": "Launch Beads Village Dashboard TUI in new terminal. Shows teams, agents, tasks, locks, messages with live updates.",
-        "input": {"type": "object", "properties": {}, "required": []},
+        "input": {
+            "type": "object",
+            "properties": {
+                "recipe": {
+                    "type": "string",
+                    "enum": ["default", "actionable", "recent", "blocked", "high-impact", "stale"],
+                    "description": "Filter preset",
+                }
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -604,18 +712,22 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search query text"},
+                "query": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Search query text"},
                 "status": {
                     "type": "string",
+                    "enum": ["open", "closed", "in_progress", "all"],
                     "description": "Filter: open|closed|in_progress|all",
                 },
-                "label": {"type": "string", "description": "Filter by label"},
+                "label": {"type": "string", "pattern": LABEL_PATTERN, "description": "Filter by label"},
                 "limit": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
                     "description": "Max results (default: 20)",
                 },
             },
             "required": ["query"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -632,11 +744,14 @@ TOOLS = {
             "properties": {
                 "days": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3650,
                     "description": "Days threshold (default: 30)",
                 },
-                "status": {"type": "string", "description": "Filter by status"},
+                "status": {"type": "string", "pattern": STATUS_PATTERN, "description": "Filter by status"},
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -653,11 +768,19 @@ TOOLS = {
             "properties": {
                 "since": {
                     "type": "string",
+                    "pattern": NO_LEADING_DASH,
+                    "maxLength": 100,
                     "description": "Start date (RFC3339 or relative)",
                 },
-                "since_tag": {"type": "string", "description": "Git tag to start from"},
+                "since_tag": {
+                    "type": "string",
+                    "pattern": NO_LEADING_DASH,
+                    "maxLength": 200,
+                    "description": "Git tag to start from",
+                },
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -672,14 +795,12 @@ TOOLS = {
         "input": {
             "type": "object",
             "properties": {
-                "issue": {
-                    "type": "string",
-                    "description": "Root issue ID (omit for all)",
-                },
+                "issue": _ID("Root issue ID (omit for all)"),
                 "compact": {"type": "boolean", "description": "Compact view"},
                 "all": {"type": "boolean", "description": "Include closed issues"},
             },
             "required": [],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": True,
@@ -696,15 +817,20 @@ TOOLS = {
             "properties": {
                 "ids": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {"type": "string", "pattern": ID_PATTERN},
                     "description": "Issue IDs to defer",
                 },
                 "until": {
                     "type": "string",
+                    "pattern": NO_LEADING_DASH,
+                    "maxLength": 64,
                     "description": "Defer until date (RFC3339 or relative)",
                 },
             },
             "required": ["ids"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -721,11 +847,14 @@ TOOLS = {
             "properties": {
                 "ids": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {"type": "string", "pattern": ID_PATTERN},
                     "description": "Issue IDs to undefer",
                 },
             },
             "required": ["ids"],
+            "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
@@ -813,8 +942,20 @@ for _name, _schema in _OUTPUT_SCHEMAS.items():
 for _name in ("bv_insights", "bv_plan", "bv_priority", "bv_diff"):
     TOOLS[_name]["requires"] = "bv"
 
-# Output gate params (read by the server for every tool; advertised on the
-# tools most likely to return big results to keep tools/list small).
-_INTENT = {"type": "string", "description": "What you need; results over 4 KB return only matching parts"}
-for _name in ("ls", "show", "search", "changelog", "graph", "inbox"):
-    TOOLS[_name]["input"].setdefault("properties", {})["intent"] = _INTENT
+# Output gate params. Every tool except those that budget their own output
+# takes `intent` and `full`; they are part of the schema so dispatch validates
+# them like any other argument (`full` must be the boolean true, never "false").
+# The six tools most likely to return big results get the long descriptions.
+UNGATED = frozenset({"find", "resume"})
+_INTENT = {"type": "string", "maxLength": 500, "description": "What you need; results over 4 KB return only matching parts"}
+_FULL = {"type": "boolean", "description": "Return the whole result, skip the 4 KB store"}
+_BIG = ("ls", "show", "search", "changelog", "graph", "inbox")
+for _name, _tool in TOOLS.items():
+    if _name in UNGATED:
+        continue
+    _props = _tool["input"].setdefault("properties", {})
+    if _name in _BIG:
+        _props["intent"], _props["full"] = dict(_INTENT), dict(_FULL)
+    else:
+        _props["intent"] = {"type": "string", "maxLength": 500}
+        _props["full"] = {"type": "boolean"}

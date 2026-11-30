@@ -39,23 +39,23 @@ def _clip(data, max_chars: int):
 
 async def _run_ops(ops, stop):
     from . import TOOLS
+    from ..dispatch import call_tool  # lazy: dispatch imports this package
 
     results, failed = [], 0
     for op in ops:
         if isinstance(op, str):
             op = {"tool": op}
-        name = (op or {}).get("tool", "")
-        if name in _BLOCKED or name not in TOOLS:
-            res = {"error": f"tool not allowed in batch: {name}"}
+        name = op.get("tool", "") if isinstance(op, dict) else ""
+        if not isinstance(name, str) or name in _BLOCKED or name not in TOOLS:
+            res = {"error": "tool not allowed in batch"}
         else:
+            # Same validated path as a direct call; failures come back as
+            # {"error": ...} text, so the batch keeps going like before.
+            out = await call_tool(name, op.get("args"), nested=True)
             try:
-                raw = await TOOLS[name]["fn"](op.get("args") or {})
-                try:
-                    res = json.loads(raw)
-                except (json.JSONDecodeError, TypeError):
-                    res = {"output": raw}
-            except Exception as e:  # keep going like a normal tool call would
-                res = {"error": str(e)[:200]}
+                res = json.loads(out.text)
+            except (json.JSONDecodeError, TypeError):
+                res = {"output": out.text}
         is_err = isinstance(res, dict) and bool(res.get("error")) and res.get("ok") != 1
         results.append({"tool": name, "ok": not is_err, "result": res})
         if is_err:

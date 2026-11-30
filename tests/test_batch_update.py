@@ -29,7 +29,7 @@ async def test_batch_runs_in_order_and_stops_on_error():
         return '{"error":"boom"}'
 
     with patch.dict(TOOLS, _fake_tools(ls=ok, show=bad, status=ok), clear=True):
-        r = json.loads(await bt.tool_batch({"ops": [{"tool": "ls"}, {"tool": "show"}, {"tool": "status"}]}))
+        r = json.loads(await bt.tool_batch({"ops": [{"tool": "ls"}, {"tool": "show", "args": {"id": "x-1"}}, {"tool": "status"}]}))
     assert order == ["a", "b"]
     assert r["ok"] == 0 and r["ran"] == 2 and r["stopped_at"] == 1
 
