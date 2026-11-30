@@ -15,7 +15,7 @@ import os
 import re
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -114,6 +114,9 @@ class _Prog:
     gstar: int  # `**`: stay on any char
     classes: tuple  # ((position, (negated, chars, ranges)), ...)
     wildcards: int
+    # (state set, char) -> next state set, built lazily (a lazy DFA). A text that keeps the
+    # automaton in a few state sets, as a long run of one character does, costs one lookup per char.
+    memo: Dict[Tuple[int, str], int] = field(default_factory=dict, compare=False, repr=False)
 
 
 def _parse_class(pattern: str, i: int):
@@ -141,7 +144,7 @@ def _parse_class(pattern: str, i: int):
     return (neg, frozenset(chars), tuple(ranges)), end + 1
 
 
-@functools.lru_cache(maxsize=2048)
+@functools.lru_cache(maxsize=2048)  # >= 2 x MAX_LOCK_FILES: a full directory never thrashes it
 def _compile(pattern: str) -> _Prog:
     if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_PATH_LEN:
         raise ValueError("bad pattern")
@@ -206,8 +209,12 @@ def _step_masks(prog: _Prog, c: str) -> Tuple[int, int]:
     return adv, stay
 
 
-def _run(prog: _Prog, text: str) -> int:
-    """Set of NFA states (bit mask) after reading all of `text`; 0 means no continuation exists."""
+_MEMO_MAX = 64  # transitions kept per pattern (about 16 KB for a 1000-character pattern)
+
+
+def _run(prog: _Prog, text: str, states: Optional[int] = None) -> int:
+    """Set of NFA states (bit mask) after reading all of `text` (from the start, or from `states`);
+    0 means no continuation exists."""
 
     def close(states: int) -> int:
         while True:
@@ -216,15 +223,20 @@ def _run(prog: _Prog, text: str) -> int:
                 return states
             states = more
 
-    states = close(1)
-    seen: Dict[str, Tuple[int, int]] = {}
+    states = close(1) if states is None else states
+    memo = prog.memo
     for c in text:
-        step = seen.get(c)
-        if step is None:
-            step = seen[c] = _step_masks(prog, c)
-        states = close(((states & step[0]) << 1) | (states & step[1]))
         if not states:
             return 0
+        key = (states, c)
+        nxt = memo.get(key)
+        if nxt is None:
+            adv, stay = _step_masks(prog, c)
+            nxt = close(((states & adv) << 1) | (states & stay))
+            if len(memo) >= _MEMO_MAX:
+                memo.clear()
+            memo[key] = nxt
+        states = nxt
     return states
 
 
@@ -239,10 +251,26 @@ def glob_reaches_under(pattern: str, directory: str) -> bool:
     return _run(_compile(pattern), directory.rstrip("/") + "/") != 0
 
 
+def glob_overlaps_plain(pattern: str, path: str) -> bool:
+    """`glob_match(pattern, path) or glob_reaches_under(pattern, path)` with ONE pass over `path`
+    (`path` has no trailing slash)."""
+    prog = _compile(pattern)
+    states = _run(prog, path)
+    return bool((states >> prog.size) & 1) or _run(prog, "/", states) != 0
+
+
 def validate_pattern(pattern: str) -> None:
     """Raise ValueError when `pattern` cannot be reserved (bad range, too many wildcards, too long)."""
     if _has_glob(pattern):
         _compile(pattern)
+
+
+def covers_workspace(p: str) -> bool:
+    """True for a lock on the whole workspace: `.`, or a pattern with no literal character that
+    contains `**` (`**`, `**/*`, `./**`, `*/**`). Such a lock stops every other agent. Only the
+    patterns that can be told apart cheaply are caught: see THREAT-MODEL known limits."""
+    p = p.strip("/") or "."
+    return p == "." or ("**" in p and not set(p) - set("*?/"))
 
 
 def _has_glob(p: str) -> bool:
@@ -255,6 +283,15 @@ def _literal_prefix(p: str) -> str:
         if c in _GLOB_CHARS:
             return p[:i]
     return p
+
+
+def _may_match(pattern: str, plain: str) -> bool:
+    """Cheap necessary condition for `glob_match(pattern, plain)` or `glob_reaches_under(pattern, plain)`:
+    the pattern's literal prefix and `plain/` must agree as far as the shorter goes. False means
+    no match is possible, so the NFA is not run. (A hostile lock that starts with a wildcard has an
+    empty prefix and still costs one NFA run: see THREAT-MODEL known limits.)"""
+    prefix, under = _literal_prefix(pattern), plain + "/"
+    return under.startswith(prefix) or prefix.startswith(under)
 
 
 def paths_overlap(a: str, b: str) -> bool:
@@ -276,9 +313,9 @@ def paths_overlap(a: str, b: str) -> bool:
         # A plain path is a file or a directory: a glob overlaps it when it matches the path
         # itself or can match something inside it.
         if ga and not gb:
-            return glob_match(a, b) or glob_reaches_under(a, b)
+            return _may_match(a, b) and glob_overlaps_plain(a, b)
         if gb and not ga:
-            return glob_match(b, a) or glob_reaches_under(b, a)
+            return _may_match(b, a) and glob_overlaps_plain(b, a)
     except ValueError:
         return True
     pa, pb = _literal_prefix(a), _literal_prefix(b)
@@ -433,7 +470,12 @@ def _reserve_batch(items: List[Tuple[str, dict]]) -> List[Outcome]:
     with _reserve_lock():
         entries, truncated = _scan()
         if truncated:
-            raise TooManyLocks("too many lock files in .reservations; wait for expiry or run cleanup")
+            # Dead files count toward the limit too: remove them (we hold the lock) and look again.
+            # Only a directory that is full of LIVE locks stays closed.
+            _remove_dead(_scan(MAX_CLEANUP_FILES)[0], datetime.now())
+            entries, truncated = _scan()
+            if truncated:
+                raise TooManyLocks(_flood_message())
         now = datetime.now()
         active = _active(entries, now)
         out: List[Outcome] = []
@@ -475,6 +517,47 @@ def try_atomic_reserve(path: str, reservation: dict) -> tuple:
     return kind == "ok", info
 
 
+def _remove_dead(entries: Iterable[_Entry], now: datetime) -> List[dict]:
+    """Delete expired lock files and long-dead unusable ones. The caller holds the lock.
+    Returns the records of the expired locks it removed."""
+    removed: List[dict] = []
+    for e in entries:
+        if e.rec is not None:
+            dead = e.rec["_exp"] < now
+        else:
+            dead = time.time() - e.mtime > MAX_TTL + _SLACK
+        if not dead:
+            continue
+        try:
+            os.remove(e.path)
+        except OSError:
+            continue
+        if e.rec is not None:
+            removed.append(e.rec)
+    return removed
+
+
+def _flood_message(top: int = 3) -> str:
+    """Why the directory is closed, naming who holds the most lock files. Agent ids come from
+    files a repo can ship, so only a valid id is shown (anything else is counted as one group)."""
+    counts: Dict[str, int] = {}
+    entries, _ = _scan(MAX_CLEANUP_FILES)
+    for e in entries:
+        who = "(unreadable)"
+        if e.rec is not None:
+            try:
+                who = safety.validate_agent(e.rec["agent"])
+            except safety.SafetyError:
+                who = "(invalid id)"
+        counts[who] = counts.get(who, 0) + 1
+    worst = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+    held = ", ".join(f"{who} ({n} files)" for who, n in worst)
+    return (
+        f"too many lock files in .reservations ({len(entries)}); most are held by {held}. "
+        "The holders can release() them; expired ones are removed automatically."
+    )
+
+
 def release_own(paths: Iterable[str]) -> List[str]:
     """Delete THIS agent's locks on `paths` (exclusive and shared). Returns the paths released.
 
@@ -506,24 +589,10 @@ def cleanup_expired_reservations():
     Best effort: when the lock is busy nothing is removed (expired locks are
     ignored by every reader anyway).
     """
-    now = datetime.now()
     removed: List[dict] = []
     try:
         with _reserve_lock():
-            entries, _ = _scan(MAX_CLEANUP_FILES)
-            for e in entries:
-                if e.rec is not None:
-                    dead = e.rec["_exp"] < now
-                else:
-                    dead = time.time() - e.mtime > MAX_TTL + _SLACK
-                if not dead:
-                    continue
-                try:
-                    os.remove(e.path)
-                except OSError:
-                    continue
-                if e.rec is not None:
-                    removed.append(e.rec)
+            removed = _remove_dead(_scan(MAX_CLEANUP_FILES)[0], datetime.now())
     except (safety.SafetyError, OSError):  # busy lock, or an unusable lock file: skip, readers ignore expired locks
         return 0
     for rec in removed:
@@ -599,6 +668,9 @@ async def tool_reserve(args: dict) -> str:
             validate_pattern(normalized)
         except ValueError as e:
             errors.append({"path": path, "error": str(e) if str(e).startswith("Path") else f"invalid path or pattern: {e}"})
+            continue
+        if covers_workspace(normalized):
+            errors.append({"path": path, "error": "a lock on the whole workspace is not allowed; reserve the directories you edit"})
             continue
         items.append(
             (

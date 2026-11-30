@@ -19,6 +19,13 @@ all outputs together up to MAX_TOTAL_BYTES (oldest evicted on store), the
 journal keeps MAX_JOURNAL_ROWS rows, and rows older than KEEP_SECONDS are
 dropped when the file is opened and every PRUNE_EVERY stores. prune() also
 gives the space back to the file system.
+
+Disk use is larger than the text cap: the FTS index and its row overhead add
+about 1.2x the text again. So the file itself is capped too: when the live
+pages exceed MAX_DB_BYTES the oldest outputs go until the text is small enough
+to fit (the ratio live/text decides how much), and the WAL file is kept to
+MAX_WAL_BYTES (`journal_size_limit`, plus a TRUNCATE checkpoint when it grew
+past that). Worst case on disk: about MAX_DB_BYTES + 2 x MAX_WAL_BYTES (WAL, and free pages not yet vacuumed).
 """
 
 import json
@@ -42,6 +49,8 @@ TITLE_MAX = 80  # characters per chunk title
 KEEP_SECONDS = 7 * 24 * 3600
 MAX_STORE_BYTES = 1024 * 1024  # indexed per output; the rest is cut (full=true has it all)
 MAX_TOTAL_BYTES = 16 * 1024 * 1024  # all stored outputs together
+MAX_DB_BYTES = 40 * 1024 * 1024  # live pages of the db file (text + FTS index + overhead)
+MAX_WAL_BYTES = 4 * 1024 * 1024  # the -wal file is cut back to this after a checkpoint
 MAX_JOURNAL_ROWS = 5000
 MAX_OUTPUTS = 2000  # stored outputs (rows); oldest evicted first
 MAX_CHUNKS = 4000  # chunks per output: each row costs index space the byte count does not show
@@ -159,6 +168,7 @@ def _open(path: str) -> sqlite3.Connection:
             conn.execute("PRAGMA auto_vacuum=INCREMENTAL")  # only settable before the first table
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(f"PRAGMA journal_size_limit={int(MAX_WAL_BYTES)}")
         conn.executescript(_SCHEMA)
         try:
             conn.executescript(_FTS)
@@ -332,15 +342,27 @@ def store(tool: str, text: str) -> tuple:
     return ref, chunks
 
 
+def _live_bytes(conn: sqlite3.Connection) -> int:
+    """Bytes of pages in use (the file may be larger until incremental_vacuum runs)."""
+    pages = conn.execute("PRAGMA page_count").fetchone()[0] - conn.execute("PRAGMA freelist_count").fetchone()[0]
+    return pages * conn.execute("PRAGMA page_size").fetchone()[0]
+
+
 def _enforce_caps(conn: sqlite3.Connection, keep: int) -> None:
     """Evict the oldest outputs (never `keep`) until there are at most
-    MAX_OUTPUTS of them and their indexed size is within MAX_TOTAL_BYTES.
+    MAX_OUTPUTS of them, their indexed size is within MAX_TOTAL_BYTES and the db
+    file is within MAX_DB_BYTES (the text cap shrinks by live/MAX_DB_BYTES when the
+    file is too big, with 20% margin, so one pass is enough).
     Set-based where the db may be huge (a shipped one), row by row only over
     the at most MAX_OUTPUTS that remain."""
     total, count = conn.execute(
         "SELECT COALESCE(SUM(MIN(bytes, ?)), 0), COUNT(*) FROM outputs", (MAX_STORE_BYTES,)
     ).fetchone()
-    if total <= MAX_TOTAL_BYTES and count <= MAX_OUTPUTS:
+    text_cap = MAX_TOTAL_BYTES
+    live = _live_bytes(conn)
+    if live > MAX_DB_BYTES and total:
+        text_cap = min(text_cap, int(total * MAX_DB_BYTES / live * 0.8))
+    if total <= text_cap and count <= MAX_OUTPUTS:
         return
     with conn:
         if count > MAX_OUTPUTS:
@@ -352,13 +374,24 @@ def _enforce_caps(conn: sqlite3.Connection, keep: int) -> None:
         ).fetchall()
         total = sum(r[1] for r in rows)
         for rid, n in rows:
-            if total <= MAX_TOTAL_BYTES:
+            if total <= text_cap:
                 break
             if rid != keep:
                 conn.execute("DELETE FROM chunks WHERE output_id=?", (rid,))
                 conn.execute("DELETE FROM outputs WHERE id=?", (rid,))
                 total -= n
     conn.execute("PRAGMA incremental_vacuum").fetchall()
+
+
+def _trim_wal(conn: sqlite3.Connection) -> None:
+    """Cut the -wal file back when it grew past MAX_WAL_BYTES (a checkpoint cannot shrink it
+    while a reader holds it; the next store tries again)."""
+    wal = _db_path() + "-wal"
+    try:
+        if os.path.getsize(wal) > MAX_WAL_BYTES:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    except OSError:
+        pass
 
 
 def _maintain(conn: sqlite3.Connection, keep: int) -> None:
@@ -368,6 +401,9 @@ def _maintain(conn: sqlite3.Connection, keep: int) -> None:
         _enforce_caps(conn, keep)
         if keep % PRUNE_EVERY == 0:
             _drop_older(conn, time.time() - KEEP_SECONDS)
+        _trim_wal(conn)
+        if conn.execute("PRAGMA freelist_count").fetchone()[0] * 4096 > MAX_WAL_BYTES:  # keep the file close to the live size
+            conn.execute("PRAGMA incremental_vacuum").fetchall()
     except sqlite3.Error as e:
         log.warning("context store maintenance failed: %s", e)
 

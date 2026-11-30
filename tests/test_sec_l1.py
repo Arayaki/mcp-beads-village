@@ -586,9 +586,11 @@ class TestReserveCaps:
         expire_all(ws)
         assert reserve(["c.py", "d.py"])["granted"] == ["c.py", "d.py"]
 
-    def test_a5_wildcard_everything_is_allowed_within_the_cap(self, ws, agent, monkeypatch):
-        """Decision: `.` and `**` are legal (no leader gate); the cap and the ttl bound them."""
-        assert reserve(["**"], ttl=60)["granted"] == ["**"]
+    def test_a5_wildcard_everything_is_refused_but_wide_locks_stay_within_the_cap(self, ws, agent, monkeypatch):
+        """P3-1 (round 6): `.` and `**` lock the whole workspace and are refused (test_sec_r6.py).
+        No leader gate; a wide-but-not-total lock is still bounded by the cap and the ttl."""
+        assert reserve(["**"], ttl=60)["granted"] == []
+        assert reserve(["**/*.py"], ttl=60)["granted"] == ["**/*.py"]
 
     def test_a5_schema_bounds_hold_on_the_public_path(self, ws, agent):
         out = run(dispatch.call_tool("reserve", {"paths": ["."], "ttl": 10**9}))
