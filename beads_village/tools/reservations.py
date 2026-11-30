@@ -1,48 +1,44 @@
-"""File reservations with shared/exclusive locks, region hints, and auto-notifications."""
+"""File reservations with shared/exclusive locks, region hints, and auto-notifications.
+
+A reservation is a JSON file `<hash>.json` (exclusive) or `<hash>_<agent hash>.json`
+(shared) in `<ws>/.reservations/`. Reservations are advisory and the files are
+untrusted input (a repo can ship them): every file goes through `_load_lock`,
+which validates it and drops what it cannot trust. All writes and deletes
+happen under one `safety.file_lock`, and the file is read again under that
+lock before it is deleted. See docs/THREAT-MODEL.md.
+"""
 
 import contextlib
+import functools
 import json
 import os
 import re
-import sys
-import tempfile
+import stat
+import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional, List
+from typing import Dict, Iterable, List, Optional, Tuple
 
+from .. import safety
+from ..safety import write_atomic
 from ..state import AGENT, S, reservation_dir, mail_db_path, mail_dir
-from ..helpers import j, path_hash, normalize_path
+from ..helpers import MAX_PATH_LEN, j, path_hash, path_key, normalize_path
+
+MAX_TTL = 3600  # seconds; the schema says the same
+MAX_PATHS_PER_CALL = 50
+MAX_LOCKS_PER_AGENT = 100  # active lock files one agent may hold
+MAX_WILDCARDS = 8  # `*`, `**`, `?` and `[...]` per pattern
+MAX_LOCK_FILES = 1000  # lock-named files read per scan; more means the directory is flooded
+LOCK_TIMEOUT = 5.0  # seconds to wait for the lock before "try again"
+_MAX_LOCK_BYTES = 16 * 1024
+_SLACK = 5  # seconds of clock slack when bounding an expiry
+
+# Legacy names are 12 hex (SHA-1 prefix), current ones 32 hex; shared locks add `_<agent hash>`.
+_LOCK_NAME = re.compile(r"[0-9a-f]{12,32}(?:_[0-9a-f]{12,32})?\.json")
 
 
-def _write_reservation(res_file: str, reservation: dict) -> tuple:
-    """Write reservation via temp file + atomic replace.
-
-    Returns:
-        (success: bool, existing_reservation: Optional[dict])
-    """
-    fd = None
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(dir=reservation_dir(), suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd = None
-            json.dump(reservation, f)
-
-        os.replace(tmp_path, res_file)
-        tmp_path = None
-        return True, None
-    except OSError:
-        return False, None
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+class TooManyLocks(safety.SafetyError):
+    """An agent reached its quota of active locks, or the directory is flooded."""
 
 
 def _regions_overlap(region_a: str, region_b: str) -> bool:
@@ -93,43 +89,167 @@ def _regions_overlap(region_a: str, region_b: str) -> bool:
     return False
 
 
-_GLOB_CHARS = set("*?[")
+# ---------------------------------------------------------------- glob matching
+#
+# `**/` = any directories (or none), `**` = anything, `*` = anything inside one
+# segment, `?` = one character inside a segment, `[a-z]` / `[!a-z]` = one
+# character inside a segment. A pattern is compiled to a small NFA and run with
+# a bit set (Shift-And), so matching costs O(len(text) * wildcards) and never
+# backtracks. The old regex translation was exponential on `**?**?...`. A
+# pattern that cannot be compiled raises ValueError and is never matched.
+
+_GLOB_CHARS = frozenset("*?[")
+_LIT, _ANY, _CLS, _STAR, _GSTAR, _EPS = range(6)
+
+
+@dataclass(frozen=True)
+class _Prog:
+    kinds: Tuple[int, ...]
+    args: tuple
+    skip1: int  # positions that can match nothing: `*`, `**`, and the start of `**/`
+    skip3: int  # start of `**/`: the whole `**/` may be absent
+    wildcards: int
+
+
+def _parse_class(pattern: str, i: int):
+    """`[...]` starting at pattern[i] == '['. Returns (token, next index), or None when unterminated."""
+    n, k = len(pattern), i + 1
+    neg = k < n and pattern[k] in "!^"
+    if neg:
+        k += 1
+    start = k
+    end = pattern.find("]", start + 1)  # a `]` right after `[` or `[!` is a member
+    if end == -1:
+        return None
+    body = pattern[start:end]
+    chars, ranges, p = set(), [], 0
+    while p < len(body):
+        if p + 2 < len(body) and body[p + 1] == "-":
+            lo, hi = body[p], body[p + 2]
+            if lo > hi:
+                raise ValueError("bad character range")
+            ranges.append((lo, hi))
+            p += 3
+        else:
+            chars.add(body[p])
+            p += 1
+    return (neg, frozenset(chars), tuple(ranges)), end + 1
+
+
+@functools.lru_cache(maxsize=2048)
+def _compile(pattern: str) -> _Prog:
+    if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_PATH_LEN:
+        raise ValueError("bad pattern")
+    kinds: List[int] = []
+    args: list = []
+    skip1 = skip3 = wild = 0
+
+    def add(kind, arg=None):
+        kinds.append(kind)
+        args.append(arg)
+
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            # `(?:.*/)?` = EPS (enter or skip), GSTAR (any chars), LIT "/"
+            pos = len(kinds)
+            add(_EPS)
+            add(_GSTAR)
+            add(_LIT, "/")
+            skip1 |= 1 << pos | 1 << (pos + 1)
+            skip3 |= 1 << pos
+            wild += 1
+            i += 3
+        elif pattern.startswith("**", i):
+            skip1 |= 1 << len(kinds)
+            add(_GSTAR)
+            wild += 1
+            i += 2
+        elif c == "*":
+            skip1 |= 1 << len(kinds)
+            add(_STAR)
+            wild += 1
+            i += 1
+        elif c == "?":
+            add(_ANY)
+            wild += 1
+            i += 1
+        elif c == "[":
+            parsed = _parse_class(pattern, i)
+            if parsed is None:
+                add(_LIT, c)
+                i += 1
+            else:
+                add(_CLS, parsed[0])
+                wild += 1
+                i = parsed[1]
+        else:
+            add(_LIT, c)
+            i += 1
+    if wild > MAX_WILDCARDS:
+        raise ValueError("too many wildcards")
+    return _Prog(tuple(kinds), tuple(args), skip1, skip3, wild)
+
+
+def _accepting(prog: _Prog, c: str) -> Tuple[int, int]:
+    """(positions that consume c and advance, positions that consume c and stay)."""
+    adv = stay = 0
+    for pos, kind in enumerate(prog.kinds):
+        arg = prog.args[pos]
+        if kind == _EPS:
+            continue
+        if kind == _LIT:
+            ok = c == arg
+        elif kind == _GSTAR:
+            ok = True
+        elif c == "/":
+            ok = False
+        elif kind == _CLS:
+            neg, chars, ranges = arg
+            ok = (c in chars or any(lo <= c <= hi for lo, hi in ranges)) != neg
+        else:  # _ANY, _STAR
+            ok = True
+        if ok:
+            if kind in (_STAR, _GSTAR):
+                stay |= 1 << pos
+            else:
+                adv |= 1 << pos
+    return adv, stay
+
+
+def glob_match(pattern: str, text: str) -> bool:
+    """True if the whole of `text` matches `pattern`. Raises ValueError for an invalid pattern."""
+    prog = _compile(pattern)
+    m = len(prog.kinds)
+
+    def close(states: int) -> int:
+        while True:
+            more = states | ((states & prog.skip1) << 1) | ((states & prog.skip3) << 3)
+            if more == states:
+                return states
+            states = more
+
+    states = close(1)
+    seen: Dict[str, Tuple[int, int]] = {}
+    for c in text:
+        step = seen.get(c)
+        if step is None:
+            step = seen[c] = _accepting(prog, c)
+        states = close(((states & step[0]) << 1) | (states & step[1]))
+        if not states:
+            return False
+    return bool((states >> m) & 1)
+
+
+def validate_pattern(pattern: str) -> None:
+    """Raise ValueError when `pattern` cannot be reserved (bad range, too many wildcards, too long)."""
+    if _has_glob(pattern):
+        _compile(pattern)
 
 
 def _has_glob(p: str) -> bool:
     return any(c in _GLOB_CHARS for c in p)
-
-
-def _glob_regex(pattern: str) -> "re.Pattern":
-    """Glob -> regex. `**` spans dirs, `*` and `?` stay inside one segment."""
-    out = []
-    i = 0
-    while i < len(pattern):
-        c = pattern[i]
-        if pattern.startswith("**/", i):
-            out.append("(?:.*/)?")
-            i += 3
-        elif pattern.startswith("**", i):
-            out.append(".*")
-            i += 2
-        elif c == "*":
-            out.append("[^/]*")
-            i += 1
-        elif c == "?":
-            out.append("[^/]")
-            i += 1
-        elif c == "[":
-            end = pattern.find("]", i + 1)
-            if end == -1:
-                out.append(re.escape(c))
-                i += 1
-            else:
-                out.append(pattern[i : end + 1])
-                i = end + 1
-        else:
-            out.append(re.escape(c))
-            i += 1
-    return re.compile("".join(out) + r"\Z")
 
 
 def _literal_prefix(p: str) -> str:
@@ -146,77 +266,136 @@ def paths_overlap(a: str, b: str) -> bool:
     - Same path, or one is a directory that contains the other.
     - A plain path that matches the other's glob.
     - Two globs whose fixed prefixes nest (conservative: may over-report).
+    A pattern that cannot be compiled is treated as overlapping (cannot rule it out);
+    stored patterns are validated when they are loaded, so this only guards direct callers.
     """
-    a, b = a.rstrip("/"), b.rstrip("/")
+    a, b = path_key(a).rstrip("/"), path_key(b).rstrip("/")
     if a == b or a == "." or b == ".":
         return True
     ga, gb = _has_glob(a), _has_glob(b)
-    if not ga and not gb:
-        return a.startswith(b + "/") or b.startswith(a + "/")
-    if ga and not gb:
-        return bool(_glob_regex(a).match(b)) or _literal_prefix(a).startswith(b + "/")
-    if gb and not ga:
-        return bool(_glob_regex(b).match(a)) or _literal_prefix(b).startswith(a + "/")
+    try:
+        if not ga and not gb:
+            return a.startswith(b + "/") or b.startswith(a + "/")
+        if ga and not gb:
+            return glob_match(a, b) or _literal_prefix(a).startswith(b + "/")
+        if gb and not ga:
+            return glob_match(b, a) or _literal_prefix(b).startswith(a + "/")
+    except ValueError:
+        return True
     pa, pb = _literal_prefix(a), _literal_prefix(b)
     return pa.startswith(pb) or pb.startswith(pa)
 
 
-def _get_all_reservations_for_path(path: str) -> List[dict]:
-    """Active reservations whose path or pattern overlaps `path`."""
+# ---------------------------------------------------------------- lock files (untrusted input)
+
+
+@dataclass
+class _Entry:
+    name: str
+    path: str
+    mtime: float
+    rec: Optional[dict]  # None: named like a lock but not a usable one
+
+
+def _clean_record(raw: object, mtime: float, now: datetime) -> Optional[dict]:
+    """Validate one lock body. Returns a normalized record, or None.
+
+    `_exp` (datetime) is the effective expiry: the stored one, but never later
+    than the file's mtime plus MAX_TTL. A forged `expires` in 2099 therefore
+    ends an hour after the file appeared and cleanup can remove it.
+    """
+    if not isinstance(raw, dict):
+        return None
+    path, agent = raw.get("path"), raw.get("agent")
+    mode = raw.get("mode", "exclusive")
+    if not isinstance(path, str) or not isinstance(agent, str) or mode not in ("exclusive", "shared"):
+        return None
+    if not path or len(path) > MAX_PATH_LEN or not agent or len(agent) > 256:
+        return None
+    try:
+        validate_pattern(path)
+    except ValueError:
+        return None
+    stored = safety.parse_ts(raw.get("expires"))
+    if stored is None:
+        return None
+    start = datetime.fromtimestamp(min(mtime, time.time()))
+    exp = min(stored, start + timedelta(seconds=MAX_TTL + _SLACK))
+
+    def text(key: str) -> str:
+        v = raw.get(key)
+        return v[:500] if isinstance(v, str) else ""
+
+    return {
+        "path": path,
+        "agent": agent,
+        "reason": text("reason"),
+        "mode": mode,
+        "region": text("region"),
+        "created": text("created"),
+        "expires": exp.isoformat(),
+        "_exp": exp,
+    }
+
+
+def _scan() -> Tuple[List[_Entry], bool]:
+    """Read every lock-named regular file. Returns (entries, truncated).
+
+    `truncated` is True when the directory holds more than MAX_LOCK_FILES such
+    files, so the list is incomplete. Never raises on bad files.
+    """
     d = reservation_dir()
     now = datetime.now()
-    result = []
-
+    entries: List[_Entry] = []
     try:
-        for fname in os.listdir(d):
-            if not fname.endswith(".json"):
-                continue
-            fp = os.path.join(d, fname)
-            try:
-                with open(fp, encoding="utf-8") as f:
-                    res = json.load(f)
-                if datetime.fromisoformat(res["expires"]) > now and paths_overlap(
-                    path, res.get("path", "")
-                ):
-                    res["_file"] = fname
-                    result.append(res)
-            except (json.JSONDecodeError, OSError, KeyError, ValueError):
-                pass
+        names = sorted(n for n in os.listdir(d) if _LOCK_NAME.fullmatch(n))
     except OSError:
-        pass
+        return entries, False
+    for name in names[:MAX_LOCK_FILES]:
+        fp = os.path.join(d, name)
+        try:
+            st = os.lstat(fp)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        rec = _clean_record(safety.load_json_dict(fp, _MAX_LOCK_BYTES), st.st_mtime, now)
+        if rec is not None:
+            rec["_file"] = name
+        entries.append(_Entry(name, fp, st.st_mtime, rec))
+    return entries, len(names) > MAX_LOCK_FILES
 
-    return result
+
+def _active(entries: Iterable[_Entry], now: datetime) -> List[dict]:
+    return [e.rec for e in entries if e.rec is not None and e.rec["_exp"] > now]
+
+
+def _public(rec: dict) -> dict:
+    return {k: v for k, v in rec.items() if not k.startswith("_")}
 
 
 @contextlib.contextmanager
 def _reserve_lock():
-    """Cross-process lock so conflict check + write is one atomic step."""
-    lock_path = os.path.join(reservation_dir(), ".lock")
-    f = open(lock_path, "a+")
-    try:
-        if sys.platform == "win32":
-            import msvcrt
+    """Cross-process lock so check + write/delete is one atomic step.
 
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+    Raises safety.LockTimeout ("lock busy, try again") after LOCK_TIMEOUT seconds.
+    """
+    with safety.file_lock(os.path.join(reservation_dir(), ".lock"), LOCK_TIMEOUT):
         yield
-    finally:
-        try:
-            if sys.platform == "win32":
-                import msvcrt
 
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
 
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-        finally:
-            f.close()
+def _find_conflict(active: List[dict], path: str, requester: str, mode: str, region: str) -> Optional[dict]:
+    """First active lock of another agent that blocks the request, with `_reason`."""
+    for lock in active:
+        if lock["agent"] == requester or not paths_overlap(path, lock["path"]):
+            continue
+        if mode == "shared" and lock["mode"] == "shared":
+            # Both shared: they only conflict when their regions overlap.
+            if region and lock["region"] and _regions_overlap(region, lock["region"]):
+                return {**lock, "_reason": "overlapping regions"}
+            continue
+        return {**lock, "_reason": "exclusive lock held"}
+    return None
 
 
 def _check_conflict(path: str, requester: str, mode: str, region: str) -> Optional[dict]:
@@ -224,28 +403,139 @@ def _check_conflict(path: str, requester: str, mode: str, region: str) -> Option
 
     Returns None if no conflict, or the conflicting reservation dict.
     """
-    existing = _get_all_reservations_for_path(path)
-    if not existing:
-        return None
+    entries, _ = _scan()
+    return _find_conflict(_active(entries, datetime.now()), path, requester, mode, region)
 
-    for lock in existing:
-        if lock.get("agent") == requester:
-            continue  # Same agent, allow
 
-        lock_mode = lock.get("mode", "exclusive")
+def _get_all_reservations_for_path(path: str) -> List[dict]:
+    """Active reservations whose path or pattern overlaps `path`."""
+    entries, _ = _scan()
+    return [r for r in _active(entries, datetime.now()) if paths_overlap(path, r["path"])]
 
-        if mode == "shared" and lock_mode == "shared":
-            # Both shared — check region overlap
-            lock_region = lock.get("region", "")
-            if region and lock_region and _regions_overlap(region, lock_region):
-                return {**lock, "_reason": "overlapping regions"}
-            # Different or no regions → allow shared access
-            continue
 
-        # Any exclusive involved → conflict
-        return {**lock, "_reason": "exclusive lock held"}
+def _lock_file_name(path: str, agent: str, mode: str) -> str:
+    h = path_hash(path)
+    return f"{h}_{path_hash(agent)}.json" if mode == "shared" else f"{h}.json"
 
-    return None
+
+Outcome = Tuple[str, Optional[dict]]  # ("ok" | "conflict" | "limit" | "error", conflicting lock)
+
+
+def _reserve_batch(items: List[Tuple[str, dict]]) -> List[Outcome]:
+    """Reserve several paths under ONE lock and one directory scan.
+
+    Per item: conflict check, per-agent quota, then an atomic file write.
+    Raises LockTimeout (nothing written) or TooManyLocks (directory flooded).
+    """
+    with _reserve_lock():
+        entries, truncated = _scan()
+        if truncated:
+            raise TooManyLocks("too many lock files in .reservations; wait for expiry or run cleanup")
+        now = datetime.now()
+        active = _active(entries, now)
+        out: List[Outcome] = []
+        for path, reservation in items:
+            agent, mode = reservation["agent"], reservation.get("mode", "exclusive")
+            conflict = _find_conflict(active, path, agent, mode, reservation.get("region", ""))
+            if conflict:
+                out.append(("conflict", _public(conflict) | {"_reason": conflict["_reason"]}))
+                continue
+            name = _lock_file_name(path, agent, mode)
+            own = {r["_file"] for r in active if r["agent"] == agent}
+            if name not in own and len(own) >= MAX_LOCKS_PER_AGENT:
+                out.append(("limit", None))
+                continue
+            try:
+                write_atomic(os.path.join(reservation_dir(), name), json.dumps(reservation))
+            except (OSError, safety.SafetyError):
+                out.append(("error", None))
+                continue
+            rec = _clean_record(reservation, time.time(), now)
+            if rec is not None:
+                rec["_file"] = name
+                active = [r for r in active if r["_file"] != name] + [rec]
+            out.append(("ok", None))
+        return out
+
+
+def try_atomic_reserve(path: str, reservation: dict) -> tuple:
+    """Check conflicts and write the reservation under one lock.
+
+    Returns (success, existing_reservation). Raises TooManyLocks when the agent is at its quota.
+    """
+    kind, info = _reserve_batch([(path, reservation)])[0]
+    if kind == "limit":
+        raise TooManyLocks(f"lock limit reached ({MAX_LOCKS_PER_AGENT} per agent); release some first")
+    return kind == "ok", info
+
+
+def release_own(paths: Iterable[str]) -> List[str]:
+    """Delete THIS agent's locks on `paths` (exclusive and shared). Returns the paths released.
+
+    The one place that removes a caller's locks (release and done use it). Each
+    file is read again under the lock and removed only if it is ours, so a lock
+    another agent took over after expiry is never touched.
+    """
+    wanted = {path_key(p): p for p in paths}
+    if not wanted:
+        return []
+    released: List[str] = []
+    with _reserve_lock():
+        entries, _ = _scan()
+        for e in entries:
+            if e.rec and e.rec["agent"] == AGENT and path_key(e.rec["path"]) in wanted:
+                try:
+                    os.remove(e.path)
+                except FileNotFoundError:
+                    continue
+                label = wanted[path_key(e.rec["path"])]
+                if label not in released:
+                    released.append(label)
+    return released
+
+
+def cleanup_expired_reservations():
+    """Remove expired (and long-dead unusable) lock files, then notify. Returns the number of locks removed.
+
+    Best effort: when the lock is busy nothing is removed (expired locks are
+    ignored by every reader anyway).
+    """
+    now = datetime.now()
+    removed: List[dict] = []
+    try:
+        with _reserve_lock():
+            entries, _ = _scan()
+            for e in entries:
+                if e.rec is not None:
+                    dead = e.rec["_exp"] < now
+                else:
+                    dead = time.time() - e.mtime > MAX_TTL + _SLACK
+                if not dead:
+                    continue
+                try:
+                    os.remove(e.path)
+                except OSError:
+                    continue
+                if e.rec is not None:
+                    removed.append(e.rec)
+    except safety.LockTimeout:
+        return 0
+    for rec in removed:
+        _notify(f"TTL expired: {rec['agent']}'s lock on {rec['path']}")
+    return len(removed)
+
+
+def get_active_reservations() -> List[dict]:
+    """Get all active (non-expired) reservations."""
+    cleanup_expired_reservations()
+    entries, _ = _scan()
+    return [_public(r) for r in _active(entries, datetime.now())]
+
+
+def check_reservation_conflict(path: str) -> Optional[dict]:
+    """Check if path conflicts with existing reservation (for external callers)."""
+    cleanup_expired_reservations()
+    return _check_conflict(path, AGENT, "exclusive", "")
 
 
 def _notify(subject: str, body: str = "", to: str = "all", thread_id: str = "reservations"):
@@ -266,148 +556,27 @@ def _notify(subject: str, body: str = "", to: str = "all", thread_id: str = "res
         pass  # Notifications are best-effort
 
 
-def _try_reserve_unlocked(path: str, reservation: dict) -> tuple:
-    """Atomically try to create or take over a reservation file.
-
-    For shared mode, allows multiple reservation files per path.
-    For exclusive mode, uses O_CREAT|O_EXCL for new file creation.
-
-    Returns:
-        (success: bool, existing_reservation: Optional[dict])
-    """
-    mode = reservation.get("mode", "exclusive")
-    region = reservation.get("region", "")
-    h = path_hash(path)
-    now = datetime.now()
-
-    # Check for conflicts first
-    conflict = _check_conflict(path, reservation["agent"], mode, region)
-    if conflict:
-        return False, conflict
-
-    if mode == "shared":
-        # For shared locks, create a unique file per agent
-        res_file = os.path.join(reservation_dir(), f"{h}_{path_hash(reservation['agent'])}.json")
-    else:
-        res_file = os.path.join(reservation_dir(), f"{h}.json")
-
-    # Try atomic create for new files
-    try:
-        fd = os.open(res_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        pass
-    except OSError:
-        return False, None
-    else:
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(reservation, f)
-            return True, None
-        except OSError:
-            try:
-                os.unlink(res_file)
-            except OSError:
-                pass
-            return False, None
-
-    # File exists — check if expired or same agent
-    try:
-        with open(res_file, encoding="utf-8") as f:
-            existing = json.load(f)
-        if datetime.fromisoformat(existing["expires"]) > now:
-            if existing["agent"] != reservation["agent"]:
-                return False, existing
-    except (json.JSONDecodeError, OSError, KeyError, ValueError):
-        pass
-
-    return _write_reservation(res_file, reservation)
-
-
-def try_atomic_reserve(path: str, reservation: dict) -> tuple:
-    """Check conflicts and write the reservation under one lock."""
-    with _reserve_lock():
-        return _try_reserve_unlocked(path, reservation)
-
-
-def cleanup_expired_reservations():
-    """Remove expired reservations and notify."""
-    now = datetime.now()
-    d = reservation_dir()
-    cleaned = 0
-
-    try:
-        for fname in os.listdir(d):
-            if not fname.endswith(".json"):
-                continue
-            fp = os.path.join(d, fname)
-            try:
-                with open(fp, encoding="utf-8") as file:
-                    res = json.load(file)
-                if datetime.fromisoformat(res["expires"]) < now:
-                    agent = res.get("agent", "unknown")
-                    path = res.get("path", "unknown")
-                    os.remove(fp)
-                    cleaned += 1
-                    _notify(f"TTL expired: {agent}'s lock on {path}")
-            except (json.JSONDecodeError, OSError, KeyError, ValueError):
-                pass
-    except OSError:
-        pass
-
-    return cleaned
-
-
-def get_active_reservations() -> List[dict]:
-    """Get all active (non-expired) reservations."""
-    cleanup_expired_reservations()
-    now = datetime.now()
-    d = reservation_dir()
-    active = []
-
-    try:
-        for fname in os.listdir(d):
-            if not fname.endswith(".json"):
-                continue
-            try:
-                with open(os.path.join(d, fname), encoding="utf-8") as fp:
-                    res = json.load(fp)
-                if datetime.fromisoformat(res["expires"]) > now:
-                    active.append(res)
-            except (json.JSONDecodeError, OSError, KeyError, ValueError):
-                pass
-    except OSError:
-        pass
-
-    return active
-
-
-def check_reservation_conflict(path: str) -> Optional[dict]:
-    """Check if path conflicts with existing reservation (for external callers)."""
-    cleanup_expired_reservations()
-    return _check_conflict(path, AGENT, "exclusive", "")
-
-
 async def tool_reserve(args: dict) -> str:
     """Reserve files/paths for editing with shared/exclusive modes and region hints.
 
     mode: "exclusive" (default) — only this agent can access
           "shared"    — multiple agents can access if regions don't overlap
     region: optional string describing edit scope (e.g., "auth middleware lines 50-120")
+    Limits: ttl 1-3600 s, at most 50 paths per call and 100 active locks per agent.
     """
-    paths = args.get("paths", [])
-    if isinstance(paths, str):
-        paths = [paths]
+    try:
+        paths = safety.opt_str_list(args, "paths", MAX_PATHS_PER_CALL, MAX_PATH_LEN)
+        ttl = safety.opt_int(args, "ttl", 1, MAX_TTL, 600)
+        reason = safety.opt_str(args, "reason", S.issue or "editing", 500)
+        mode = args.get("mode") or "exclusive"
+        region = safety.opt_str(args, "region", "", 500)
+    except safety.ArgError as e:
+        return j({"error": str(e)})
 
     if not paths:
         return j(
             {"error": "paths required", "hint": "Provide list of file paths to reserve"}
         )
-
-    ttl = args.get("ttl", 600)
-    reason = args.get("reason", S.issue or "editing")
-    mode = args.get("mode", "exclusive")
-    region = args.get("region", "")
-
     if mode not in ("exclusive", "shared"):
         return j({"error": "mode must be 'exclusive' or 'shared'"})
 
@@ -417,26 +586,33 @@ async def tool_reserve(args: dict) -> str:
     now = datetime.now()
     expires = now + timedelta(seconds=ttl)
 
+    items = []
     for path in paths:
         try:
             normalized = normalize_path(path)
+            validate_pattern(normalized)
         except ValueError as e:
-            errors.append({"path": path, "error": str(e)})
+            errors.append({"path": path, "error": str(e) if str(e).startswith("Path") else f"invalid path or pattern: {e}"})
             continue
+        items.append(
+            (
+                normalized,
+                {
+                    "path": normalized,
+                    "agent": AGENT,
+                    "reason": reason,
+                    "mode": mode,
+                    "region": region,
+                    "created": now.isoformat(),
+                    "expires": expires.isoformat(),
+                },
+            )
+        )
 
-        reservation = {
-            "path": normalized,
-            "agent": AGENT,
-            "reason": reason,
-            "mode": mode,
-            "region": region,
-            "created": now.isoformat(),
-            "expires": expires.isoformat(),
-        }
+    outcomes = _reserve_batch(items) if items else []
 
-        success, existing = try_atomic_reserve(normalized, reservation)
-
-        if success:
+    for (normalized, _), (kind, existing) in zip(items, outcomes):
+        if kind == "ok":
             grants.append(normalized)
             S.reserved_files.add(normalized)
 
@@ -447,40 +623,45 @@ async def tool_reserve(args: dict) -> str:
             # If shared and others hold it, notify all holders
             if mode == "shared":
                 others = _get_all_reservations_for_path(normalized)
-                other_agents = [r["agent"] for r in others if r["agent"] != AGENT]
-                if other_agents:
-                    for agent in other_agents:
-                        _notify(
-                            f"Shared access: {AGENT} joined {normalized}",
-                            body=f"Region: {region or 'unspecified'}. Other holders: {', '.join(other_agents)}. Coordinate to avoid conflicts.",
-                            to=agent,
-                        )
-        elif existing:
+                other_agents = sorted({r["agent"] for r in others if r["agent"] != AGENT})
+                for agent in other_agents:
+                    _notify(
+                        f"Shared access: {AGENT} joined {normalized}",
+                        body=f"Region: {region or 'unspecified'}. Other holders: {', '.join(other_agents)}. Coordinate to avoid conflicts.",
+                        to=agent,
+                    )
+        elif kind == "conflict":
             holder = existing.get("agent", "unknown")
             holder_mode = existing.get("mode", "exclusive")
             holder_region = existing.get("region", "")
             remaining = ""
-            try:
-                exp = datetime.fromisoformat(existing["expires"])
+            exp = safety.parse_ts(existing.get("expires"))
+            if exp is not None:
                 remaining = f"{int((exp - now).total_seconds())}s"
-            except (KeyError, ValueError):
-                pass
 
-            conflict_info = {
-                "path": normalized,
-                "holder": holder,
-                "mode": holder_mode,
-                "region": holder_region,
-                "reason": existing.get("reason", ""),
-                "expires": existing.get("expires", ""),
-            }
-            conflicts.append(conflict_info)
+            conflicts.append(
+                {
+                    "path": normalized,
+                    "holder": holder,
+                    "mode": holder_mode,
+                    "region": holder_region,
+                    "reason": existing.get("reason", ""),
+                    "expires": existing.get("expires", ""),
+                }
+            )
 
             # Notify requester about conflict
             _notify(
                 f"Cannot reserve {normalized}: held by {holder} ({holder_mode})",
                 body=f"Region: {holder_region or 'N/A'}, TTL: {remaining}. Suggestion: wait or claim() a different task.",
                 to=AGENT,
+            )
+        elif kind == "limit":
+            errors.append(
+                {
+                    "path": normalized,
+                    "error": f"lock limit reached ({MAX_LOCKS_PER_AGENT} active locks per agent); release some first",
+                }
             )
         else:
             errors.append({"path": normalized, "error": "failed to reserve"})
@@ -498,38 +679,23 @@ async def tool_reserve(args: dict) -> str:
 
 async def tool_release(args: dict) -> str:
     """Release file reservations."""
-    paths = args.get("paths", [])
+    try:
+        paths = safety.opt_str_list(args, "paths", MAX_PATHS_PER_CALL, MAX_PATH_LEN)
+    except safety.ArgError as e:
+        return j({"error": str(e)})
 
     if not paths:
-        paths = list(S.reserved_files)
+        paths = sorted(S.reserved_files)
 
-    if isinstance(paths, str):
-        paths = [paths]
-
-    released = []
-
+    targets = []
     for path in paths:
         try:
-            normalized = normalize_path(path)
+            targets.append(normalize_path(path))
         except ValueError:
-            normalized = path
+            targets.append(path)  # a lock stored under this exact text (an old version's) can still be freed
 
-        # Check both exclusive and shared lock files
-        h = path_hash(normalized)
-        d = reservation_dir()
-        for suffix in [f"{h}.json", f"{h}_{path_hash(AGENT)}.json"]:
-            res_file = os.path.join(d, suffix)
-            if os.path.exists(res_file):
-                try:
-                    with open(res_file, encoding="utf-8") as f:
-                        res = json.load(f)
-                    if res.get("agent") == AGENT:
-                        os.remove(res_file)
-                        if normalized not in released:
-                            released.append(normalized)
-                except (json.JSONDecodeError, OSError):
-                    pass
-
+    released = release_own(targets)
+    for path, normalized in zip(paths, targets):
         S.reserved_files.discard(path)
         S.reserved_files.discard(normalized)
 

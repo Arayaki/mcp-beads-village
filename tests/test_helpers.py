@@ -8,7 +8,7 @@ def test_j_compact_json():
 
 def test_path_hash_deterministic():
     assert path_hash("src/foo.py") == path_hash("src/foo.py")
-    assert len(path_hash("src/foo.py")) == 12
+    assert len(path_hash("src/foo.py")) == 32
 
 
 def test_normalize_path_relative():
