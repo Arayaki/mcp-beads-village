@@ -227,7 +227,7 @@ async function run() {
       mcpEntry.env.BEADS_WS = absWorkspace;
     }
 
-    const writeConfig = async (file, patch) => {
+    const writeConfig = async (file, patch, confineTo) => {
       if (!(await confirm(p, yes, `Update ${file}? (a backup is kept)`, true))) {
         warn(`Skipped ${file}`);
         showSnippet(patch);
@@ -235,7 +235,7 @@ async function run() {
       }
       let r;
       try {
-        r = mergeJsonFile(file, patch);
+        r = mergeJsonFile(file, patch, { confineTo });
       } catch (e) {
         if (e instanceof ConfigError) showSnippet(patch);
         throw e;
@@ -263,7 +263,7 @@ async function run() {
 
       if (!registered) {
         if (scope === 'project') {
-          await writeConfig(path.join(absWorkspace, '.mcp.json'), { mcpServers: { 'beads-village': mcpEntry } });
+          await writeConfig(path.join(absWorkspace, '.mcp.json'), { mcpServers: { 'beads-village': mcpEntry } }, absWorkspace);
         } else {
           // ~/.claude/settings.json is not read for MCP servers; ~/.claude.json is owned by Claude Code.
           warn('Could not register the global server with the claude CLI. Run this yourself:');

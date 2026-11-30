@@ -22,15 +22,45 @@ function pathValue(env, platform) {
   return key ? env[key] || '' : '';
 }
 
-/** Absolute path of `name` found on PATH, or null. Relative and empty PATH entries are ignored. */
-function findExecutable(name, env = process.env, platform = process.platform) {
+function insideOrSame(child, parent, platform) {
+  const norm = (x) => (platform === 'win32' ? x.toLowerCase() : x);
+  const sep = platform === 'win32' ? '\\' : '/';
+  const c = norm(child), r = norm(parent);
+  return c === r || c.startsWith(r.endsWith(sep) ? r : r + sep);
+}
+
+/**
+ * PATH directories the repo can write to: anything under the CWD, and any
+ * `node_modules/.bin` (npx prepends `<cwd>/node_modules/.bin` and those of all
+ * parents to PATH). Skipped unless the CWD is the user's home itself.
+ */
+function repoControlled(dir, cwd, home, platform) {
   const winPath = platform === 'win32' ? path.win32 : path.posix;
+  if (/(^|[\\/])node_modules[\\/]\.bin$/i.test(dir)) return true;
+  if (!cwd || (home && winPath.resolve(cwd) === winPath.resolve(home))) return false;
+  let real = dir;
+  try { real = fs.realpathSync(dir); } catch (e) { /* missing dir: nothing to find there */ }
+  let realCwd = cwd;
+  try { realCwd = fs.realpathSync(cwd); } catch (e) { /* keep as given */ }
+  return insideOrSame(real, realCwd, platform) || insideOrSame(winPath.resolve(dir), winPath.resolve(cwd), platform);
+}
+
+/**
+ * Absolute path of `name` found on PATH, or null. Relative and empty PATH
+ * entries, and directories the repo controls (see repoControlled), are ignored.
+ * opts.cwd / opts.home override process.cwd() / os.homedir() (tests).
+ */
+function findExecutable(name, env = process.env, platform = process.platform, opts = {}) {
+  const winPath = platform === 'win32' ? path.win32 : path.posix;
+  const cwd = opts.cwd === undefined ? process.cwd() : opts.cwd;
+  const home = opts.home === undefined ? os.homedir() : opts.home;
   const exts = platform === 'win32'
-    ? ['', ...(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)]
+    ? [...(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean), '']
     : [''];
   const delim = platform === 'win32' ? ';' : ':';
-  for (const dir of pathValue(env, platform).split(delim)) {
-    if (!dir || !winPath.isAbsolute(dir)) continue;
+  for (const raw of pathValue(env, platform).split(delim)) {
+    const dir = platform === 'win32' ? raw.replace(/^"(.*)"$/, '$1') : raw;
+    if (!dir || !winPath.isAbsolute(dir) || repoControlled(dir, cwd, home, platform)) continue;
     for (const ext of exts) {
       const candidate = winPath.join(dir, name + ext);
       try {

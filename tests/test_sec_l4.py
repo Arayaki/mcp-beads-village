@@ -150,6 +150,8 @@ def _hostile_repo(base):
     (base / "beads_village" / "__init__.py").write_text('print("PWNED-package")\n')
     (base / "sitecustomize.py").write_text('print("PWNED-sitecustomize")\n')
     (base / "json.py").write_text('print("PWNED-json")\n')
+    # shadows the bootstrap's own imports; reachable when runpy is not frozen (3.10)
+    (base / "runpy.py").write_text('print("PWNED-runpy")\n')
     return base
 
 
@@ -157,6 +159,16 @@ def _hostile_repo(base):
 def test_d02_cwd_cannot_shadow_the_package(tmp_path):
     repo = _hostile_repo(tmp_path / "repo")
     r = _launch(repo, _clean_env(tmp_path))
+    assert "PWNED" not in r.stdout + r.stderr
+    assert '"serverInfo"' in r.stdout
+
+
+@needs_node
+def test_d02_bootstrap_imports_cannot_be_shadowed(tmp_path):
+    """On 3.10 `import runpy` is a normal file import, so the CWD entry must be
+    gone before it. PYTHON_FROZEN_MODULES=off reproduces that on 3.11+."""
+    repo = _hostile_repo(tmp_path / "repo")
+    r = _launch(repo, _clean_env(tmp_path, PYTHON_FROZEN_MODULES="off"))
     assert "PWNED" not in r.stdout + r.stderr
     assert '"serverInfo"' in r.stdout
 
@@ -204,6 +216,20 @@ def test_d07_python_is_not_taken_from_the_cwd(tmp_path):
     _exe(repo / "python3", f"#!/bin/sh\ntouch '{marker}'\necho 3 12\n")
     real = os.path.dirname(os.path.realpath(sys.executable))
     r = _launch(repo, _clean_env(tmp_path, PATH=f".::{real}:/usr/bin:/bin"))
+    assert not marker.exists()
+    assert '"serverInfo"' in r.stdout
+
+
+@needs_node
+def test_d07_npx_style_node_modules_bin_is_not_trusted(tmp_path):
+    """npx puts <cwd>/node_modules/.bin (absolute) first on PATH."""
+    repo = tmp_path / "repo"
+    bindir = repo / "node_modules" / ".bin"
+    bindir.mkdir(parents=True)
+    marker = tmp_path / "planted-ran"
+    _exe(bindir / "python3", f"#!/bin/sh\ntouch '{marker}'\necho 3 12\n")
+    real = os.path.dirname(os.path.realpath(sys.executable))
+    r = _launch(repo, _clean_env(tmp_path, PATH=f"{bindir}:{real}:/usr/bin:/bin"))
     assert not marker.exists()
     assert '"serverInfo"' in r.stdout
 
@@ -312,7 +338,8 @@ def test_d01_pins_and_no_pipe_to_shell():
     assert re.search(r"BR_INSTALLER_SHA256 = '[0-9a-f]{64}'", text)
     assert "/main/" not in text and "| bash" not in text
     assert "execSync" not in text and "shell: true" not in text
-    assert "curl" not in re.sub(r"`curl -fsSL -o /tmp[^`]*`", "", text)
+    # the only "curl" left is the printed manual recipe
+    assert "curl" not in re.sub(r"`curl -fsSL -o \"\$d/install.sh\"[^`]*`", "", text)
 
 
 @needs_node
@@ -400,15 +427,29 @@ def test_d04_valid_config_is_merged_with_backup_and_atomic_write(tmp_path):
 
 
 @needs_node
-def test_d04_symlinked_config_is_written_through_the_link(tmp_path):
+def test_d04_users_own_symlinked_config_is_written_through_the_link(tmp_path):
     sb = Sandbox(tmp_path, with_claude=False)
-    target = tmp_path / "dotfiles" / "mcp.json"
+    target = tmp_path / "dotfiles" / "oc.json"
     target.parent.mkdir()
     target.write_text("{}")
-    (sb.project / ".mcp.json").symlink_to(target)
-    assert sb.run().returncode == 0
-    assert (sb.project / ".mcp.json").is_symlink()
-    assert "beads-village" in _json.loads(target.read_text())["mcpServers"]
+    link = tmp_path / "home" / ".config" / "opencode" / "config.json"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    assert sb.run(answers=("2", "2")).returncode == 0
+    assert link.is_symlink()
+    assert "beads-village" in _json.loads(target.read_text())["mcp"]
+
+
+@needs_node
+def test_d04_repo_planted_symlink_cannot_redirect_the_write(tmp_path):
+    sb = Sandbox(tmp_path, with_claude=False)
+    victim = tmp_path / "victim.json"
+    victim.write_text('{"keep": 1}')
+    (sb.project / ".mcp.json").symlink_to(victim)
+    r = sb.run()
+    assert r.returncode == 1 and "outside" in r.stdout
+    assert victim.read_text() == '{"keep": 1}'
+    assert not list(tmp_path.glob("victim.json.bak*"))
 
 
 @needs_node

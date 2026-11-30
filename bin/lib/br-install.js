@@ -10,8 +10,13 @@
  *  - the installer gets flags that stop it from installing `gum` with sudo,
  *    from adding skills and from editing rc files (we never pass --easy-mode);
  *  - cargo (if used) is pinned to the commit with --locked;
- *  - child processes run in a fresh temp folder, never in the user's project
- *    (cargo reads `.cargo/config.toml` from the CWD upward and can run programs).
+ *  - cargo runs in the user's home, never in the project (it reads
+ *    `.cargo/config.toml` from the CWD upward and can run programs), and not
+ *    in /tmp (another user could plant /tmp/.cargo/config.toml).
+ *
+ * shortcut: the checksum covers install.sh only. The script then downloads the
+ * release binary and checks it against a .sha256 from the same release; that
+ * trust in GitHub's release assets remains. Upgrade: pass --checksum <sha> per platform.
  *
  * Bumping br: change the version, commit and checksum together.
  * tests/test_sec_l4.py checks their format and that no `main` URL comes back.
@@ -80,10 +85,13 @@ function describe() {
       `      check sha256 = ${BR_INSTALLER_SHA256}\n` +
       `      bash <that file> ${INSTALLER_FLAGS.join(' ')}`,
     cargo: `cargo install --git ${BR_REPO} --rev ${BR_COMMIT} --locked`,
+    // mktemp: a fixed /tmp name can be pre-created or swapped by another user.
+    // macOS has no sha256sum: use `shasum -a 256 -c -` there.
     manual: [
-      `curl -fsSL -o /tmp/br-install.sh ${BR_INSTALLER_URL}`,
-      `echo "${BR_INSTALLER_SHA256}  /tmp/br-install.sh" | sha256sum -c -`,
-      `bash /tmp/br-install.sh ${INSTALLER_FLAGS.join(' ')}`,
+      'd=$(mktemp -d)',
+      `curl -fsSL -o "$d/install.sh" ${BR_INSTALLER_URL}`,
+      `echo "${BR_INSTALLER_SHA256}  $d/install.sh" | sha256sum -c -`,
+      `bash "$d/install.sh" ${INSTALLER_FLAGS.join(' ')}`,
     ],
   };
 }
@@ -107,10 +115,8 @@ async function installWithScript(deps = {}) {
 }
 
 function installWithCargo(cargo) {
-  return withTempDir((dir) => {
-    const r = runArgv(cargo, CARGO_ARGS, { cwd: dir, stdio: 'inherit' });
-    return r.status === 0;
-  });
+  const r = runArgv(cargo, CARGO_ARGS, { cwd: os.homedir(), stdio: 'inherit' });
+  return r.status === 0;
 }
 
 module.exports = {

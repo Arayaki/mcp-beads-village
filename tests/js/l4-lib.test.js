@@ -13,23 +13,43 @@ const brInstall = require(path.join(lib, 'br-install.js'));
 
 function tmp() { return fs.mkdtempSync(path.join(os.tmpdir(), 'l4-js-')); }
 
+function exe(dir, name) {
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, name);
+  fs.writeFileSync(f, '#!/bin/sh\n', { mode: 0o755 });
+  return f;
+}
+
 test('findExecutable skips relative and empty PATH entries', () => {
-  const dir = tmp();
-  const exe = path.join(dir, 'tool');
-  fs.writeFileSync(exe, '#!/bin/sh\n', { mode: 0o755 });
-  const prev = process.cwd();
-  process.chdir(dir);
-  try {
-    assert.strictEqual(findExecutable('tool', { PATH: '.:' }, 'linux'), null);
-    assert.strictEqual(findExecutable('tool', { PATH: ':.:rel' }, 'linux'), null);
-    assert.strictEqual(findExecutable('tool', { PATH: `.:${dir}` }, 'linux'), exe);
-  } finally { process.chdir(prev); }
+  const cwd = tmp();
+  const good = exe(path.join(tmp(), 'bin'), 'tool');
+  const dir = path.dirname(good);
+  assert.strictEqual(findExecutable('tool', { PATH: `.::rel:${dir}` }, 'linux', { cwd, home: '/nope' }), good);
+  assert.strictEqual(findExecutable('tool', { PATH: '.:' }, 'linux', { cwd, home: '/nope' }), null);
+});
+
+test('findExecutable skips directories the repo controls', () => {
+  const cwd = tmp();
+  const inRepo = exe(path.join(cwd, 'tools'), 'tool');
+  const nm = exe(path.join(cwd, 'node_modules', '.bin'), 'tool');
+  const parentNm = exe(path.join(tmp(), 'node_modules', '.bin'), 'tool');
+  const env = (p) => ({ PATH: p });
+  const opts = { cwd, home: '/nope' };
+  assert.strictEqual(findExecutable('tool', env(path.dirname(inRepo)), 'linux', opts), null);
+  assert.strictEqual(findExecutable('tool', env(path.dirname(nm)), 'linux', opts), null);
+  assert.strictEqual(findExecutable('tool', env(path.dirname(parentNm)), 'linux', opts), null);
+  // a symlink into the repo does not launder the directory
+  const link = path.join(tmp(), 'lnk');
+  fs.symlinkSync(path.dirname(inRepo), link);
+  assert.strictEqual(findExecutable('tool', env(link), 'linux', opts), null);
+  // cwd == home: user dirs under it stay usable
+  assert.strictEqual(findExecutable('tool', env(path.dirname(inRepo)), 'linux', { cwd, home: cwd }), inRepo);
 });
 
 test('findExecutable needs the execute bit', () => {
   const dir = tmp();
   fs.writeFileSync(path.join(dir, 'tool'), 'x', { mode: 0o644 });
-  assert.strictEqual(findExecutable('tool', { PATH: dir }, 'linux'), null);
+  assert.strictEqual(findExecutable('tool', { PATH: dir }, 'linux', { cwd: tmp(), home: '/nope' }), null);
 });
 
 test('safePythonPath drops relative and empty entries', () => {
@@ -118,4 +138,29 @@ test('pins are well-formed and the installer URL is a commit, not a branch', () 
   assert.ok(brInstall.CARGO_ARGS.includes('--locked') && brInstall.CARGO_ARGS.includes('--rev'));
   assert.ok(brInstall.INSTALLER_FLAGS.includes('--no-gum'));
   assert.ok(!brInstall.INSTALLER_FLAGS.includes('--easy-mode'));
+});
+
+test('mergeJsonFile confineTo refuses a symlink that leaves the project', () => {
+  const proj = tmp();
+  const outside = path.join(tmp(), 'v.json');
+  fs.writeFileSync(outside, '{}');
+  fs.symlinkSync(outside, path.join(proj, '.mcp.json'));
+  assert.throws(() => mergeJsonFile(path.join(proj, '.mcp.json'), { a: 1 }, { confineTo: proj }), /outside/);
+  assert.strictEqual(fs.readFileSync(outside, 'utf8'), '{}');
+  const inside = path.join(proj, 'real.json');
+  fs.writeFileSync(inside, '{}');
+  fs.rmSync(path.join(proj, '.mcp.json'));
+  fs.symlinkSync(inside, path.join(proj, '.mcp.json'));
+  assert.ok(mergeJsonFile(path.join(proj, '.mcp.json'), { a: 1 }, { confineTo: proj }).changed);
+});
+
+test('mergeJsonFile leaves a planted temp file alone when it cannot create its own', () => {
+  const dir = tmp();
+  const f = path.join(dir, 'c.json');
+  fs.writeFileSync(f, '{}');
+  const planted = path.join(dir, `.c.json.${process.pid}.tmp`);
+  fs.writeFileSync(planted, 'mine');
+  assert.throws(() => mergeJsonFile(f, { a: 1 }), /EEXIST/);
+  assert.strictEqual(fs.readFileSync(planted, 'utf8'), 'mine');
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), '{}');
 });

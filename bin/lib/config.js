@@ -57,7 +57,7 @@ function copyBackup(real, suffix) {
 }
 
 /** Resolve the file we will really write; symlinks are followed, odd types refused. */
-function resolveTarget(file) {
+function resolveTarget(file, confineTo) {
   let lst;
   try { lst = fs.lstatSync(file); } catch (e) {
     if (e.code === 'ENOENT') return { real: file, exists: false };
@@ -67,6 +67,12 @@ function resolveTarget(file) {
   if (lst.isSymbolicLink()) {
     try { real = fs.realpathSync(file); } catch (e) {
       throw new ConfigError(`${file} is a broken symlink`);
+    }
+  }
+  if (confineTo && real !== file) {
+    const root = fs.realpathSync(confineTo);
+    if (real !== root && !real.startsWith(root + path.sep)) {
+      throw new ConfigError(`${file} is a symlink to ${real}, outside ${root}; refusing to write through it`);
     }
   }
   const st = fs.statSync(real);
@@ -87,11 +93,13 @@ function readObject(real) {
 
 /**
  * Merge `patch` into the JSON file. Returns {path, backup, changed}.
+ * opts.confineTo: a symlinked file must resolve inside this dir (use it for
+ * files that live in a repo, where the link may have been planted).
  * Throws ConfigError before touching anything when the file cannot be merged safely.
  */
 function mergeJsonFile(file, patch, opts = {}) {
   const now = opts.now || new Date();
-  const t = resolveTarget(file);
+  const t = resolveTarget(file, opts.confineTo);
   const existing = t.exists ? readObject(t.real) : {};
   const merged = deepMerge(existing, patch);
   const text = JSON.stringify(merged, null, 2) + '\n';
@@ -107,8 +115,10 @@ function mergeJsonFile(file, patch, opts = {}) {
 
   const tmp = path.join(path.dirname(t.real), `.${path.basename(t.real)}.${process.pid}.tmp`);
   let fd;
+  let created = false;
   try {
     fd = fs.openSync(tmp, 'wx', t.exists ? t.mode : 0o644);
+    created = true;
     if (t.exists) fs.fchmodSync(fd, t.mode);
     fs.writeSync(fd, text);
     fs.fsyncSync(fd);
@@ -117,7 +127,7 @@ function mergeJsonFile(file, patch, opts = {}) {
     fs.renameSync(tmp, t.real);
   } catch (e) {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) { /* ignore */ } }
-    try { fs.unlinkSync(tmp); } catch (_) { /* ignore */ }
+    if (created) { try { fs.unlinkSync(tmp); } catch (_) { /* ignore */ } }
     throw e;
   }
   return { path: t.real, backup, changed: true };

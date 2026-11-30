@@ -43,10 +43,14 @@ if (!python) {
 
 // Works on 3.10+ (`-P` needs 3.11). Drops the CWD entry, then puts the package first.
 const BOOTSTRAP = [
-    'import os, sys, runpy',
+    // Filter first: with -c, sys.path[0] is the CWD and even `import os` or
+    // `import runpy` would load ./os.py or ./runpy.py from the repo (3.10 has
+    // no frozen runpy; `sys` is built in and cannot be shadowed).
+    'import sys',
     'root = sys.argv[1]',
     'sys.path[:] = [p for p in sys.path if p not in ("", ".")]',
     'sys.path.insert(0, root)',
+    'import os, runpy',
     'sys.argv = [os.path.join(root, "beads_village", "server.py")]',
     'runpy.run_module("beads_village.server", run_name="__main__", alter_sys=True)',
 ].join('\n');
