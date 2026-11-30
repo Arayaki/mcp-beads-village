@@ -81,8 +81,16 @@ what they do not. Shared code: `beads_village/safety.py`, `beads_village/dispatc
    projects' data. The forced `--db` wins over `redirect` and `db:` (a
    `config.yaml` `db:` is ignored by design). `workspace_error` refuses what the
    flag cannot beat: a symlinked `.beads` (unless the client named it with
-   `BEADS_DIR`), a symlinked `beads.db`, a `.beads/redirect` file of any
-   content, and `metadata.json` paths outside `.beads`.
+   `BEADS_DIR`), a symlinked `beads.db`, a `.beads/redirect` that is not a
+   link to a sibling worktree, and `metadata.json` paths outside `.beads`. The
+   one redirect that is followed (so git worktrees work) must be a single hop to
+   a directory named `.beads`, by a path without symlinks, whose checkout shares the
+   git common dir of this one. The claim is proven from both sides without running
+   git: a linked worktree's `.git` file names a gitdir whose `commondir` gives the
+   common dir, that gitdir sits in `<common>/worktrees/`, and its `gitdir` file
+   points back at this `.git`. A hostile checkout cannot forge the other side. The
+   forced `--db` then names the target, and the owner lock is keyed by that
+   database. Everything else is refused with a hint to set `BEADS_DIR`.
 10. **Never run what the repo ships.** No binary under the workspace is
    executed (`bv` comes from PATH or an explicit env var set by the client), and the launcher must not put
    the workspace first on `sys.path`.
@@ -98,20 +106,33 @@ Known limits:
 - **Owner check covers village agents only.** The read-check-write runs under one
   lock, so two Beads Village servers cannot interleave (a write that waits on br's
   own DB lock for seconds is still ordered). A process that runs `br` directly, or
-  `br sync --import-only` after a `git pull` of a hostile `issues.jsonl` (it can
-  rewrite an assignee; `sync` does not go through the sink), is not covered.
+  `br sync --import-only` run by hand, is not covered. `sync()` and the `done`
+  flow do guard the import: `br sync --reconcile --dry-run` names the JSONL and
+  the rows br would update, and the import is refused when a newer row changes
+  the assignee or status of an issue somebody holds (checked under the owner lock,
+  nothing imported). The refusal names the ids; until a person imports or reverts
+  the JSONL, br answers `SYNC_CONFLICT` to every read.
   `create --deps blocks:<id>` adds a dependency to an issue another agent owns and
   is not guarded.
 - **A closed issue can be deleted by anyone** through `cleanup(issues=true)`
   (it has no claim left). `assign` now needs the issue to be unassigned or yours.
-- **Whole-workspace locks.** `.`, `**`, `**/*`, `*/**` (no literal character and
-  a `**`) are refused. The check is syntactic: `**|`, `[!x]**`, `**/[!x]`,
-  `*/*/*/*`, `**/*.py` and many directory locks are still granted although they
-  block most paths. Bounded by 100 per agent, ttl 1 hour, advisory.
+- **Wide locks.** The whole-workspace rule is structural (round 8): a pattern
+  must start at a literal directory, or be one top-level name or glob. A first
+  segment with a wildcard and more after it, or `**` in the first segment, is
+  refused, and so is `.`. That closes `**/[a-z]*`, `**/*.*`, `**[/]*`, `**` + U+200B and the
+  rest of their family, at the cost of `**/*.py` (use `src/**/*.py`). Lock files
+  read from disk go through the same rule. What stays: a lock on a big literal
+  directory (`src`), and a one-segment glob such as `*` still conflicts with other
+  globs (the glob-glob test compares literal prefixes only). Bounded by 100 per
+  agent, ttl 1 hour, advisory.
 - **More than 1000 live lock files** (about 11 agent ids at the quota of 100, or a
   hostile repo) close `reserve` until files expire (at most 1 hour). Expired files
   (and unusable ones older than an hour by mtime, past or future) are removed
-  first and the error names the agent ids holding the most. Reads work. A rejected
+  first, and so are locks older than 10 minutes whose agent is not alive in the
+  registry (a forged id nobody can `release()`); the rule applies only to a
+  flooded directory, and only when this agent is in the registry itself. The error
+  names the agent ids holding the most. A real agent that has not been seen for 5
+  minutes loses locks older than 10 minutes in that case. Reads work. A rejected
   `reserve` reads the directory once (20 000 files: about 0.8 s under the lock).
 - **Lock scan cost.** A lock whose literal prefix matches the requested path (or
   that starts with a wildcard) is matched by a small automaton, with a lazy

@@ -355,7 +355,7 @@ Read once when the server starts.
 | `BEADS_ALLOW_ANY_WS` | off | Set to `1` to let `init(ws=...)` use any existing directory (old behaviour) |
 | `BEADS_VILLAGE_BASE` | `~/.beads-village` | Team data directory. Must not be a symlink |
 | `BEADS_BV` | none | Absolute path of a `bv` binary outside the workspace |
-| `BEADS_DIR` | none | `br`'s own variable, passed through. Every `br` call gets `--db=<BEADS_DIR or workspace>/.beads/beads.db`; `br` is refused if `.beads` or `beads.db` is a symlink, `.beads/redirect` exists, or `.beads/metadata.json` points outside `.beads` |
+| `BEADS_DIR` | none | `br`'s own variable, passed through. Every `br` call gets `--db=<BEADS_DIR or workspace>/.beads/beads.db`; `br` is refused (`UNSAFE_WORKSPACE`) if `.beads` or `beads.db` is a symlink, `.beads/redirect` is anything but a one-hop link to the `.beads` of another worktree of the same git repo (then `--db` names that target), or `.beads/metadata.json` points outside `.beads`; the error says to set `BEADS_DIR` |
 
 ## Security
 
@@ -415,8 +415,8 @@ npx beads-village@<version> --help
 - `br`/`bv` calls go through one argv builder (`--` before user values, `--actor` always the server's agent id)
 - `init(ws=)` stays inside the start workspace or `BEADS_ALLOWED_WS` (`BEADS_ALLOW_ANY_WS=1` restores the old behaviour); `init` changes nothing when it fails; an invalid `BEADS_AGENT` stops the server at start
 - The owner rule (`br` assignee = `BEADS_AGENT`, unassigned is open) is checked in the one place that writes `br` (`BeadsBackend.run`), so `done`, `update`, `defer`, `undefer`, `assign` and any new tool obey it (`NOT_OWNER`); `update` and `done` use `--if-unchanged`; `done` releases only your own locks
-- Every `br` call is pinned with `--db` to the workspace (or `BEADS_DIR`); a repo cannot redirect it with `.beads/redirect`, `config.yaml` `db:` or a symlinked `.beads`
-- Locks: linear-time glob matching, symlinks resolved, `ttl` 1-3600, max 50 paths per call and 100 locks per agent, forged lock files bounded; whole-workspace locks refused; a full lock directory drops expired files first and names the biggest holders; one cross-platform lock primitive
+- Every `br` call is pinned with `--db` to the workspace (or `BEADS_DIR`); a repo cannot redirect it with `config.yaml` `db:` or a symlinked `.beads`, and a `.beads/redirect` is followed only to a worktree of the same git repo (git worktrees keep working; any other redirect is refused with a hint to set `BEADS_DIR`). `sync` refuses an import that would change the owner or status of a claimed issue and names the ids
+- Locks: linear-time glob matching, symlinks resolved, `ttl` 1-3600, max 50 paths per call and 100 locks per agent, forged lock files bounded; a lock pattern must start at a literal directory (`src/**/*.py`; `**/*.py`, `*/x` and `**` are refused), a lone top-level name or glob (`*.md`) is fine; a full lock directory drops expired files first, and in a flood also the locks of unregistered agents older than 10 minutes, and names the biggest holders; one cross-platform lock primitive
 - Messaging: read/ack state per agent, `search_messages` only returns messages you may read, `ack_message(global=)` removes cross-mailbox ambiguity, replies only for `ack_required`; workspace `mail.db` and the stored-output index `context.db` moved to `~/.beads-village/.workspaces/<hash>/` (old local mail in `<workspace>/.mail/*.db` is not migrated); agent registry moved to `~/.beads-village/<team>/agents/registry/`
 - Dashboard: no markup injection, agents come from the registry only, `br show` gets a validated id
 - `doctor()` is check-only (`repair=true` repairs); `cleanup(days)` prunes stored output and expired locks, closed issues only with `issues=true`; `defer(until=)` works

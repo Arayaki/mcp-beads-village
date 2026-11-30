@@ -112,9 +112,9 @@ Task done?
 - `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing. `paths` may be files, dirs, or globs (`src/auth/**`)
   - Limits: 1-50 paths per call, each at most 1024 characters, at most 8 wildcards per pattern; `ttl` 1-3600 seconds (default 600); at most 100 active locks per agent. Out of range is an error, not a clamp
   - Paths must stay inside the workspace. A symlink is resolved first, so a link and its target are one lock; a link that leaves the workspace is refused
-  - A lock on the whole workspace is refused (`.`, `**`, `**/*`, `*/**`: a pattern with no literal character that contains `**`). Reserve the directories you edit
-  - A directory lock (`src`) also conflicts with a glob that can match inside it (`**/x.py`). `*` stays within one directory level
-  - Locks are advisory, and a lock file cannot last longer than 1 hour whatever it says. A directory holding more than 1000 lock files first drops the expired ones; if it is still over 1000 live files, `reserve` fails closed with an error that names the agent ids holding the most files (they can `release()`; a file expires within 1 hour)
+  - A pattern must start at a literal directory. Refused ("whole workspace"): `.`, and any pattern whose first segment has a wildcard and is followed by more (`*/x`, `a*/b`, `[a-z]/**`), or has `**` in it (`**`, `**/x.py`, `**/*.py`, `**[/]*`). Allowed: `src`, `src/**`, `src/**/*.py`, and one top-level name or glob (`README.md`, `*.md`). Use `src/**/*.py`, not `**/*.py` (contract change, round 8)
+  - A directory lock (`src`) also conflicts with a glob that can match inside it (`src/**/x.py`). `*` stays within one directory level
+  - Locks are advisory, and a lock file cannot last longer than 1 hour whatever it says. A directory holding more than 1000 lock files first drops the expired ones; if it is still over 1000 live files, `reserve` fails closed with an error that names the agent ids holding the most files (they can `release()`; a file expires within 1 hour). In a flood, a lock older than 10 minutes whose agent is not alive in the registry (and was never registered, or has not been seen for 5 minutes) is dead and removed, so forged agent ids cannot hold the directory shut
   - A busy lock file gives `lock busy, try again`: retry
   - `mode`: `"exclusive"` (default) or `"shared"` (concurrent access with region hints)
   - `region`: edit scope hint (e.g., `"auth middleware lines 50-120"`)
@@ -139,7 +139,7 @@ Task done?
   - Check bv: `status(include_bv=true)`
 
 ### Maintenance
-- `sync()` → `{ok}` — Sync DB and JSONL (`br sync` flush + import)
+- `sync()` → `{ok}` — Sync DB and JSONL (`br sync` flush + import). The import is refused (`ok:0`, `ids`) when a newer JSONL row would change the assignee or status of an issue somebody holds; review the JSONL, then run `br sync --import-only` by hand. Until then br answers `SYNC_CONFLICT`
 - `cleanup(days?, issues?)` → `{ok, days, context_pruned, locks_expired, cleaned, hint}` — Prune stored output older than `days` (default 2) and expired file locks. Closed issues are deleted only with `issues=true` (needs `days>=1`; a recoverable soft delete). Does not repair or sync
 - `doctor(verbose?, repair?)` → health report — Check only by default. `repair=true` runs `br doctor --repair` (rebuilds the database from the JSONL file, up to 120 s)
 
@@ -206,7 +206,7 @@ Set by the MCP client in the server's environment. They are read once at start.
 | `BEADS_ALLOW_ANY_WS` | off | `1` lets `init(ws=...)` use any existing directory. Escape hatch for multi-workspace setups |
 | `BEADS_VILLAGE_BASE` | `~/.beads-village` | Where team data lives. Must not be a symlink |
 | `BEADS_BV` | none | Absolute path to a `bv` binary outside the workspace |
-| `BEADS_DIR` | none | `br`'s own variable, passed through. Every `br` call gets `--db=<BEADS_DIR or workspace>/.beads/beads.db`, which nothing in the repo can override. `br` is refused if `.beads` is a symlink (unless named by `BEADS_DIR`), `beads.db` is a symlink, `.beads/redirect` exists, or `.beads/metadata.json` points outside `.beads`. `db:` in `.beads/config.yaml` is ignored |
+| `BEADS_DIR` | none | `br`'s own variable, passed through. Every `br` call gets `--db=<BEADS_DIR or workspace>/.beads/beads.db`, which nothing in the repo can override. `br` is refused if `.beads` is a symlink (unless named by `BEADS_DIR`), `beads.db` is a symlink, `.beads/redirect` is not a one-hop link to the `.beads` of another worktree of the same git repo (that case is allowed; `--db` then names the target), or `.beads/metadata.json` points outside `.beads`. The error is `UNSAFE_WORKSPACE`; set `BEADS_DIR` to the `.beads` you trust. `db:` in `.beads/config.yaml` is ignored |
 
 ---
 

@@ -28,7 +28,7 @@
 - `show(id)` — Get issue details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing; paths may be globs like `src/auth/**` (mode: exclusive/shared, region: edit scope hint; 1-50 paths, ttl 1-3600 s, max 100 locks per agent; the whole workspace (`.`, `**`) is refused)
+- `reserve(paths, reason?, ttl?, mode?, region?)` — Lock before editing; paths may be globs like `src/auth/**` (mode: exclusive/shared, region: edit scope hint; 1-50 paths, ttl 1-3600 s, max 100 locks per agent; a pattern must start at a literal directory: `src/**/*.py` is fine, `**/*.py`, `*/x` and `**` are refused)
 - `release(paths?)` — Unlock (empty=all)
 - `reservations()` — Check active locks (shows mode/region)
 
