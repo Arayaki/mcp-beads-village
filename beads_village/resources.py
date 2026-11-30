@@ -65,8 +65,10 @@ def list_resources() -> list:
     ]
 
 
-def read_resource(uri: str):
-    item = RESOURCES.get(uri)
+def read_resource(uri):
+    """`uri` comes off the wire: anything but a known string is "not found"
+    (an unhashable value must not reach the dict lookup)."""
+    item = RESOURCES.get(uri) if isinstance(uri, str) else None
     if item is None:
         return None
     return [{"uri": uri, "mimeType": "text/markdown", "text": item[1]}]
