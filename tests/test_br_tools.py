@@ -140,7 +140,7 @@ class TestDefer:
             ):
                 await tool_defer({"ids": ["br-1", "br-2"], "until": "2026-04-01"})
         mock_backend.run.assert_called_once_with(
-            "defer", "br-1", "br-2", "--defer", "2026-04-01"
+            "defer", "br-1", "br-2", "--until", "2026-04-01"
         )
 
 
