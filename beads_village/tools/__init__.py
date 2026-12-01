@@ -234,7 +234,7 @@ TOOLS = {
     },
     "cleanup": {
         "fn": tool_cleanup,
-        "desc": "Prune stored tool output and expired file locks older than N days. Closed issues are deleted only with issues=true.",
+        "desc": "Prune stored tool output, mail (workspace and team) and expired file locks older than N days. Unacked ack_required mail is kept up to 4N days. Closed issues are deleted only with issues=true.",
         "input": {
             "type": "object",
             "properties": {
@@ -242,7 +242,7 @@ TOOLS = {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 3650,
-                    "description": "Keep N days of stored output (default:2)",
+                    "description": "Keep N days of stored output and mail (default:2)",
                 },
                 "issues": {
                     "type": "boolean",

@@ -12,6 +12,7 @@ Trust rules (docs/THREAT-MODEL.md):
 - Legacy JSON files are repo files: their sender field is never trusted.
 """
 
+import logging
 import math
 import os
 import re
@@ -22,6 +23,8 @@ from datetime import datetime
 from typing import List, Optional
 
 from . import safety
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +128,11 @@ CREATE INDEX IF NOT EXISTS idx_recipients_msg ON message_recipients(message_id);
 CREATE INDEX IF NOT EXISTS idx_recipients_rcpt ON message_recipients(recipient);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+
+CREATE TABLE IF NOT EXISTS mail_meta (
+    key         TEXT PRIMARY KEY,
+    value
+);
 """
 
 _FTS_SCHEMA = """
@@ -209,6 +217,8 @@ def _open_db(db_path: str) -> sqlite3.Connection:
     _private_db_files(db_path)
     conn = sqlite3.connect(db_path, timeout=5)
     try:
+        if conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")  # only settable before the first table; pruned space is given back
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA trusted_schema=OFF")  # a DB shipped in a repo must not run unsafe functions
@@ -248,6 +258,7 @@ def get_db(db_path: str) -> sqlite3.Connection:
 
 def close_all_dbs():
     """Close all cached connections (for tests / shutdown)."""
+    _prune_failed.clear()
     for conn in _conns.values():
         try:
             conn.close()
@@ -572,29 +583,167 @@ def search_messages(
     ]
 
 
+# ---------------------------------------------------------------------------
+# Retention: automatic and explicit pruning
+# ---------------------------------------------------------------------------
+#
+# The rule (one place, `_PRUNABLE`). With retention R days, `cutoff = now - R days`, `hard = now - 4R days`:
+#   a message is deleted when created_at < cutoff AND one of
+#     - it does not ask for an ack (ack_required = 0);
+#     - every recipient has acked it (each named recipient has a receipt with acked_at; a message
+#       addressed to 'all' never counts as fully acked, because nobody knows who "everybody" is);
+#     - it is older than `hard` (4 x retention): a dead agent cannot pin mail for ever.
+#   Messages whose created_at is not a number (hand-edited database) or lies in the future are never deleted.
+# Receipts and recipient rows of a deleted message go with it, in the same transaction (the FTS trigger
+# drops the search entry). A clock that was set back deletes nothing (cutoff moves back with it); a clock
+# that jumps far forward cannot be told from time passing, which is why the throttle below limits it to one pass an hour.
+
+ACK_GRACE_FACTOR = 4  # an unacked ack_required message is kept up to this many times the retention
+PRUNE_INTERVAL = 3600  # automatic pruning: at most once per hour per mail database
+PRUNE_RETRY = 300  # after a failed automatic prune this process waits this long before it tries again
+PRUNE_BUSY_MS = 2000  # a prune never waits longer than this for a lock another agent holds
+MAX_RETENTION_DAYS = 3650
+_META_KEY = "last_prune"
+_prune_failed: dict = {}  # db path -> when the last automatic prune of this process failed
+
+_PRUNABLE = """typeof(m.created_at) IN ('real', 'integer') AND m.created_at < :cutoff AND (
+    COALESCE(m.ack_required, 0) = 0
+    OR m.created_at < :hard
+    OR NOT EXISTS (
+        SELECT 1 FROM message_recipients mr
+        WHERE mr.message_id = m.id
+          AND (mr.recipient = 'all'
+               OR NOT EXISTS (SELECT 1 FROM receipts r
+                              WHERE r.message_id = m.id AND r.agent = mr.recipient AND r.acked_at IS NOT NULL))
+    )
+)"""
+
+
+def _check_days(days) -> float:
+    """`days` as a number in 0..3650; ValueError otherwise (a bad value must never mean "delete everything")."""
+    if isinstance(days, bool) or not isinstance(days, (int, float)) or not math.isfinite(days) \
+            or not 0 <= days <= MAX_RETENTION_DAYS:
+        raise ValueError(f"retention days must be a number from 0 to {MAX_RETENTION_DAYS}")
+    return float(days)
+
+
+def _pruned_recently(conn: sqlite3.Connection, now: float) -> bool:
+    """True when some process pruned this database less than PRUNE_INTERVAL ago (either side of now, so a
+    clock that moved cannot hold pruning off for long). An unreadable stamp counts as "never"."""
+    row = conn.execute("SELECT value FROM mail_meta WHERE key = ?", (_META_KEY,)).fetchone()
+    last = row[0] if row else None
+    if isinstance(last, bool) or not isinstance(last, (int, float)) or not math.isfinite(last):
+        return False
+    return abs(now - last) < PRUNE_INTERVAL
+
+
+def _compact(conn: sqlite3.Connection) -> None:
+    """Give the pages of deleted mail back to the file system and keep the WAL small. Best effort.
+
+    A database made before 2.1.0 has auto_vacuum off and cannot shrink, so it is rebuilt once with VACUUM
+    (as context_store does); a new one only needs incremental_vacuum."""
+    try:
+        if conn.in_transaction:
+            conn.commit()
+        try:
+            conn.execute("INSERT INTO fts_messages(fts_messages) VALUES('optimize')")  # merge away the tombstones
+            conn.commit()
+        except sqlite3.OperationalError:
+            conn.rollback()  # no FTS5 here
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            conn.execute("VACUUM")
+        else:
+            conn.execute("PRAGMA incremental_vacuum").fetchall()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    except sqlite3.Error as e:  # another agent holds the file: the next prune does it
+        log.warning("mail compaction skipped: %s", e)
+
+
+def _prune(conn: sqlite3.Connection, retention_days: float, now: float, throttle: bool) -> int:
+    """Delete prunable mail in ONE transaction; returns the number of messages deleted.
+
+    With `throttle` the pass is skipped when another process pruned within the hour, and the stamp is
+    written in the same transaction as the delete, so concurrent agents cannot both run it."""
+    if throttle and _pruned_recently(conn, now):  # cheap read, no write lock
+        return 0
+    params = {"cutoff": now - retention_days * 86400, "hard": now - ACK_GRACE_FACTOR * retention_days * 86400}
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute(f"PRAGMA busy_timeout={PRUNE_BUSY_MS}")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if throttle and _pruned_recently(conn, now):  # another process won the race
+                conn.rollback()
+                return 0
+            # Decide once, then delete: removing the receipts first would change the answer for the messages after them.
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS mail_doomed (id INTEGER PRIMARY KEY)")
+            conn.execute("DELETE FROM mail_doomed")
+            conn.execute(f"INSERT INTO mail_doomed SELECT m.id FROM messages m WHERE {_PRUNABLE}", params)
+            conn.execute("DELETE FROM receipts WHERE message_id IN (SELECT id FROM mail_doomed)")
+            conn.execute("DELETE FROM message_recipients WHERE message_id IN (SELECT id FROM mail_doomed)")
+            deleted = conn.execute("DELETE FROM messages WHERE id IN (SELECT id FROM mail_doomed)").rowcount
+            conn.execute("DELETE FROM mail_doomed")
+            if throttle:
+                conn.execute("INSERT OR REPLACE INTO mail_meta(key, value) VALUES (?, ?)", (_META_KEY, now))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    finally:
+        conn.execute("PRAGMA busy_timeout=5000")
+    if deleted > 0:
+        _compact(conn)
+    return deleted
+
+
+def prune_messages(db_path: str, retention_days, *, now: Optional[float] = None) -> int:
+    """Delete mail older than `retention_days` (0-3650) from one database, by the rule above.
+    Not throttled: this is what the cleanup tool runs. Raises on a bad value or a database error."""
+    days = _check_days(retention_days)
+    return _prune(get_db(db_path), days, time.time() if now is None else float(now), throttle=False)
+
+
+def auto_prune(db_path: str, retention_days=None, *, now: Optional[float] = None) -> int:
+    """Throttled prune of one mailbox, called when a tool opens it. NEVER raises: a mailbox that cannot
+    be pruned (locked, damaged, unsafe) is left alone and the tool call goes on.
+
+    `retention_days` defaults to BEADS_MAIL_RETENTION_DAYS (0 = off). At most one pass per hour per
+    database (the stamp is in the database); after a failure this process waits PRUNE_RETRY seconds.
+    """
+    try:
+        if retention_days is None:
+            from . import state
+
+            retention_days = state.MAIL_RETENTION_DAYS
+        if not retention_days:
+            return 0
+        days = _check_days(retention_days)
+        now = time.time() if now is None else float(now)
+        failed = _prune_failed.get(db_path)
+        if failed is not None and 0 <= now - failed < PRUNE_RETRY:
+            return 0
+        try:
+            return _prune(get_db(db_path), days, now, throttle=True)
+        except BaseException:
+            _prune_failed[db_path] = now
+            raise
+    except Exception as e:
+        log.warning("mail prune skipped (%s)", type(e).__name__)
+        return 0
+
+
 def cleanup_messages(days: int = 7, directory: str = "", db_path: str = "") -> dict:
     """Delete old messages.
 
-    If *db_path* is given, delete from SQLite.
+    If *db_path* is given, delete from SQLite by the retention rule (see `prune_messages`).
     If *directory* is given, delete old JSON files (legacy compat).
     """
     deleted = 0
 
     if db_path:
-        conn = get_db(db_path)
-        cutoff = time.time() - (days * 86400)
-        old = "(SELECT id FROM messages WHERE created_at < ?)"
-        try:
-            # Child rows first (foreign keys)
-            conn.execute(f"DELETE FROM receipts WHERE message_id IN {old}", (cutoff,))
-            conn.execute(f"DELETE FROM message_recipients WHERE message_id IN {old}", (cutoff,))
-            cur = conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
-            deleted = cur.rowcount
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        return {"deleted": deleted}
+        return {"deleted": prune_messages(db_path, days)}
 
     # Legacy JSON cleanup
     if directory:

@@ -13,7 +13,7 @@ from ..helpers import j
 from ..messaging import (
     MessageEnvelope,
     addressed_to,
-    cleanup_messages,
+    auto_prune,
     create_envelope,
     envelope_to_dict,
     send_message,
@@ -49,6 +49,13 @@ def _ensure_migrated(db_path: str, json_dir: str):
             pass
 
 
+def _open_mailbox(db_path: str, json_dir: str):
+    """Make a mailbox ready for use: legacy import, then the throttled retention prune.
+    Pruning never raises (messaging.auto_prune), so it cannot fail the tool call."""
+    _ensure_migrated(db_path, json_dir)
+    auto_prune(db_path)
+
+
 async def send_msg(
     subj: str,
     body: str = "",
@@ -61,7 +68,7 @@ async def send_msg(
 ) -> dict:
     db = global_mail_db_path() if global_broadcast else mail_db_path()
     json_dir = global_mail_dir() if global_broadcast else mail_dir()
-    _ensure_migrated(db, json_dir)
+    _open_mailbox(db, json_dir)
 
     return send_message(
         db_path=db,
@@ -100,7 +107,7 @@ async def recv_msgs(
     # Local workspace messages
     try:
         local_db = mail_db_path()
-        _ensure_migrated(local_db, mail_dir())
+        _open_mailbox(local_db, mail_dir())
         all_msgs.extend(recv_messages(local_db, AGENT, n=n, unread_only=unread_only, thread=thread))
     except (safety.SafetyError, OSError, sqlite3.Error) as exc:
         unavailable("workspace", exc)
@@ -109,7 +116,7 @@ async def recv_msgs(
     if include_global:
         try:
             global_db = global_mail_db_path()
-            _ensure_migrated(global_db, global_mail_dir())
+            _open_mailbox(global_db, global_mail_dir())
             globl = recv_messages(global_db, AGENT, n=n, unread_only=unread_only, thread=thread)
             for m in globl:
                 m["global"] = True
@@ -198,7 +205,7 @@ async def tool_search_messages(args: dict) -> str:
     limit = args.get("limit", 10)
 
     db = mail_db_path()
-    _ensure_migrated(db, mail_dir())
+    _open_mailbox(db, mail_dir())
 
     results = _search_messages(db, query, status=status, agent=AGENT, limit=limit)
     return j(results)
@@ -222,9 +229,9 @@ async def tool_ack_message(args: dict) -> str:
         return j({"error": "id must be integer"})
 
     local_db = mail_db_path()
-    _ensure_migrated(local_db, mail_dir())
+    _open_mailbox(local_db, mail_dir())
     global_db = global_mail_db_path()
-    _ensure_migrated(global_db, global_mail_dir())
+    _open_mailbox(global_db, global_mail_dir())
     dbs = {"local": local_db, "global": global_db}
 
     which = args.get("global")

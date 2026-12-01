@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -42,6 +43,31 @@ def _team_from_env() -> str:
         return "default"
 
 
+DEFAULT_MAIL_RETENTION_DAYS = 14
+MAX_MAIL_RETENTION_DAYS = 3650
+
+
+def _mail_retention_from_env() -> int:
+    """Days to keep mail: BEADS_MAIL_RETENTION_DAYS, an integer 1-3650; 0 turns automatic cleanup off.
+
+    Unset or empty means the default (14). Anything else that is not such an integer ("abc", "-1", "1.5",
+    "1e3", "99999") falls back to the default with a warning on stderr, like BEADS_TEAM: a bad value must
+    not stop the server, and it must not silently mean "keep forever" or "delete everything".
+    """
+    raw = os.environ.get("BEADS_MAIL_RETENTION_DAYS")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_MAIL_RETENTION_DAYS
+    text = raw.strip()
+    if re.fullmatch(r"[0-9]{1,5}", text) and int(text) <= MAX_MAIL_RETENTION_DAYS:
+        return int(text)
+    print(
+        f"beads-village: ignoring invalid BEADS_MAIL_RETENTION_DAYS {raw[:40]!r} (want an integer 0-{MAX_MAIL_RETENTION_DAYS}), "
+        f"using {DEFAULT_MAIL_RETENTION_DAYS}",
+        file=sys.stderr,
+    )
+    return DEFAULT_MAIL_RETENTION_DAYS
+
+
 AGENT = _agent_from_env()
 
 # The workspace the server was started for. init(ws=) may only move inside it
@@ -50,6 +76,9 @@ STARTUP_WS = os.path.abspath(os.environ.get("BEADS_WS") or os.getcwd())
 WS = STARTUP_WS
 
 TEAM = _team_from_env()
+
+# Mail older than this many days is pruned automatically (0 = never). Read once at start.
+MAIL_RETENTION_DAYS = _mail_retention_from_env()
 
 BEADS_VILLAGE_BASE = os.path.abspath(
     os.environ.get("BEADS_VILLAGE_BASE") or os.path.join(os.path.expanduser("~"), ".beads-village")

@@ -104,8 +104,29 @@ async def _delete_closed(days: int) -> dict:
     return out
 
 
+def _prune_mail(days: int) -> dict:
+    """Prune mail older than `days` from the workspace and the team mailbox (those that exist; none is created).
+
+    One broken mailbox does not hide the other: its error is reported, the count is of what was deleted."""
+    from .. import messaging
+
+    pruned, failed = 0, False
+    for path_of in (_state.mail_db_path, _state.global_mail_db_path):
+        try:
+            path = path_of()
+            if os.path.exists(path):
+                pruned += messaging.prune_messages(path, days)
+        except Exception:
+            logging.getLogger(__name__).exception("cleanup: mail prune failed")
+            failed = True
+    out = {"mail_pruned": pruned}
+    if failed:
+        out["mail_error"] = "mail prune failed"
+    return out
+
+
 async def tool_cleanup(args: dict) -> str:
-    """Housekeeping: old stored tool output and expired file locks.
+    """Housekeeping: old stored tool output, mail and expired file locks.
 
     Closed issues are deleted only with issues=true (days >= 1). It never
     runs `br doctor --repair`; use doctor(repair=true) for that.
@@ -115,7 +136,7 @@ async def tool_cleanup(args: dict) -> str:
     if delete_issues and days < 1:
         return j({"ok": 0, "error": "issues=true needs days >= 1"})
 
-    out = {"ok": 1, "days": days, "context_pruned": 0, "locks_expired": 0, "cleaned": 0}
+    out = {"ok": 1, "days": days, "context_pruned": 0, "mail_pruned": 0, "locks_expired": 0, "cleaned": 0}
     try:
         from ..context_store import prune
 
@@ -123,6 +144,7 @@ async def tool_cleanup(args: dict) -> str:
     except Exception:
         logging.getLogger(__name__).exception("cleanup: context prune failed")
         out["context_error"] = "context prune failed"
+    out.update(_prune_mail(days))
     try:
         out["locks_expired"] = cleanup_expired_reservations()
     except Exception:
