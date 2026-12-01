@@ -1,7 +1,6 @@
 # Changelog
 
-All notable changes to `beads-village`. The last version on npm is 1.6.4; 1.6.5 (2026-11-29) was never published, so everything since 1.6.4 is in 2.0.0. The repository and the package `author`/`repository` moved from LNS2905 to Arayaki/mcp-beads-village. Older notes are in the
-"Changelog" section of the [README](README.md).
+All notable changes to `beads-village`. 2.0.0 is the latest version on npm. The previous npm release was 1.6.4; 1.6.5 (2026-11-29) was never published, so everything since 1.6.4 is in 2.0.0. The repository and the package `author`/`repository` moved from LNS2905 to Arayaki/mcp-beads-village. Notes for 1.x are in the [Changelog section of the README at v2.0.0](https://github.com/Arayaki/mcp-beads-village/blob/v2.0.0/README.md#changelog).
 
 ## 2.0.0
 
@@ -69,7 +68,7 @@ its files, its environment and other agents as untrusted input. Read **Breaking 
 ### Security
 
 A security audit of the 1.6.x code (62 findings, ids A-E) and the review rounds after it (R6 to R20) are fixed. The
-attacker model and the decisions are in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md); teams and `leader` are not
+attacker model and the decisions are in [docs/THREAT-MODEL.md](https://github.com/Arayaki/mcp-beads-village/blob/main/docs/THREAT-MODEL.md); teams and `leader` are not
 access controls, and the server does not defend against another process of the same OS user. By area:
 
 - **Paths, locks, ownership.** Validated, symlink-resolved paths; linear-time glob matching with a cost bound; forged
