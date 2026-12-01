@@ -1,6 +1,12 @@
 # Changelog
 
-All notable changes to `beads-village`. 2.0.0 is the latest version on npm. The previous npm release was 1.6.4; 1.6.5 (2026-11-29) was never published, so everything since 1.6.4 is in 2.0.0. The repository and the package `author`/`repository` moved from LNS2905 to Arayaki/mcp-beads-village. Notes for 1.x are in the [Changelog section of the README at v2.0.0](https://github.com/Arayaki/mcp-beads-village/blob/v2.0.0/README.md#changelog).
+All notable changes to `beads-village`. The last npm release before 2.0.0 was 1.6.4; 1.6.5 (2026-11-29) was never published, so everything since 1.6.4 is in 2.0.0. The repository and the package `author`/`repository` moved from LNS2905 to Arayaki/mcp-beads-village. Notes for 1.x are in the [Changelog section of the README at v2.0.0](https://github.com/Arayaki/mcp-beads-village/blob/v2.0.0/README.md#changelog).
+
+## 2.0.1 - 2026-12-01
+
+Docs only. The README is rewritten for 2.0.0 (core loop, quick start, tool table, concepts, environment variables,
+security, upgrade notes) and the CHANGELOG intro is corrected. No code or behaviour change. 2.0.1 exists so that the
+npm package page shows the new README.
 
 ## 2.0.0
 

@@ -43,7 +43,7 @@ Details for agents: [AGENTS.md](https://github.com/Arayaki/mcp-beads-village/blo
 ### Install with the setup wizard
 
 ```bash
-npx beads-village@2.0.0 --setup
+npx beads-village@2.0.1 --setup
 ```
 
 The wizard asks before it installs or writes anything. `--yes` (or `-y`) answers every question with its "go ahead" choice.
@@ -70,7 +70,7 @@ Pin the version you reviewed. A bare `npx beads-village` runs whatever is newest
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["-y", "beads-village@2.0.0"],
+      "args": ["-y", "beads-village@2.0.1"],
       "env": { "BEADS_AGENT": "claude-code" }
     }
   }
@@ -80,7 +80,7 @@ Pin the version you reviewed. A bare `npx beads-village` runs whatever is newest
 Or with the CLI:
 
 ```bash
-claude mcp add -e BEADS_AGENT=claude-code -s project beads-village -- npx -y beads-village@2.0.0
+claude mcp add -e BEADS_AGENT=claude-code -s project beads-village -- npx -y beads-village@2.0.1
 ```
 
 **OpenCode** (`~/.config/opencode/config.json`):
@@ -90,7 +90,7 @@ claude mcp add -e BEADS_AGENT=claude-code -s project beads-village -- npx -y bea
   "mcp": {
     "beads-village": {
       "type": "local",
-      "command": ["npx", "-y", "beads-village@2.0.0"],
+      "command": ["npx", "-y", "beads-village@2.0.1"],
       "environment": { "BEADS_AGENT": "opencode" }
     }
   }
@@ -235,7 +235,7 @@ Attackers, decisions and known limits: [docs/THREAT-MODEL.md](https://github.com
 
 | Problem | Fix |
 |---------|-----|
-| `br` not found | Run `npx beads-village@2.0.0 --setup`, or install it by hand (above). |
+| `br` not found | Run `npx beads-village@2.0.1 --setup`, or install it by hand (above). |
 | Server does not start | Check Python 3.10+ and Node 16+ on `PATH`. A Python inside the project or `node_modules/.bin` is ignored. |
 | `invalid arguments` (`-32602`) | Fix the named argument and call again. |
 | `issue is claimed by another agent` | Your agent id changed. Reuse the old `BEADS_AGENT`, or call `reclaim()`. |
