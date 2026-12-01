@@ -43,7 +43,7 @@ Details for agents: [AGENTS.md](https://github.com/Arayaki/mcp-beads-village/blo
 ### Install with the setup wizard
 
 ```bash
-npx beads-village@2.0.1 --setup
+npx beads-village@2.1.0 --setup
 ```
 
 The wizard asks before it installs or writes anything. `--yes` (or `-y`) answers every question with its "go ahead" choice.
@@ -70,7 +70,7 @@ Pin the version you reviewed. A bare `npx beads-village` runs whatever is newest
   "mcpServers": {
     "beads-village": {
       "command": "npx",
-      "args": ["-y", "beads-village@2.0.1"],
+      "args": ["-y", "beads-village@2.1.0"],
       "env": { "BEADS_AGENT": "claude-code" }
     }
   }
@@ -80,7 +80,7 @@ Pin the version you reviewed. A bare `npx beads-village` runs whatever is newest
 Or with the CLI:
 
 ```bash
-claude mcp add -e BEADS_AGENT=claude-code -s project beads-village -- npx -y beads-village@2.0.1
+claude mcp add -e BEADS_AGENT=claude-code -s project beads-village -- npx -y beads-village@2.1.0
 ```
 
 **OpenCode** (`~/.config/opencode/config.json`):
@@ -90,7 +90,7 @@ claude mcp add -e BEADS_AGENT=claude-code -s project beads-village -- npx -y bea
   "mcp": {
     "beads-village": {
       "type": "local",
-      "command": ["npx", "-y", "beads-village@2.0.1"],
+      "command": ["npx", "-y", "beads-village@2.1.0"],
       "environment": { "BEADS_AGENT": "opencode" }
     }
   }
@@ -184,6 +184,8 @@ A pattern must start at a literal directory. Use `src/**/*.py`, not `**/*.py`.
 
 `msg` sends a note to one agent (`to="agent-id"`) or everyone (`to="all"`). Without `global=true` it stays in the workspace mailbox. With it, it goes to the team mailbox, which all workspaces of the team share. Read and ack state is kept per agent, so a broadcast is unread for each agent until that agent reads it. `search_messages` covers only messages you can read.
 
+Mail is cleaned up on its own. Messages older than 14 days are deleted from both mailboxes (change it with `BEADS_MAIL_RETENTION_DAYS`, `0` turns it off). The server prunes a mailbox when it opens it and then at most once an hour. A message sent with `ack_required=true` stays until every named recipient has acked it, but never longer than four times the retention (56 days by default). A broadcast to `all` counts as not acked, because nobody knows who "everybody" is. `cleanup(days)` prunes mail the same way, with `days` as the retention.
+
 ### Teams
 
 `init(team="proj")` puts agents in a namespace for team mail and agent discovery (`status(include_agents=true)`). Agents with no team share `default`. **A team is not a security boundary.** Any agent can switch teams, and `leader=true` is a label you give yourself.
@@ -218,6 +220,7 @@ Read once when the server starts. Set them in the MCP client config.
 | `BEADS_ALLOWED_WS` | none | Extra roots that `init(ws=...)` may use, separated by `:` (`;` on Windows). |
 | `BEADS_ALLOW_ANY_WS` | off | `1` lets `init(ws=...)` use any existing directory. |
 | `BEADS_VILLAGE_BASE` | `~/.beads-village` | Where team data lives. Must not be a symlink. |
+| `BEADS_MAIL_RETENTION_DAYS` | `14` | Days to keep mail in the workspace and team mailboxes. An integer 1-3650; `0` turns automatic cleanup off. An invalid value falls back to `14` with a warning on stderr. |
 | `BEADS_BV` | none | Absolute path of a `bv` binary outside the workspace. |
 | `BEADS_DIR` | none | `br`'s own variable. Names the `.beads` you trust when the workspace one is refused (`UNSAFE_WORKSPACE`). |
 
@@ -235,7 +238,7 @@ Attackers, decisions and known limits: [docs/THREAT-MODEL.md](https://github.com
 
 | Problem | Fix |
 |---------|-----|
-| `br` not found | Run `npx beads-village@2.0.1 --setup`, or install it by hand (above). |
+| `br` not found | Run `npx beads-village@2.1.0 --setup`, or install it by hand (above). |
 | Server does not start | Check Python 3.10+ and Node 16+ on `PATH`. A Python inside the project or `node_modules/.bin` is ignored. |
 | `invalid arguments` (`-32602`) | Fix the named argument and call again. |
 | `issue is claimed by another agent` | Your agent id changed. Reuse the old `BEADS_AGENT`, or call `reclaim()`. |

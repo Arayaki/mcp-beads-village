@@ -68,7 +68,7 @@ digraph lifecycle {
 | `inbox(n?, unread?)` | Check messages | SQLite-backed; read state is per agent |
 | `search_messages(query, status?, limit?)` | FTS5 search messages | Only messages you can read |
 | `ack_message(id, global?)` | Acknowledge message | Replies only if `ack_required`; `ambiguous` result: retry with `global` |
-| `cleanup(days?, issues?)` / `doctor(repair?)` | Housekeeping | Not allowed in `batch`. `doctor` only checks unless `repair=true` |
+| `cleanup(days?, issues?)` / `doctor(repair?)` | Housekeeping | Not allowed in `batch`. `cleanup` also prunes mail older than `days`; mail is deleted on its own after 14 days (`BEADS_MAIL_RETENTION_DAYS`). `doctor` only checks unless `repair=true` |
 | `status(include_agents?)` | Workspace overview | Teammate discovery |
 | `sync(accept?, digest?)` | Flush DB to JSONL, import JSONL. A refused import carries a `digest`; after a person reads the diff, `accept=[ids], digest=<that digest>` imports exactly those ids and bytes | Not called by done(): call it before the session ends |
 

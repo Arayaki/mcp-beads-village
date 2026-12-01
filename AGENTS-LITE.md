@@ -41,7 +41,7 @@
 ### Status & Maintenance
 - `status(include_agents?, include_bv?)` — Workspace overview + teammate discovery
 - `sync(accept?, digest?)` — Flush DB to JSONL and import JSONL. Every write tool (`add`, `claim`, `update`, `done`, `assign`, `reclaim`, `defer`, `undefer`) answers `warn` ("not yet in .beads/issues.jsonl") when a pull blocked the export: call `sync()`, after `done` before the session ends. A JSONL change to a claimed issue is refused (`ids` named); the refusal carries a `digest` of the JSONL it judged; after review (read the diff after the refusal) `accept=[ids], digest=<that digest>` imports exactly those ids and those bytes (both are required together; if a claimed issue would change and the file changed since, it is refused again with its new digest; not for an agent that holds a claim)
-- `cleanup(days?, issues?)` — Prune stored output and expired locks; `issues=true` also deletes old closed issues
+- `cleanup(days?, issues?)` — Prune stored output, mail (both mailboxes; `mail_pruned`) and expired locks older than `days`; `issues=true` also deletes old closed issues. Mail is also deleted on its own after 14 days; unacked `ack_required` mail waits up to 4x that
 - `doctor(verbose?, repair?)` — Check database; `repair=true` rebuilds it
 
 ### Dashboard & Graph (requires bv)
@@ -60,7 +60,7 @@
 **Identity**: your agent id is `BEADS_AGENT` (default `agent-<pid>`, new on every restart). Keep it stable or you cannot `done`/`update` your own earlier claims (use `reclaim()`).
 **Arguments are strict**: unknown args, wrong types and out-of-range values fail with `-32602` and change nothing. Ids/team/role: letters, digits, `. _ -`, no `..`, no leading `-`.
 **Teams** are separate namespaces, not an access boundary ([threat model](docs/THREAT-MODEL.md)).
-**Env**: `BEADS_AGENT`, `BEADS_WS`, `BEADS_TEAM`, `BEADS_ALLOWED_WS`, `BEADS_ALLOW_ANY_WS=1`, `BEADS_VILLAGE_BASE`, `BEADS_BV` (table in AGENTS.md).
+**Env**: `BEADS_AGENT`, `BEADS_WS`, `BEADS_TEAM`, `BEADS_ALLOWED_WS`, `BEADS_ALLOW_ANY_WS=1`, `BEADS_VILLAGE_BASE`, `BEADS_BV`, `BEADS_MAIL_RETENTION_DAYS` (table in AGENTS.md).
 
 **Types**: task (default), bug, feature, epic, chore
 **Priority**: 0=critical, 1=high, 2=medium (default), 3=low, 4=backlog

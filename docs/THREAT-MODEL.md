@@ -348,5 +348,14 @@ Known limits:
   `install.sh`; that script then trusts GitHub release assets. A project `.npmrc`,
   a local `node_modules/beads-village` and pyenv/asdf shims that read
   `.python-version` from the current directory are not handled.
+- **Mail is deleted by age, by a clock the same user controls.** Mail older than
+  `BEADS_MAIL_RETENTION_DAYS` (14 by default) is pruned from both mailboxes, so a
+  process that sets the system clock far forward (or edits `mail_meta` / `created_at`
+  in the database) can make the next prune delete mail early. Same-user processes
+  can already delete the files, so no boundary moves. What the server itself
+  guarantees: a bad env value means 14, a clock set back deletes nothing, a
+  `created_at` that is not a number or lies in the future is never deleted, one
+  pass an hour per database, one transaction, and an error leaves the mailbox as it
+  was. An unacked `ack_required` message outlives the retention but not `4 x` it.
 - **Legacy mail.** Senders of old `.mail/*.json` files are shown as
   `legacy:<file>` and are never an agent id.

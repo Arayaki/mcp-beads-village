@@ -95,6 +95,7 @@ Set these in the client's `env` block. Read once at start.
 | `BEADS_AGENT` | `agent-<pid>` | Agent id. Letters, digits, `. _ @ + -`, at most 64. Invalid value stops the server. Keep it stable to keep ownership across restarts |
 | `BEADS_WS` | current dir | Start workspace |
 | `BEADS_TEAM` | `default` | Team name (namespace, not an access boundary) |
+| `BEADS_MAIL_RETENTION_DAYS` | `14` | Days to keep mail; integer 1-3650, `0` = never delete automatically. Invalid value: `14` and a warning on stderr |
 | `BEADS_ALLOWED_WS` | none | Extra roots for `init(ws=...)`, separated by `:` (`;` on Windows) |
 | `BEADS_ALLOW_ANY_WS` | off | `1` lets `init(ws=...)` use any existing directory |
 | `BEADS_VILLAGE_BASE` | `~/.beads-village` | Team data directory (not a symlink) |

@@ -593,3 +593,49 @@ class TestBreak:
         finally:
             a.close()
             b.close()
+
+
+# ------------------------------------------------------------------ 8. legacy import, docs, version
+
+
+def test_legacy_files_older_than_the_retention_go_after_import(ws, agent):
+    d = ws / ".mail"
+    d.mkdir()
+    (d / "1000_a.json").write_text(json.dumps({"s": "ancient", "t": "all"}))
+    (d / f"{int(time.time())}_b.json").write_text(json.dumps({"s": "fresh", "t": "all"}))
+    got = call(tm.tool_inbox, all=True, **{"global": False})
+    assert [m["s"] for m in got] == ["fresh"]
+
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read(*parts):
+    with open(os.path.join(REPO, *parts), encoding="utf-8") as f:
+        return f.read()
+
+
+def test_version_is_2_1_0_everywhere():
+    import beads_village
+
+    assert beads_village.__version__ == "2.1.0"
+    assert json.loads(_read("package.json"))["version"] == "2.1.0"
+    assert 'version = "2.1.0"' in _read("pyproject.toml")
+    readme = _read("README.md")
+    assert "beads-village@2.1.0" in readme and "beads-village@2.0" not in readme
+
+
+def test_changelog_has_2_1_0_above_2_0_1():
+    text = _read("CHANGELOG.md")
+    assert 0 <= text.index("## 2.1.0 - 2026-12-01") < text.index("## 2.0.1")
+    assert "BEADS_MAIL_RETENTION_DAYS" in text and "mail_pruned" in text
+
+
+@pytest.mark.parametrize("doc", ["README.md", "AGENTS.md", "AGENTS-LITE.md", os.path.join("docs", "SETUP.md")])
+def test_docs_name_the_setting(doc):
+    assert "BEADS_MAIL_RETENTION_DAYS" in _read(doc)
+
+
+def test_agents_md_states_the_rule_and_the_cleanup_output():
+    text = _read("AGENTS.md")
+    assert "mail_pruned" in text and "4 x R" in text and "mail_meta" in text

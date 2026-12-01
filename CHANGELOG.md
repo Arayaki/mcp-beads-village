@@ -2,6 +2,29 @@
 
 All notable changes to `beads-village`. The last npm release before 2.0.0 was 1.6.4; 1.6.5 (2026-11-29) was never published, so everything since 1.6.4 is in 2.0.0. The repository and the package `author`/`repository` moved from LNS2905 to Arayaki/mcp-beads-village. Notes for 1.x are in the [Changelog section of the README at v2.0.0](https://github.com/Arayaki/mcp-beads-village/blob/v2.0.0/README.md#changelog).
 
+## 2.1.0 - 2026-12-01
+
+### Added
+
+- **Automatic mail cleanup.** Mail is deleted after 14 days from both mailboxes (workspace `mail.db` and team mail),
+  together with its receipts, recipient rows and search entry. It runs when a tool opens a mailbox (`init`, `msg`,
+  `inbox`, `search_messages`, `ack_message`) and then at most once an hour per mailbox; the time of the last pass is
+  stored in the mailbox (new `mail_meta` table), so agents that share the team mailbox do not all prune. A prune
+  never fails a tool call. Freed space goes back to the file system.
+- `BEADS_MAIL_RETENTION_DAYS`: days to keep mail (default `14`, integer 1-3650, `0` turns automatic cleanup off, an
+  invalid value falls back to `14` with a warning on stderr). Read once at start.
+- A message with `ack_required=true` that a named recipient has not acked is kept past the retention, up to four times
+  the retention (56 days by default), then deleted. A broadcast to `all` counts as not acked until then.
+
+### Changed
+
+- `cleanup(days)` also prunes mail older than `days` from both mailboxes and reports `mail_pruned` (and `mail_error`
+  if a mailbox could not be pruned). It uses the same rule, with `days` as the retention. The default `days=2` therefore
+  deletes mail older than two days; `days=0` deletes all mail.
+- A new mailbox database is created with incremental vacuum; an older one is rebuilt once, on the first prune that
+  deletes something.
+- Legacy `.mail/*.json` files older than the retention are deleted right after they are imported.
+
 ## 2.0.1 - 2026-12-01
 
 Docs only. The README is rewritten for 2.0.0 (core loop, quick start, tool table, concepts, environment variables,

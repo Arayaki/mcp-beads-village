@@ -414,6 +414,11 @@ class TestMailDbPermissions:
 
 
 class TestLegacyImport:
+    @pytest.fixture(autouse=True)
+    def _keep_old_mail(self, monkeypatch):
+        # These files carry 1970 timestamps: the 14-day mail cleanup would delete them as soon as they are imported.
+        monkeypatch.setattr(st, "MAIL_RETENTION_DAYS", 0)
+
     def _legacy(self, ws, name, data):
         d = ws / ".mail"
         d.mkdir(exist_ok=True)
@@ -1059,6 +1064,7 @@ class TestReviewRound:
         assert got == {"a7", "a8", "a9", "a10", "a11"}
 
     def test_r5_import_takes_the_newest_files(self, ws, agent, monkeypatch):
+        monkeypatch.setattr(st, "MAIL_RETENTION_DAYS", 0)  # 1970 file names: see TestLegacyImport
         d = ws / ".mail"
         d.mkdir()
         n = mail.MAX_IMPORT + 50
