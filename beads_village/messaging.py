@@ -17,6 +17,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -177,6 +178,22 @@ def _private_db_files(db_path: str) -> None:
             pass
 
 
+def _tighten_sidecars(db_path: str) -> None:
+    """chmod the db and its -wal/-shm/-journal to 0600 BY PATH, never opening them.
+
+    Used while a connection is open: closing ANY file descriptor on a database file drops the POSIX locks
+    this process holds on it (SQLite warns about this), which let a second process recover the WAL under
+    a live writer and fail with "locking protocol" when several agents opened one mailbox at once."""
+    for suffix in ("",) + _SIDECARS:
+        path = db_path + suffix
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and safety._ours(st) and st.st_mode & 0o077:
+                os.chmod(path, st.st_mode & 0o600)
+        except OSError:
+            pass
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """Bring an older database up to SCHEMA_VERSION. Old DBs keep working.
 
@@ -231,7 +248,7 @@ def _open_db(db_path: str) -> sqlite3.Connection:
             pass
         conn.row_factory = sqlite3.Row
         _migrate(conn)
-        _private_db_files(db_path)  # sidecars SQLite just created
+        _tighten_sidecars(db_path)  # sidecars SQLite just created (by path: see there)
     except BaseException:
         conn.close()
         raise
@@ -601,6 +618,7 @@ def search_messages(
 ACK_GRACE_FACTOR = 4  # an unacked ack_required message is kept up to this many times the retention
 PRUNE_INTERVAL = 3600  # automatic pruning: at most once per hour per mail database
 PRUNE_RETRY = 300  # after a failed automatic prune this process waits this long before it tries again
+COMPACT_BUSY_MS = 100  # compaction (checkpoint, vacuum) gives up at once when another agent has the file
 PRUNE_BUSY_MS = 2000  # a prune never waits longer than this for a lock another agent holds
 MAX_RETENTION_DAYS = 3650
 _META_KEY = "last_prune"
@@ -645,6 +663,7 @@ def _compact(conn: sqlite3.Connection) -> None:
     try:
         if conn.in_transaction:
             conn.commit()
+        conn.execute(f"PRAGMA busy_timeout={COMPACT_BUSY_MS}")  # never wait for other agents' readers here
         try:
             conn.execute("INSERT INTO fts_messages(fts_messages) VALUES('optimize')")  # merge away the tombstones
             conn.commit()
@@ -658,6 +677,11 @@ def _compact(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     except sqlite3.Error as e:  # another agent holds the file: the next prune does it
         log.warning("mail compaction skipped: %s", e)
+    finally:
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error:
+            pass
 
 
 def _prune(conn: sqlite3.Connection, retention_days: float, now: float, throttle: bool) -> int:

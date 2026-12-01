@@ -361,7 +361,7 @@ class TestNeverFails:
         assert M.auto_prune(db, 14) == 0  # compaction failed after the commit: swallowed
         assert ids(db) == []  # the delete itself was committed in one piece
 
-    def test_a_failed_delete_rolls_back_whole(self, db, monkeypatch):
+    def test_a_failed_delete_rolls_back_whole(self, db):
         add(db, 30, to=("agent-x",))
         M.get_db(db).execute("CREATE TRIGGER boom BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT, 'no'); END")
         M.get_db(db).commit()
@@ -639,3 +639,42 @@ def test_docs_name_the_setting(doc):
 def test_agents_md_states_the_rule_and_the_cleanup_output():
     text = _read("AGENTS.md")
     assert "mail_pruned" in text and "4 x R" in text and "mail_meta" in text
+
+
+# ------------------------------------------------------------------ 9. several agents open one mailbox while one prunes
+# (regression: closing an fd on the db file after connect dropped SQLite's POSIX locks: "locking protocol")
+
+
+def test_concurrent_servers_open_and_prune_one_mailbox(tmp_path):
+    import subprocess
+    import sys
+
+    path = str(tmp_path / "box" / "mail.db")
+    conn = M.get_db(path)
+    now = time.time()
+    with conn:
+        for i in range(20000):
+            cur = conn.execute(
+                "INSERT INTO messages (sender, subject, body, created_at) VALUES ('a', ?, 'b', ?)",
+                (f"s{i}", now - (i % 40) * DAY),
+            )
+            conn.execute("INSERT INTO message_recipients (message_id, recipient) VALUES (?, 'all')", (cur.lastrowid,))
+    M.close_all_dbs()
+    code = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {REPO!r})\n"
+        "from beads_village import messaging as M\n"
+        "n = M.auto_prune(sys.argv[1], 14)\n"
+        "c = M.get_db(sys.argv[1])  # a plain open must work too, right after a prune\n"
+        "print(n, c.execute('SELECT COUNT(*) FROM messages').fetchone()[0])\n"
+    )
+    procs = [
+        subprocess.Popen([sys.executable, "-c", code, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(5)
+    ]
+    outs = [p.communicate(timeout=60) for p in procs]
+    assert all(p.returncode == 0 for p in procs), outs
+    assert not any("skipped" in e for _, e in outs), outs  # no prune failed
+    deleted = sorted(int(o.split()[0]) for o, _ in outs)
+    assert deleted[:-1] == [0, 0, 0, 0] and deleted[-1] == 20000 - 20000 // 40 * 14, deleted  # exactly one pass did the work
+    assert all(int(o.split()[1]) == 20000 // 40 * 14 for o, _ in outs), outs

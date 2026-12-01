@@ -25,6 +25,13 @@ All notable changes to `beads-village`. The last npm release before 2.0.0 was 1.
   deletes something.
 - Legacy `.mail/*.json` files older than the retention are deleted right after they are imported.
 
+### Fixed
+
+- Opening a mailbox no longer opens and closes the database files again after SQLite has connected (it now tightens
+  their permissions by path). Closing a file descriptor on a database file drops the POSIX locks SQLite holds, so when
+  several agents opened one shared mailbox while another agent was writing to it, the others could fail with
+  `locking protocol` after about 10 seconds.
+
 ## 2.0.1 - 2026-12-01
 
 Docs only. The README is rewritten for 2.0.0 (core loop, quick start, tool table, concepts, environment variables,
