@@ -26,6 +26,7 @@
     "skills/",
     "README.md",
     "CHANGELOG.md",
+    "LICENSE",
     "AGENTS-LITE.md"
   ],
   "engines": {

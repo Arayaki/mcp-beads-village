@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `beads-village`. The version before this one is 1.6.5 (2026-11-29). Older notes are in the
+All notable changes to `beads-village`. The last version on npm is 1.6.4; 1.6.5 (2026-11-29) was never published, so everything since 1.6.4 is in 2.0.0. The repository and the package `author`/`repository` moved from LNS2905 to Arayaki/mcp-beads-village. Older notes are in the
 "Changelog" section of the [README](README.md).
 
 ## 2.0.0
@@ -22,12 +22,12 @@ its files, its environment and other agents as untrusted input. Read **Breaking 
   match in any top-level directory are refused ("whole workspace"). Limits: 50 paths per call, 100 active locks per
   agent, `ttl` at most 3600 s.
 - **Owner-only writes.** `update`, `done`, `defer` and `undefer` work only on an issue assigned to your agent id or
-  unassigned (`NOT_OWNER` otherwise); `assign` needs the issue to be unassigned or yours. The check is made once, in
+  unassigned (refused with "issue is claimed by another agent", `code: NOT_OWNER`, otherwise); `assign` needs the issue to be unassigned or yours. The check is made once, in
   `BeadsBackend.run`, from a fresh `br show`. `done` releases only your own locks. Your id is `BEADS_AGENT`
   (default `agent-<pid>`, which changes on every restart: use `reclaim()` or a stable `BEADS_AGENT` to resume a claim).
 - **`doctor()` only checks.** Repair is `doctor(repair=true)` (runs `br doctor --repair`).
-- **`cleanup(days)`** prunes stored output and expired locks; closed issues are deleted only with `issues=true`
-  (needs `days>=1`; a soft delete). It used to delete old closed issues by default.
+- **`cleanup(days)`** used to run `br doctor --repair` (`days` was ignored; the dropped `bd` backend ran `admin cleanup`).
+  It now prunes stored output and expired locks; closed issues are deleted only with `issues=true` (needs `days>=1`; a soft delete).
 - **Runtime data moved out of the repo.** The workspace mail database (`mail.db`) and the stored-output index
   (`context.db`) now live in `~/.beads-village/.workspaces/<hash>/` (`BEADS_VILLAGE_BASE` changes the base). Old local
   mail in `<workspace>/.mail/*.db` is not migrated and is not read. The agent registry is at
@@ -54,7 +54,7 @@ its files, its environment and other agents as untrusted input. Read **Breaking 
   `BEADS_DIR`) or `FSQLITE_*` setting.
 - **Programs are found in trusted places only.** `br`, `bv`, `python3` and terminal emulators come from absolute `PATH`
   directories outside the workspace and the current directory and not under `node_modules/.bin`. `bv` is never
-  downloaded; it comes from `BEADS_BV` or `PATH`. A program you installed inside the project folder is not found; the
+  downloaded; it comes from `BEADS_BV`, `PATH`, `$GOPATH/bin`, `~/go/bin` or `/usr/local/bin`, each under the same rule. A program you installed inside the project folder is not found; the
   error names the directory.
 - **`batch`** (new) refuses `batch`, `village_tui`, `cleanup`, `doctor` and `reclaim`, allows 1-20 ops and at most 10
   write ops per call.
@@ -122,9 +122,12 @@ access controls, and the server does not defend against another process of the s
 - `init` no longer hides a real error that happens to contain the word "already".
 - `claim()` role filtering works: `br` returns role tags as `labels`, not `tags`.
 - `defer(until=)` passes `br`'s `--until`.
+- `ls(status=open|closed|in_progress|all)` returned no rows on 1.6.4 with `br` 0.7.6; it returns the issues now.
+- `br` 0.7's JSON output is read (1.6.4 expected the older shape).
+- `reserve` replies carry an `errors` list (`{path, error}`) for a refused pattern; `village_tui` takes a `recipe` argument.
 
 ### Performance
 
-- `claim()` makes 2 `br` calls instead of 4 and `done()` 2 instead of 3; `doctor()` output went from about 20 KB to 0.3 KB.
+- `doctor()` output went from about 20 KB to 0.3 KB.
   The import check costs a copy of the database and a second import per `sync()` (about twice the time; a database of
   tens of thousands of issues can pass the 30 s limit, and `sync()` then refuses).

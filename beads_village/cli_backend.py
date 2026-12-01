@@ -344,10 +344,10 @@ def _plain(message: Any, limit: int = 300) -> str:
 
 
 _NOT_FOUND = re.compile(r"(?:CONFIG_ERROR: )?Configuration error: Cannot reconcile: JSONL file not found at (.+)")
-_READ_THE_DIFF = "A person reads `git diff .beads/issues.jsonl`, then fixes or reverts it. The database and the owners are as they were."
+_READ_THE_DIFF = "A person reads `git diff .beads/issues.jsonl` and the history file next to it (`.beads/issues.history.jsonl`), then fixes or reverts it. The database and the owners are as they were."
 # br's CONFIG_ERROR with no JSONL line: the file, or the database. Both are named, so is what not to do.
 _CONFIG_HINT = (
-    "A person reads `git diff .beads/issues.jsonl`, then fixes or reverts it. If the JSONL is fine, run doctor() (it only checks). "
+    "A person reads `git diff .beads/issues.jsonl` and the history file next to it (`.beads/issues.history.jsonl`), then fixes or reverts it. If both are fine, run doctor() (it only checks). "
     "Do not delete beads.db first: it can hold claims the JSONL lacks. The database and the owners are as they were."
 )
 
@@ -1100,7 +1100,7 @@ class BeadsBackend:
         hist_path = os.path.splitext(path)[0] + ".history.jsonl"  # br: `jsonl.with_extension("history.jsonl")`
         history = _read_snapshot(hist_path)
         if history is None and os.path.lexists(hist_path):  # a link, a directory, unreadable or huge: br refuses it, so does the check
-            return {"error": "cannot check the import: the history file next to the JSONL is not a plain file of a sane size. Nothing was imported.",
+            return {"error": "cannot check the import: the history file next to the JSONL (issues.history.jsonl) is not a plain file of a sane size. Nothing was imported.",
                     "code": "SYNC_CHECK_FAILED", "hint": _READ_THE_DIFF}, _NO_REVIEW
         try:
             before, after = self._trial_import(data, history, t)

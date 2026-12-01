@@ -180,6 +180,7 @@ async def tool_assign(args: dict) -> str:
             {
                 "ok": 0,
                 "error": r["error"],
+                **({"code": "NOT_OWNER"} if r.get("code") == "NOT_OWNER" else {}),
                 "hint": error_hint(r, f"Could not label '{issue_id}' with role '{role}'. Nothing was assigned."),
             }
         )
@@ -387,6 +388,7 @@ async def tool_update(args: dict) -> str:
             return j(
                 {
                     "error": r["error"],
+                    "code": "NOT_OWNER",
                     "hint": error_hint(r, "Use reclaim() if the owner is gone. After a restart set BEADS_AGENT to keep your id."),
                 }
             )

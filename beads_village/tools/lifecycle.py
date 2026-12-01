@@ -402,7 +402,7 @@ async def tool_done(args: dict) -> str:
 
     r = await br("close", issue_id, "--reason", msg, "--if-unchanged", token)
     if isinstance(r, dict) and r.get("code") == "NOT_OWNER":
-        return j({"ok": 0, "error": r["error"], "hint": _OWNER_HINT})
+        return j({"ok": 0, "error": r["error"], "code": "NOT_OWNER", "hint": _OWNER_HINT})
     if isinstance(r, dict) and r.get("error"):
         changed = r.get("code") == "UPDATE_PRECONDITION_FAILED"
         return j(

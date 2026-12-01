@@ -129,6 +129,8 @@ init() → claim() → reserve() → [work] → done() → RESTART
 
 Choose the right documentation for your AI model:
 
+The `docs/` files and `AGENTS.md` are not in the npm package; the links resolve in the repository.
+
 | Document | Best For | Size |
 |----------|----------|------|
 | **[AGENTS-LITE.md](AGENTS-LITE.md)** | High-capability models (Claude 3.5+, GPT-4+, Gemini Pro) with limited context | ~1.5KB |
@@ -166,7 +168,7 @@ Tool arguments are strict: unknown arguments, wrong types and out-of-range value
 | Category | Tools | Description |
 |----------|-------|-------------|
 | **Lifecycle** | `init`, `claim`, `update`, `done`, `reclaim` | Task workflow (atomic claim, plan + acceptance criteria, stale-claim takeover) |
-| **Batch** | `batch` | Run up to 20 tools in one call (at most 10 writes; not `cleanup`, `doctor`, `reclaim`); with `queries`, only matching chunks come back |
+| **Batch** | `batch` | Run up to 20 tools in one call (at most 10 writes; not `batch`, `village_tui`, `cleanup`, `doctor`, `reclaim`); with `queries`, only matching chunks come back |
 | **Context** | `find`, `resume` | Search output kept out of context; 2 KB "where was I" block after compaction/restart |
 | **Issues** | `add`, `assign`, `ls`, `show` | Task management (`ls` supports `status="ready"`) |
 | **Files** | `reserve`, `release`, `reservations` | Conflict prevention (globs like `src/auth/**`, shared/exclusive locks, region hints). Advisory, max 50 paths per call, `ttl` 1-3600 s |
@@ -240,7 +242,7 @@ go install github.com/Dicklesworthstone/beads_viewer/cmd/bv@latest
 # https://github.com/Dicklesworthstone/beads_viewer/releases
 ```
 
-Beads Village finds `bv` on `PATH` (trusted directories only: no relative entry, no `node_modules/.bin`, nothing inside the project folder) or at `BEADS_BV=/abs/path/to/bv`. It never downloads `bv` and never runs one from inside the workspace.
+Beads Village finds `bv` on `PATH` (trusted directories only: no relative entry, no `node_modules/.bin`, nothing inside the project folder) at `BEADS_BV=/abs/path/to/bv`, or in `$GOPATH/bin`, `~/go/bin` or `/usr/local/bin` (the same trust rule). It never downloads `bv` and never runs one from inside the workspace.
 
 ### New Tools (when bv available)
 
@@ -414,17 +416,17 @@ npx beads-village@<version> --help
 - Strict tool schemas: unknown arguments, wrong types and out-of-range values fail with `-32602`; ids, team, agent and role names are pattern-checked; `intent` and `full` are declared on every tool except `find`/`resume`
 - `br`/`bv` calls go through one argv builder (`--` before user values, `--actor` always the server's agent id)
 - `init(ws=)` stays inside the start workspace or `BEADS_ALLOWED_WS` (`BEADS_ALLOW_ANY_WS=1` restores the old behaviour); `init` changes nothing when it fails; an invalid `BEADS_AGENT` stops the server at start
-- The owner rule (`br` assignee = `BEADS_AGENT`, unassigned is open) is checked in the one place that writes `br` (`BeadsBackend.run`), so `done`, `update`, `defer`, `undefer`, `assign` and any new tool obey it (`NOT_OWNER`); `update` and `done` use `--if-unchanged`; `done` releases only your own locks
+- The owner rule (`br` assignee = `BEADS_AGENT`, unassigned is open) is checked in the one place that writes `br` (`BeadsBackend.run`), so `done`, `update`, `defer`, `undefer`, `assign` and any new tool obey it (`issue is claimed by another agent`, `code: NOT_OWNER`); `update` and `done` use `--if-unchanged`; `done` releases only your own locks
 - Every `br` call is pinned with `--db` to the workspace (or `BEADS_DIR`); a repo cannot redirect it with `config.yaml` (any key but a few harmless ones; `db:`, `no-db`, `sync.*`, `actor` and the rest make the workspace unsafe), `routes.jsonl` or a symlinked `.beads`, and `br` never sees an inherited `BD_*`/`BR_*`/`BEADS_*` setting (`br_settings.py`), and a `.beads/redirect` is followed only to a worktree of the same git repo (git worktrees keep working; any other redirect is refused with a hint to set `BEADS_DIR`). `sync` refuses an import that would change the owner or status of a claimed issue; the refusal carries a `digest` of the JSONL bytes it judged, and `sync(accept=[ids], digest=<that digest>)` imports exactly those ids and exactly those bytes after a person reviewed them (if a claimed issue would change and the file changed since, it is refused again with its new digest), and it is the only import: every `br` write is sent with `--no-auto-import` and names the ids
 - Locks: linear-time glob matching, symlinks resolved, `ttl` 1-3600, max 50 paths per call and 100 locks per agent, forged lock files bounded; a lock pattern must start at a literal directory (`src/**/*.py`; `**/*.py`, `*/x` and `**` are refused), a lone top-level name or glob (`*.md`) is fine; a full lock directory drops expired files first, and in a flood also unusable files and locks older than 10 minutes of agents the registry has not seen for an hour, and names the biggest holders; one cross-platform lock primitive
 - Messaging: read/ack state per agent, `search_messages` only returns messages you may read, `ack_message(global=)` removes cross-mailbox ambiguity, replies only for `ack_required`; workspace `mail.db` and the stored-output index `context.db` moved to `~/.beads-village/.workspaces/<hash>/` (old local mail in `<workspace>/.mail/*.db` is not migrated); agent registry moved to `~/.beads-village/<team>/agents/registry/`
 - Dashboard: no markup injection, agents come from the registry only, `br show` gets a validated id
 - `doctor()` is check-only (`repair=true` repairs); `cleanup(days)` prunes stored output and expired locks, closed issues only with `issues=true`; `defer(until=)` works
-- `batch` refuses `cleanup`, `doctor`, `reclaim`, and more than 10 writes
+- `batch` refuses `batch`, `village_tui`, `cleanup`, `doctor`, `reclaim`, and more than 10 writes
 - JSON-RPC: parse errors answer `-32700`, lines over 8 MiB `-32600`, a crash in a handler `-32603`; the server survives every bad request
 - Stored output: size caps (1 MiB per output, 16 MiB total, 40 MiB db file, 4 MiB WAL), only your own output is searchable, the store file is private and schema-checked
 - Install: `br` pinned and checksum-verified, no `curl | bash`; setup asks before installing or writing; configs are backed up and written atomically; written MCP entries pin `beads-village@<version>`; the launcher keeps the current directory off Python's import path; `textual` is bounded to `<9`
-- `bv` is never downloaded and never run from the workspace (`BEADS_BV` or `PATH`)
+- `bv` is never downloaded and never run from the workspace (`BEADS_BV`, `PATH`, `$GOPATH/bin`, `~/go/bin` or `/usr/local/bin`)
 - Runtime files (`.beads-village/agents.json`, `.beads/.br_history/`) are no longer tracked
 
 **Protocol:**
@@ -457,7 +459,6 @@ npx beads-village@<version> --help
 - `ls()` pages in br (`--limit/--offset`) instead of loading every issue
 
 **Performance:**
-- `claim()` makes 2 br calls instead of 4, `done()` 2 instead of 3 (one is the acceptance check; br auto-flushes, so `sync` was redundant)
 - `doctor()` output: ~20 KB → ~0.3 KB
 
 **Breaking:**

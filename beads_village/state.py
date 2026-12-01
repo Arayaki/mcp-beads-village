@@ -20,6 +20,8 @@ def _agent_from_env() -> str:
     raw = os.environ.get("BEADS_AGENT")
     if raw is None or raw == "":
         return f"agent-{os.getpid()}"
+    if raw == "all":
+        raise SystemExit("beads-village: BEADS_AGENT cannot be 'all' (it is the broadcast address). Pick another id.")
     try:
         return safety.validate_agent(raw)
     except safety.SafetyError:

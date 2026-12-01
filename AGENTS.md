@@ -111,7 +111,7 @@ Task done?
 - `show(id)` → full issue object — Get details
 
 ### File Locking
-- `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` — Lock before editing. `paths` may be files, dirs, or globs (`src/auth/**`)
+- `reserve(paths, reason?, ttl?, mode?, region?)` → `{granted, conflicts}` (a refused pattern: `{granted: [], errors: [{path, error}]}`) — Lock before editing. `paths` may be files, dirs, or globs (`src/auth/**`)
   - Limits: 1-50 paths per call, each at most 1024 characters, at most 8 wildcards per pattern; `ttl` 1-3600 seconds (default 600); at most 100 active locks per agent. Out of range is an error, not a clamp
   - Paths must stay inside the workspace. A symlink is resolved first, so a link and its target are one lock; a link that leaves the workspace is refused
   - A pattern must start at a literal directory. Refused ("whole workspace"): `.`, and any pattern whose first segment has a wildcard and is followed by more (`*/x`, `a*/b`, `[a-z]/**`), or has `**` in it (`**`, `**/x.py`, `**/*.py`, `**[/]*`). Allowed: `src`, `src/**`, `src/**/*.py`, and one top-level name or glob (`README.md`, `*.md`). Use `src/**/*.py`, not `**/*.py` (contract change, round 8)
@@ -149,12 +149,12 @@ Task done?
 - `doctor(verbose?, repair?)` → health report — Check only by default. `repair=true` runs `br doctor --repair` (rebuilds a missing or damaged database from the JSONL file, up to 120 s)
 
 ### Dashboard & Graph (requires bv binary)
-- `village_tui()` — Launch TUI dashboard for human monitoring
+- `village_tui(recipe?)` — Launch TUI dashboard for human monitoring
 - `bv_insights()` — Bottlenecks, keystones, cycles, PageRank
 - `bv_plan()` — Parallel execution tracks
 - `bv_priority(limit?)` — Priority recommendations
 - `bv_diff(since?, as_of?)` — Compare issue changes between revisions
-- `bv` is found on `PATH` or at `BEADS_BV=/abs/path/to/bv` outside the repo. It is never downloaded, and a `bv` inside the workspace or the CWD is never run (the one program rule below). The bv tools refuse a workspace br refuses (`UNSAFE_WORKSPACE`)
+- `bv` is found on `PATH`, at `BEADS_BV=/abs/path/to/bv`, or in `$GOPATH/bin`, `~/go/bin` or `/usr/local/bin` (each under the same trust rule), outside the repo. It is never downloaded, and a `bv` inside the workspace or the CWD is never run (the one program rule below). The bv tools refuse a workspace br refuses (`UNSAFE_WORKSPACE`)
 - **Programs come from trusted `PATH` directories only.** `br`, `bv`, `python3` and terminal emulators are looked up in the `PATH` directories that are absolute, are not a `node_modules/.bin` (npx puts `<cwd>/node_modules/.bin` first), and are not inside the CWD or the workspace (symlinks resolved; `$HOME` itself excepted). One rule in `beads_village/programs.py` and `bin/lib/exec.js`, tested against `tests/trusted_dirs_table.json`. A program you installed under the project folder is not found: install it elsewhere
 
 ### Extra br Tools
